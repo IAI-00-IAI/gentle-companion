@@ -1,0 +1,985 @@
+/*
+ * Pi Companion design system.
+ * Warm amber on graphite (dark) or paper (light), matching the logo.
+ * Layout rule: the window never scrolls. Each region owns its scrolling:
+ *   sidebar · page content · feeds/lists/code blocks inside panels.
+ */
+
+:root,
+[data-theme='dark'] {
+  color-scheme: dark;
+  --bg: #0c0c0e;
+  --bg-sunken: #09090b;
+  --surface: #141417;
+  --surface-2: #1b1b1f;
+  --surface-3: #232328;
+  --border: #26262c;
+  --border-strong: #35353d;
+  --text: #f3f0e9;
+  --text-2: #b2ada3;
+  --text-3: #8d897f;
+  --accent: #f5b027;
+  --accent-hover: #ffc247;
+  --accent-ink: #1b1303;
+  --accent-text: #f8bf4f;
+  --accent-soft: rgb(245 176 39 / 0.12);
+  --accent-line: rgb(245 176 39 / 0.38);
+  --ok: #4fc58c;
+  --ok-soft: rgb(79 197 140 / 0.14);
+  --danger: #f0756b;
+  --danger-soft: rgb(240 117 107 / 0.12);
+  --code-bg: #0f0f12;
+  --diff-add: rgb(79 197 140 / 0.12);
+  --diff-del: rgb(240 117 107 / 0.12);
+  --shadow-sm: 0 1px 0 rgb(255 255 255 / 0.03) inset;
+  --shadow: 0 1px 0 rgb(255 255 255 / 0.03) inset, 0 18px 40px -18px rgb(0 0 0 / 0.6);
+  --overlay: rgb(0 0 0 / 0.55);
+  --dot-color: #f5b027;
+  --grid-line: color-mix(in srgb, var(--accent) 11%, transparent);
+  --ambient-dot: color-mix(in srgb, var(--accent) 14%, transparent);
+  --dot-field-ambient: 0.13;
+  --dot-field-strength: 1.05;
+}
+
+[data-theme='light'] {
+  color-scheme: light;
+  --bg: #f6f4ef;
+  --bg-sunken: #efece5;
+  --surface: #ffffff;
+  --surface-2: #f7f5f0;
+  --surface-3: #eeebe4;
+  --border: #e5e1d8;
+  --border-strong: #d4cfc4;
+  --text: #1a1815;
+  --text-2: #57524a;
+  --text-3: #736d63;
+  --accent: #f5ad1f;
+  --accent-hover: #e89c00;
+  --accent-ink: #1b1303;
+  --accent-text: #925800;
+  --accent-soft: rgb(245 173 31 / 0.16);
+  --accent-line: rgb(190 120 0 / 0.4);
+  --ok: #17824f;
+  --ok-soft: rgb(23 130 79 / 0.1);
+  --danger: #c2372d;
+  --danger-soft: rgb(194 55 45 / 0.08);
+  --code-bg: #fbfaf7;
+  --diff-add: rgb(23 130 79 / 0.1);
+  --diff-del: rgb(194 55 45 / 0.08);
+  --shadow-sm: 0 1px 2px rgb(26 24 21 / 0.05);
+  --shadow: 0 1px 2px rgb(26 24 21 / 0.05), 0 14px 32px -16px rgb(26 24 21 / 0.18);
+  --overlay: rgb(26 24 21 / 0.35);
+  --dot-color: #d98e00;
+  --grid-line: color-mix(in srgb, var(--accent) 8%, transparent);
+  --ambient-dot: color-mix(in srgb, var(--accent) 11%, transparent);
+  --dot-field-ambient: 0.2;
+  --dot-field-strength: 1.12;
+}
+
+:root {
+  --font: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif;
+  --mono: ui-monospace, 'SF Mono', 'JetBrains Mono', 'Cascadia Code', Menlo, Consolas, monospace;
+  --radius-sm: 8px;
+  --radius: 12px;
+  --radius-lg: 18px;
+  --radius-bento: 20px;
+  --sidebar: 244px;
+  --tabbar: 64px;
+  --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+  font-family: var(--font);
+  font-size: 15px;
+  line-height: 1.5;
+  color: var(--text);
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+}
+
+html {
+  background-color: var(--bg);
+  background-image:
+    radial-gradient(circle at center, var(--ambient-dot) 0 1px, transparent 1.5px),
+    linear-gradient(var(--grid-line) 1px, transparent 1px),
+    linear-gradient(90deg, var(--grid-line) 1px, transparent 1px),
+    radial-gradient(ellipse at 50% 0%, var(--accent-soft), transparent 58%);
+  /* Dots sit on the grid intersections: same 30px tile, shifted by half a tile. */
+  background-size: 30px 30px, 30px 30px, 30px 30px, 100% 100%;
+  background-position: -15px -15px, 0 0, 0 0, 0 0;
+  background-attachment: fixed;
+}
+
+body {
+  background: transparent;
+}
+
+body {
+  -webkit-font-smoothing: antialiased;
+  -webkit-tap-highlight-color: transparent;
+  transition: background-color 200ms var(--ease), color 200ms var(--ease);
+}
+
+h1,
+h2,
+h3,
+p {
+  margin: 0;
+}
+
+h1 {
+  font-size: clamp(1.6rem, 2.4vw, 2rem);
+  line-height: 1.15;
+  letter-spacing: -0.025em;
+  font-weight: 700;
+}
+
+h2 {
+  font-size: 1.05rem;
+  letter-spacing: -0.01em;
+  font-weight: 650;
+}
+
+h3 {
+  font-size: 0.95rem;
+  font-weight: 600;
+}
+
+a {
+  color: inherit;
+}
+
+button,
+input,
+textarea,
+select {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+code,
+pre,
+.mono {
+  font-family: var(--mono);
+  font-size: 0.85em;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+::selection {
+  background: var(--accent-soft);
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.muted {
+  color: var(--text-2);
+}
+
+.subtle {
+  color: var(--text-3);
+}
+
+.eyebrow {
+  font: 600 0.72rem/1 var(--mono);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--accent-text);
+}
+
+/* Scroll containers: thin, themed, contained. */
+.scroll {
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+  -webkit-overflow-scrolling: touch;
+}
+
+.scroll-x {
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+/* ---------- Buttons ---------- */
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 0 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.9rem;
+  font-weight: 550;
+  text-decoration: none;
+  white-space: nowrap;
+  transition: background-color 150ms var(--ease), border-color 150ms var(--ease), color 150ms var(--ease),
+    transform 120ms var(--ease);
+}
+
+.btn:hover:not(:disabled) {
+  background: var(--surface-2);
+  border-color: var(--text-3);
+}
+
+.btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 650;
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+.btn-ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-2);
+}
+
+.btn-ghost:hover:not(:disabled) {
+  background: var(--surface-2);
+  border-color: transparent;
+  color: var(--text);
+}
+
+.btn-danger {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 35%, transparent);
+  background: transparent;
+}
+
+.btn-danger:hover:not(:disabled) {
+  background: var(--danger-soft);
+  border-color: var(--danger);
+}
+
+.btn-danger.solid {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #fff;
+}
+
+.btn-sm {
+  min-height: 30px;
+  padding: 0 10px;
+  font-size: 0.82rem;
+}
+
+.btn-icon {
+  width: 36px;
+  padding: 0;
+}
+
+/* Bento button: a large, thumb-friendly rounded button; icon and label sit inline. */
+.btn-bento {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: 52px;
+  padding: 0 18px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-bento);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 0.9rem;
+  font-weight: 600;
+  text-align: left;
+  text-decoration: none;
+  transition: background-color 150ms var(--ease), border-color 150ms var(--ease), transform 120ms var(--ease);
+}
+
+.btn-bento:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--surface-3);
+}
+
+.btn-bento:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.btn-bento:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.btn-bento.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+
+.btn-bento.primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+.btn-bento .icon {
+  color: var(--accent-text);
+}
+
+.btn-bento.primary .icon {
+  color: inherit;
+}
+
+.btn-block {
+  width: 100%;
+}
+
+/* ---------- Form controls ---------- */
+
+.input,
+.textarea {
+  width: 100%;
+  min-height: 40px;
+  padding: 9px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-sunken);
+  color: var(--text);
+  outline: none;
+  transition: border-color 150ms var(--ease), box-shadow 150ms var(--ease);
+}
+
+.textarea {
+  resize: vertical;
+  line-height: 1.5;
+}
+
+.input::placeholder,
+.textarea::placeholder {
+  color: var(--text-3);
+}
+
+.input:focus,
+.textarea:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.input:disabled,
+.textarea:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.field {
+  display: grid;
+  gap: 6px;
+}
+
+.field label,
+.field .label {
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+
+.field .hint {
+  font-size: 0.8rem;
+  color: var(--text-3);
+}
+
+.field .error {
+  font-size: 0.8rem;
+  color: var(--danger);
+}
+
+.segmented {
+  display: inline-flex;
+  padding: 3px;
+  gap: 2px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-sunken);
+}
+
+.segmented button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 0.85rem;
+  font-weight: 550;
+  white-space: nowrap;
+}
+
+.segmented button:hover {
+  color: var(--text);
+}
+
+.segmented button[aria-pressed='true'],
+.segmented button[aria-checked='true'],
+.segmented button[aria-selected='true'] {
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow-sm), 0 0 0 1px var(--border);
+}
+
+/* ---------- Surfaces ---------- */
+
+.card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+
+.card-pad {
+  padding: 20px;
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--border);
+}
+
+/* Bento layout: modular tiles on a responsive grid. Use .span-2 / .span-row for emphasis. */
+.bento {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+  gap: 14px;
+}
+
+.tile {
+  display: grid;
+  align-content: start;
+  gap: 10px;
+  min-width: 0;
+  padding: 18px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-bento);
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+}
+
+.tile.sunken {
+  background: var(--bg-sunken);
+  box-shadow: none;
+}
+
+.tile.accent {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+}
+
+@media (min-width: 720px) {
+  .bento .span-2 {
+    grid-column: span 2;
+  }
+
+  .bento .span-row {
+    grid-column: 1 / -1;
+  }
+}
+
+/* Chips: compact labels for metadata and selectable options. Badges: counts and status. */
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 28px;
+  padding: 0 11px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 0.8rem;
+  font-weight: 550;
+  white-space: nowrap;
+}
+
+.chip > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+button.chip {
+  cursor: pointer;
+  transition: background-color 150ms var(--ease), border-color 150ms var(--ease), color 150ms var(--ease);
+}
+
+button.chip:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
+.chip[aria-pressed='true'],
+.chip[aria-checked='true'],
+.chip.on {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.chip.mono {
+  font-family: var(--mono);
+  font-size: 0.76rem;
+}
+
+.badge.count {
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  justify-content: center;
+  border: 0;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-size: 0.7rem;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+
+.badge.count.quiet {
+  background: var(--surface-3);
+  color: var(--text-2);
+}
+
+/*
+ * Bottom sheet built on <dialog>: anchored to the bottom edge so actions sit under the thumb,
+ * full width on phones, a floating panel on wide screens. Its body scrolls; it never crops.
+ */
+.sheet {
+  position: fixed;
+  inset: auto 0 0 0;
+  width: min(640px, 100%);
+  max-width: 100%;
+  max-height: min(88dvh, 820px);
+  margin: 0 auto;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-bottom: 0;
+  border-radius: 24px 24px 0 0;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 -18px 50px -20px rgb(0 0 0 / 0.5);
+}
+
+.sheet[open] {
+  display: flex;
+  flex-direction: column;
+  animation: sheet-in 260ms var(--ease);
+}
+
+.sheet::backdrop {
+  background: var(--overlay);
+}
+
+.sheet-grip {
+  flex: none;
+  width: 40px;
+  height: 4px;
+  margin: 10px auto 2px;
+  border-radius: 999px;
+  background: var(--border-strong);
+}
+
+.sheet-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 20px 12px;
+}
+
+.sheet-body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  align-content: start;
+  gap: 16px;
+  padding: 4px 20px 16px;
+}
+
+.sheet-foot {
+  flex: none;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  gap: 10px;
+  padding: 12px 20px calc(14px + env(safe-area-inset-bottom));
+  border-top: 1px solid var(--border);
+  background: var(--surface-2);
+}
+
+@media (min-width: 900px) {
+  .sheet {
+    bottom: 24px;
+    border-bottom: 1px solid var(--border-strong);
+    border-radius: 24px;
+  }
+
+  .sheet-foot {
+    border-radius: 0 0 24px 24px;
+  }
+}
+
+/* Slide only: a sheet must never be stuck transparent if animations are throttled. */
+@keyframes sheet-in {
+  from {
+    transform: translateY(24px);
+  }
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 0.75rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.badge.ok {
+  color: var(--ok);
+  background: var(--ok-soft);
+  border-color: color-mix(in srgb, var(--ok) 30%, transparent);
+}
+
+.badge.accent {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+}
+
+.badge.danger {
+  color: var(--danger);
+  background: var(--danger-soft);
+  border-color: color-mix(in srgb, var(--danger) 30%, transparent);
+}
+
+.dot {
+  width: 8px;
+  height: 8px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--text-3);
+}
+
+.dot.active,
+.dot.online,
+.dot.ok {
+  background: var(--ok);
+  box-shadow: 0 0 0 3px var(--ok-soft);
+}
+
+.dot.active {
+  animation: pulse 1.6s var(--ease) infinite;
+}
+
+.dot.idle,
+.dot.connecting {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.dot.offline,
+.dot.revoked,
+.dot.disconnected {
+  background: var(--danger);
+  box-shadow: 0 0 0 3px var(--danger-soft);
+}
+
+@keyframes pulse {
+  50% {
+    box-shadow: 0 0 0 6px transparent;
+  }
+}
+
+/* ---------- Page scaffolding ---------- */
+
+.page {
+  width: min(1180px, 100%);
+  margin: 0 auto;
+  padding: 28px 32px 48px;
+  display: grid;
+  gap: 24px;
+  align-content: start;
+}
+
+.page-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.page-head p {
+  margin-top: 6px;
+  color: var(--text-2);
+  max-width: 62ch;
+}
+
+.empty {
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+  padding: 48px 24px;
+  text-align: center;
+  color: var(--text-2);
+}
+
+.empty .empty-icon {
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  border-radius: 14px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.empty h2 {
+  color: var(--text);
+}
+
+.empty p {
+  max-width: 46ch;
+}
+
+kbd {
+  font-family: var(--mono);
+  font-size: 0.78em;
+  padding: 1px 6px;
+  border: 1px solid var(--border-strong);
+  border-bottom-width: 2px;
+  border-radius: 5px;
+  background: var(--surface-2);
+}
+
+@media (max-width: 900px) {
+  :root {
+    font-size: 15px;
+  }
+
+  .page {
+    padding: 20px 16px 32px;
+    gap: 18px;
+  }
+}
+
+@media (pointer: coarse) {
+  .btn {
+    min-height: 44px;
+  }
+
+  .btn-sm {
+    min-height: 38px;
+  }
+
+  .btn-icon {
+    width: 44px;
+  }
+
+  .segmented button {
+    min-height: 38px;
+  }
+
+  /* 16px prevents iOS from zooming into focused fields. */
+  .input,
+  .textarea {
+    font-size: 16px;
+    min-height: 44px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* ---------- Claymorphism ----------
+ * Soft, solid "clay" surfaces: an outer drop shadow plus inset highlight and inset shade.
+ * Raised = resting controls and cards; pressed = active/selected wells. No blur, no glass.
+ */
+
+:root,
+[data-theme='dark'] {
+  --clay-radius: 22px;
+  --clay-surface: var(--surface);
+  --clay-raised: 0 12px 26px -12px rgb(0 0 0 / 0.65), inset 0 1px 0 rgb(255 255 255 / 0.07),
+    inset 0 -4px 8px rgb(0 0 0 / 0.38);
+  --clay-soft: 0 5px 12px -6px rgb(0 0 0 / 0.6), inset 0 1px 0 rgb(255 255 255 / 0.07),
+    inset 0 -2px 5px rgb(0 0 0 / 0.32);
+  --clay-pressed: inset 0 3px 8px rgb(0 0 0 / 0.5), inset 0 -1px 0 rgb(255 255 255 / 0.05);
+  --clay-accent: 0 10px 20px -10px rgb(245 176 39 / 0.6), inset 0 2px 1px rgb(255 255 255 / 0.35),
+    inset 0 -4px 7px rgb(140 80 0 / 0.4);
+}
+
+[data-theme='light'] {
+  --clay-raised: 0 14px 26px -14px rgb(120 90 40 / 0.35), inset 0 2px 1px rgb(255 255 255 / 0.95),
+    inset 0 -4px 8px rgb(150 120 70 / 0.14);
+  --clay-soft: 0 6px 12px -7px rgb(120 90 40 / 0.35), inset 0 1px 1px rgb(255 255 255 / 0.95),
+    inset 0 -2px 5px rgb(150 120 70 / 0.14);
+  --clay-pressed: inset 0 3px 7px rgb(150 120 70 / 0.24), inset 0 -1px 0 rgb(255 255 255 / 0.85);
+  --clay-accent: 0 10px 20px -10px rgb(200 130 0 / 0.55), inset 0 2px 1px rgb(255 255 255 / 0.55),
+    inset 0 -4px 7px rgb(160 95 0 / 0.3);
+}
+
+.clay {
+  border: 1px solid var(--border);
+  border-radius: var(--clay-radius);
+  background: var(--clay-surface);
+  box-shadow: var(--clay-raised);
+}
+
+/* A raised rounded square that holds a small vector icon. */
+.clay-well {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 36px;
+  height: 36px;
+  border-radius: 12px;
+  background: var(--surface-2);
+  color: var(--accent-text);
+  box-shadow: var(--clay-soft);
+}
+
+.card,
+.tile {
+  border-radius: var(--clay-radius);
+  box-shadow: var(--clay-raised);
+}
+
+.tile.sunken {
+  box-shadow: var(--clay-pressed);
+}
+
+.btn,
+.btn-bento {
+  box-shadow: var(--clay-soft);
+  transition: background-color 150ms var(--ease), border-color 150ms var(--ease), color 150ms var(--ease),
+    transform 200ms cubic-bezier(0.2, 0.8, 0.2, 1), box-shadow 200ms ease-out;
+}
+
+.btn {
+  border-radius: 12px;
+}
+
+.btn-primary,
+.btn-bento.primary {
+  box-shadow: var(--clay-accent);
+}
+
+.btn-ghost {
+  box-shadow: none;
+}
+
+.btn:active:not(:disabled),
+.btn-bento:active:not(:disabled) {
+  transform: scale(0.97);
+  box-shadow: var(--clay-pressed);
+}
+
+.chip {
+  box-shadow: var(--clay-soft);
+}
+
+.chip[aria-pressed='true'],
+.chip[aria-checked='true'],
+.chip.on {
+  box-shadow: var(--clay-pressed);
+}
+
+.segmented {
+  border-radius: 14px;
+  box-shadow: var(--clay-pressed);
+}
+
+.segmented button[aria-pressed='true'],
+.segmented button[aria-checked='true'],
+.segmented button[aria-selected='true'] {
+  box-shadow: var(--clay-soft);
+}
+
+.input,
+.textarea {
+  border-radius: 12px;
+  box-shadow: var(--clay-pressed);
+}
+
+.sheet {
+  box-shadow: 0 -18px 50px -20px rgb(0 0 0 / 0.5), inset 0 1px 0 rgb(255 255 255 / 0.06);
+}
