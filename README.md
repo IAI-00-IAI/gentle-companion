@@ -8,7 +8,9 @@ Lightweight, local-first remote control for Gentle Shell sessions.
 
 **[Watch the 2-minute narrated walkthrough](docs/pi-companion-promo.mp4)**: a real Gentle Shell session shared with `/remote-control`, a phone paired from the dashboard, Gentle Shell's questions answered from the phone, and an automation created, triggered and reviewed. It is recorded from the actual terminal and UI and composed in code in [`tools/promo-video`](tools/promo-video).
 
-**New in 0.4.3:** the companion is now a bridge to the computer running Gentle Shell. Links and inline `code` the agent writes can open **localhost servers** (`http://localhost:3000`) in a sandboxed frame relayed by the daemon, and **files** the agent mentions (paths, `file://` links) can be fetched, previewed or downloaded on the device. Every open or fetch asks first; files are limited to the session's working directory and its Companion temp folders; files that look like credentials are skipped (best effort). Turn the whole bridge off in **Settings → Bridge**. See [Companion bridge](#companion-bridge).
+**New in 0.5.0:** an experimental **tailcat web bridge** (`bridge/`) lets a phone browser reach the daemon through a tailcat tunnel using tailcat's WASM client, so a device can connect without sharing a LAN. The daemon now also serves its device surface on a loopback mirror while the tunnel is enabled, because `tailcat serve` always forwards to loopback. See [bridge/README.md](bridge/README.md).
+
+**In 0.4.3:** the companion became a bridge to the computer running Gentle Shell. Links and inline `code` the agent writes can open **localhost servers** (`http://localhost:3000`) in a sandboxed frame relayed by the daemon, and **files** the agent mentions (paths, `file://` links) can be fetched, previewed or downloaded on the device. Every open or fetch asks first; files are limited to the session's working directory and its Companion temp folders; files that look like credentials are skipped (best effort). Turn the whole bridge off in **Settings → Bridge**. See [Companion bridge](#companion-bridge).
 
 **0.3.16:** Gentle Shell 1.4.0 compatibility hardening keeps sessions active through startup and automatic retries, safely queues remote prompts during busy runs, and prevents cancelled or truncated automation responses from being reported as successful. Regression coverage now includes overlapping relayed dialogs. Development checks use Gentle Shell 1.4.0. Revamped automation details distinguish manual runs from active/paused schedules and explain failure handling. Agent links and shared reports offer opt-in sandboxed previews without a host-browser controller or URL proxy.
 
@@ -235,6 +237,33 @@ Paired devices (name, browser user agent, pairing and last-seen times, credentia
 A phone pairs once with the daemon. Individual Gentle Shell sessions opt in using `/remote-control`. This choice is saved in Gentle Shell session history: resuming that same session restores sharing unless you used `/remote-control off`. New sessions and forks do not inherit another session's opt-in. After upgrading from 0.3.6 or earlier, enable sharing once to save this choice; older versions did not record it.
 
 Network loss and daemon restarts reconnect automatically with bounded backoff. Heartbeats detect silent connections, and returning to the foreground or restoring network access retries immediately. Pairing credentials and unsent drafts survive outages; session snapshots, pending questions, and previously loaded upload lists refresh on reconnect. Recent activity is replayed from the daemon’s bounded log, but prompts/answers are never automatically resent. A deliberate **Disconnect** waits for the device’s explicit retry; **Revoke** removes access and requires pairing again.
+
+## Tailcat tunnel
+
+> **Experimental:** the tailcat tunnel is experimental and still under development. It is included behind the **Settings → Tunnel** toggle, but the client side is not finished; use it at your own risk.
+
+If your workspace has no public IP, enable **Settings → Tunnel** to let the daemon run a [Tailcat](https://tailscale.com/products/tailcat) tunnel. The daemon exposes the device surface through a tailcat address (`tc…`) relayed via DERP, so devices can connect without a public IP or inbound ports.
+
+When enabled, the daemon:
+
+- Starts `tailcat serve --json <port>` as a child process, using the bundled Tailcat binary when no local one is found.
+- Reads the tailcat address from the server’s stdout JSON (`{"listenAddr":"tc..."}`) and stores it.
+- Shows the address in **Settings → Tunnel**, with a copy button and a QR code, plus a live status indicator: green when the tunnel process is running, amber while it is starting, red with the daemon’s error when it fails (for example a missing binary), and grey when disabled.
+- Restarts the tunnel when the daemon restarts while the setting is enabled.
+- Stops the tunnel process and clears the stored address when the tunnel is disabled.
+
+The exposed port is the **Tunnel port** setting. Leave it at 0 to use the daemon device port (`PI_COMPANION_DEVICE_ADDR`, default `127.0.0.1:43722`); changing the port while the tunnel is enabled restarts the tunnel. The tunnel does not change the Companion admin port.
+
+The tailcat address is sensitive. Treat it like a pairing code: it grants access through the tunnel, so do not share it publicly or commit it to a repository.
+
+A phone or browser client that speaks tailcat is not shipped yet. An experimental web bridge exists in [`bridge/`](bridge/README.md): a static page that loads the tailcat WASM build, dials the daemon's `tc…` tunnel address, and relays HTTP and WebSocket traffic over it. Until a first-class client ships, the address can also be used from tailcat clients such as OpenTailcat or pi-remote.
+
+The daemon looks for `tailcat` in this order: the system PATH, a local binary named `tailcat` in the current directory or `bin/`, and then the bundled binary for the current platform. Bundled Tailcat binaries ship for **Linux** (`server/vendor/tailcat/tailcat-amd64`, `tailcat-arm64`, `tailcat-armv7`) and **Windows** (`tailcat-win-amd64.exe`, `tailcat-win-arm64.exe`); on macOS the daemon uses the system `tailcat` from PATH. If no binary is found, the daemon shows a per-platform install hint and does not crash:
+
+- **macOS**: `brew install tailcat` (recommended), or `go install github.com/tailscale/tailcat/cmd/tailcat@latest`, `nix profile install nixpkgs#tailcat`, `nix run github:tailscale/tailcat`, or `pixi global install tailcat`.
+- **Linux/Windows**: install a release from [https://github.com/tailscale/tailcat/releases](https://github.com/tailscale/tailcat/releases) and put it on PATH to use a different version than the bundled one.
+
+The tunnel uses [Tailcat](https://tailscale.com/products/tailcat), which is licensed under the **BSD 3-Clause License** (see [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md)).
 
 ## Session metadata and usage
 
@@ -557,4 +586,6 @@ The design follows a few non-negotiable rules:
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+This fork is distributed under the GNU Affero General Public License, version 3.0, as specified in [LICENSE](LICENSE). Code inherited from the original [pi-companion](https://github.com/ygrip/pi-companion) project is provided under its MIT license; original files keep their MIT notices, and the preserved original license text is available in [LICENSE-MIT](LICENSE-MIT).
+
+The optional tunnel feature uses [Tailcat](https://tailscale.com/products/tailcat), which is licensed under the **BSD 3-Clause License**; the full text is available in [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md).

@@ -8,6 +8,10 @@ Control remoto ligero, centrado en lo local, para sesiones de Gentle Shell.
 
 **[Mira el recorrido narrado de 2 minutos](docs/pi-companion-promo.mp4)**: una sesión real de Gentle Shell compartida con `/remote-control`, un teléfono asociado desde el panel, las preguntas de Gentle Shell respondidas desde el teléfono, y una automatización creada, disparada y revisada. Está grabada desde el terminal y la interfaz reales y compuesta mediante código en [`tools/promo-video`](tools/promo-video).
 
+**Nuevo en 0.5.0:** un **puente web tailcat** experimental (`bridge/`) permite que un navegador de teléfono alcance el daemon a través de un túnel tailcat usando el cliente WASM de tailcat, así un dispositivo se conecta sin compartir una LAN. El daemon ahora también sirve su superficie de dispositivo en un espejo loopback mientras el túnel está activo, porque `tailcat serve` siempre reenvía a loopback. Ver [bridge/README.md](bridge/README.md).
+
+**En 0.4.3:** Companion pasó a ser un puente hacia el ordenador que ejecuta Gentle Shell. Los enlaces y el `code` en línea que escribe el agente pueden abrir **servidores localhost** (`http://localhost:3000`) en un marco aislado (sandbox) retransmitido por el daemon, y los **archivos** que menciona el agente (rutas, enlaces `file://`) pueden recuperarse, verse en vista previa o descargarse en el dispositivo. Cada apertura o recuperación pide antes; los archivos se limitan al directorio de trabajo de la sesión y a las carpetas temporales de Companion de esa sesión; los archivos que se parecen a credenciales se omiten (best-effort). Puedes desactivar todo el puente en **Configuración → Puente**. Ver [Puente de Companion](#puente-de-companion).
+
 **Nuevo en 0.3.16:** El endurecimiento de compatibilidad con Gentle Shell 1.4.0 mantiene las sesiones activas durante el inicio y los reintentos automáticos, coloca en cola de forma segura las peticiones remotas durante ejecuciones ocupadas y evita que las respuestas de automatización canceladas o truncadas se reporten como exitosas. La cobertura de pruebas de regresión ahora incluye diálogos retransmitidos superpuestos. Los controles de desarrollo usan Gentle Shell 1.4.0. Los detalles de automatización rediseñados distinguen las ejecuciones manuales de las programaciones activas/pausadas y explican el manejo de fallas. Los enlaces de agente y los informes compartidos ofrecen vistas previas con sandbox de opt-in sin un controlador del navegador del host ni un proxy de URL.
 
 **0.3.13:** Cambios se limita a las ediciones registradas en la sesión y a los archivos de subagente de Pi Jar aplicados, con controles compactos de revisión móvil. El menú de la sesión incluye trabajo de fondo con temporizadores transcurridos y una ventana emergente de Tareas con desplazamiento para Pi Jar y extensiones compatibles. Las páginas de error con estilo claymorfism ofrecen acciones seguras de recuperación y explican las descargas de páginas fallidas.
@@ -234,6 +238,33 @@ Un teléfono se asocia una vez con el daemon. Las sesiones individuales de Gentl
 
 La pérdida de red y los reinicios del daemon se reconectan automáticamente con retrocedimiento acotado. Los latidos (heartbeats) detectan conexiones silenciosas, y volver al primer plano o restaurar el acceso a la red reintentan de inmediato. Las credenciales de asociación y los borradores no enviados sobreviven a los cortes; las capturas de sesión, las preguntas pendientes y las listas de subidas cargadas previamente se refrescan al reconectar. La actividad reciente se reproduce desde el registro acotado del daemon, pero las peticiones/respuestas nunca se reenvían automáticamente. Un **Desconectar** deliberado espera el reintento explícito del dispositivo; **Revocar** elimina el acceso y requiere la asociación otra vez.
 
+## Túnel Tailcat
+
+> **Experimental:** el túnel Tailcat es experimental y todavía está en desarrollo. Está incluido detrás del conmutador de **Configuración → Túnel**, pero el lado del cliente no está terminado; úsalo a tu responsabilidad.
+
+Si tu área de trabajo no tiene una IP pública, habilita **Configuración → Túnel** para que el daemon ejecute un túnel [Tailcat](https://tailscale.com/products/tailcat). El daemon expone la superficie de dispositivo a través de una dirección Tailcat (`tc…`) retransmitida vía DERP, así que los dispositivos pueden conectarse sin IP pública ni puertos de entrada.
+
+Cuando está habilitado, el daemon:
+
+- Inicia `tailcat serve --json <port>` como proceso hijo, usando el binario de Tailcat incluido cuando no se encuentra uno local.
+- Lee la dirección Tailcat desde el JSON de la salida estándar del servidor (`{"listenAddr":"tc..."}`) y la guarda.
+- Muestra la dirección en **Configuración → Túnel**, con un botón para copiar y un código QR, más un indicador de estado en vivo: verde cuando el proceso del túnel está en ejecución, ámbar mientras arranca, rojo con el error del daemon cuando falla (por ejemplo, un binario ausente) y gris cuando está deshabilitado.
+- Reinicia el túnel cuando el daemon se reinicia con la opción habilitada.
+- Detiene el proceso del túnel y limpia la dirección guardada cuando el túnel se deshabilita.
+
+El puerto expuesto es la configuración **Puerto del túnel**. Déjalo en 0 para usar el puerto de dispositivo del daemon (`PI_COMPANION_DEVICE_ADDR`, por defecto `127.0.0.1:43722`); cambiar el puerto con el túnel habilitado reinicia el túnel. El túnel no cambia el puerto de administración de Companion.
+
+La dirección Tailcat es sensible. Trátala como un código de asociación: otorga acceso a través del túnel, por lo que no la compartas públicamente ni la guardes en un repositorio.
+
+Todavía no se ha enviado un cliente de teléfono o navegador que hable tailcat. Existe un puente web experimental en [`bridge/`](bridge/README.md): una página estática que carga la compilación WASM de tailcat, marca la dirección del túnel `tc…` del daemon y retransmite tráfico HTTP y WebSocket a través de él. Hasta que llegue un cliente de primera clase, la dirección también puede usarse desde clientes tailcat como OpenTailcat o pi-remote.
+
+El daemon busca `tailcat` en este orden: el PATH del sistema, un binario local llamado `tailcat` en el directorio actual o en `bin/`, y luego el binario incluido para la plataforma actual. Se envían binarios de Tailcat incluidos para **Linux** (`server/vendor/tailcat/tailcat-amd64`, `tailcat-arm64`, `tailcat-armv7`) y **Windows** (`tailcat-win-amd64.exe`, `tailcat-win-arm64.exe`); en macOS el daemon usa el `tailcat` del sistema desde el PATH. Si no se encuentra ningún binario, el daemon muestra un aviso de instalación por plataforma y no se detiene:
+
+- **macOS**: `brew install tailcat` (recomendado), o `go install github.com/tailscale/tailcat/cmd/tailcat@latest`, `nix profile install nixpkgs#tailcat`, `nix run github:tailscale/tailcat` o `pixi global install tailcat`.
+- **Linux/Windows**: instala una release desde [https://github.com/tailscale/tailcat/releases](https://github.com/tailscale/tailcat/releases) y ponla en PATH para usar una versión distinta de la incluida.
+
+El túnel usa [Tailcat](https://tailscale.com/products/tailcat), que se encuentra bajo la **licencia BSD 3-Clause** (ver [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md)).
+
 ## Metadatos y uso de la sesión
 
 El título de la sesión compartida, el modelo, el esfuerzo (effort) y el directorio de trabajo se refrescan en eventos de Gentle Shell y una vez por segundo mientras se comparte, incluso mientras esté inactivo. El detalle de la sesión muestra el uso de la ventana de contexto y el costo estimado de la sesión. El contexto nativo de Gentle Shell y los costos de uso registrados tienen prioridad; los informes independientes de la extensión rellenan los campos no disponibles. El uso ausente se muestra como no disponible, no como cero.
@@ -308,11 +339,30 @@ Esto significa que el agente puede consumir los artefactos subidos usando sus ca
 
 ### Vista previa de enlaces del agente y archivos compartidos
 
-Selecciona un enlace en una respuesta del agente o en la salida de automatización formateada para abrir el diálogo de vista previa de Companion. Los enlaces públicos HTTPS primero muestran el destino; elige **Cargar vista previa del sitio web** para contactar ese sitio desde tu navegador actual. Los sitios web que bloquean el incrustado (embedding) requieren **Abrir en nueva pestaña**. Las aplicaciones HTTP/locales del host, las URLs de dirección IP y las rutas de archivo locales arbitrarias no se proxyan ni se abren en el host.
+Selecciona un enlace en una respuesta del agente o en la salida de automatización formateada para abrir el diálogo de vista previa de Companion. Los enlaces públicos HTTPS primero muestran el destino; elige **Cargar vista previa del sitio web** para contactar ese sitio desde tu navegador actual. Los sitios web que bloquean el incrustado (embedding) requieren **Abrir en nueva pestaña**. Las aplicaciones HTTP/locales del host, las URLs de dirección IP y las rutas de archivo locales arbitrarias no se proxyan ni se abren en el host. Los servidores localhost y los archivos locales usan el [Puente de Companion](#puente-de-companion).
 
 En **Archivos compartidos**, elige **Vista previa** para una subida registrada. Los archivos de hasta 2 MiB pueden mostrarse como imágenes raster seguras, texto escapado o una captura HTML estática. Los scripts, la navegación y los activos externos de HTML se deshabilitan; las páginas que dependen de JavaScript necesitan el archivo original fuera de Companion. Los archivos no soportados o más grandes siguen siendo descargables.
 
 Para compartir un informe local generado, el agente debe primero subir el archivo elegido a través de la API de subida de administración local existente (`POST /api/sessions/{session_id}/files?source=agent`, campo multipart `file`). El agente luego puede enlazar su nombre de archivo compartido único, la ruta del sandbox devuelta o la URL de descarga de la sesión. Companion resuelve estas referencias a una ID de archivo opaca existente; nunca lee una ruta del sistema de archivos no compartida. La vista previa no inicia, transmite ni controla el navegador del host. Ver [Modelo de seguridad](SECURITY.md#web-ui-hardening) para los límites de aislamiento y privacidad.
+
+### Puente de Companion
+
+El dispositivo puede actuar sobre lo que el agente menciona, sin ningún cambio de túnel. Los enlaces en una respuesta y el `code` en línea que nombra inequívocamente un archivo o un servidor localhost (subrayado cuando es accionable) abren primero un prompt. Nada se recupera ni se retransmite hasta que confirmas.
+
+| El agente menciona | Confirmas | Qué ocurre |
+|---|---|---|
+| `http://localhost:3000` (también `127.0.0.1`, `[::1]`, `0.0.0.0`) | **Abrir servidor** | El daemon emite un enlace inadivinable con un plazo de cinco minutos (una vista previa abierta lo renueva cada minuto) y retransmite `/bridge/<token>/...` a ese servidor loopback. Se abre en un marco aislado (sandbox); cerrar la vista previa termina el enlace (**Abrir en nueva pestaña** solo funciona mientras está abierta). |
+| `/work/app/out/report.html`, `~/notes.md`, `docs/guide.md`, `file:///...` | **Recuperar y ver en vista previa** o **Recuperar y descargar** | El daemon copia el archivo a los archivos compartidos de la sesión (como una subida de **Agente**). Los controles habituales de vista previa y descarga toman el control. Recuperar de nuevo actualiza la copia. |
+
+Límites, todos aplicados por el daemon, no por la interfaz:
+
+- Servidores: solo `http://` en loopback, la dirección exacta (incluido el puerto) debe aparecer en la salida del agente de la sesión, y los puertos propios de Companion (43721/43722 o sus sustitutos) nunca se puentean. Cerrar la vista previa, desactivar el puente, dejar de compartir la sesión, archivarla, revocar el dispositivo o que Pi se detenga termina los enlaces de forma permanente, incluidas las respuestas que ya se están transmitiendo; nunca se reviven. Mientras Pi está desconectado, nada se puentea. Si un cierre no puede alcanzar el daemon (sin conexión), se reintenta y el enlace expira con su plazo.
+- Cada vista previa obtiene su propio enlace, de modo que dos vistas previas de un mismo servidor nunca lo comparten (16 por dispositivo por sesión). Los puentes están limitados a 32 a la vez; las respuestas transmitidas a 100 MiB, cinco minutos y 60 segundos de inactividad; las páginas que se reescriben deben llegar en 30 segundos (10 de inactividad) o fallan con 504.
+- Archivos: la ruta (resolviendo enlaces simbólicos) debe estar dentro del directorio de trabajo de la sesión, la propia carpeta temporal de Companion de esa sesión, o `<temp>/pi-companion/.shared`. Las carpetas de otras sesiones nunca son alcanzables. Debe aparecer en la salida del agente de la sesión como una ruta completa (`report.html.bak` no avala `report.html`), ser un archivo regular dentro del límite de subida y la lista permitida de MIME, y no parecer credenciales (`.env*`, `.git`, `.ssh`, `.aws`, `*.pem`, `secrets.json`, `.git-credentials`, el propio estado de Companion, y similares). Las reglas de nombre de archivo son una red de seguridad best-effort, no una garantía; el prompt de confirmación es el control real. Una sesión que no reporta un directorio de trabajo usable no puede recuperar archivos. Lo que escribiste en un prompt no puede avalar una ruta ni un servidor. Las rutas con espacios funcionan cuando se escriben en plano o codificadas por porcentaje.
+- Las páginas proxyadas se ejecutan en un origen opaco: no se retransmiten cookies y los WebSockets no se proxyan. Las URLs raíz-relativas y las URLs absolutas al puerto puenteado (`http://localhost:3000/app.js` en `src`/`href`/`url()`/`@import`) se reescriben en HTML, CSS y JS; `fetch`/`Request`, XHR, `EventSource` y `sendBeacon` se redirigen en tiempo de ejecución. Esto es best-effort (`srcset` y las URLs construidas en script no están cubiertas). Los WebSockets (incluidos los sockets HMR) y los Web Workers no están soportados: el marco aislado tiene un origen opaco, por lo que los servidores de desarrollo con recarga caliente pueden renderizarse pero no actualizarse en vivo.
+- Las sesiones de automatización no pueden usar el puente.
+
+Ver [Modelo de seguridad](SECURITY.md#companion-bridge).
 
 ### Acceso a la cámara a través de Cloudflare u otro proxy HTTPS
 
@@ -535,4 +585,6 @@ El diseño sigue algunas reglas innegociables:
 
 ## Licencia
 
-MIT. Ver [LICENSE](LICENSE).
+Este fork se distribuye bajo la GNU Affero General Public License, versión 3.0, tal como se especifica en [LICENSE](LICENSE). El código heredado del proyecto original [pi-companion](https://github.com/ygrip/pi-companion) se proporciona bajo su licencia MIT; los archivos originales conservan sus avisos de licencia, y el texto original de la licencia se conserva en [LICENSE-MIT](LICENSE-MIT).
+
+La función opcional de túnel usa [Tailcat](https://tailscale.com/products/tailcat), que se encuentra bajo la **licencia BSD 3-Clause**; el texto completo está disponible en [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md).

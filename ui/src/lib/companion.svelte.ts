@@ -6,7 +6,7 @@ import { LiveConnection, type Connection } from './connection.ts';
 export type { Connection } from './connection.ts';
 import { ApiError, WorkspaceConnectionError, unreachableMessage, workspaceRequest } from './workspace-connection.ts';
 export { ApiError } from './workspace-connection.ts';
-import type { AskAnswers, AskRequest, GitWorktree, PairedDevice, Pairing, Session, SettingsResponse, Settings, TempFile } from './types.ts';
+import type { AskAnswers, AskRequest, GitWorktree, PairedDevice, Pairing, Session, SettingsResponse, Settings, TailcatStatus, TempFile } from './types.ts';
 
 /**
  * Single live connection to the daemon, shared by every page.
@@ -328,6 +328,8 @@ class Companion {
 
   /** Observer for session snapshot changes (device notifications hook in here). */
   onSessionChange?: (previous: Session, next: Session) => void;
+  /** Observer for tailcat tunnel status changes (live green/red/amber indicator). */
+  onTailcatUpdate?: (status: TailcatStatus) => void;
 
   private handle(message: any) {
     switch (message.type) {
@@ -378,6 +380,10 @@ class Companion {
         // Several sockets can open/close at once; coalesce refreshes.
         clearTimeout(this.devicesTimer);
         this.devicesTimer = setTimeout(() => void this.refreshDevices().catch(() => {}), 150);
+        break;
+      case 'tailcat.update':
+        const status = message.status as TailcatStatus;
+        if (status && typeof status.running === 'boolean') this.onTailcatUpdate?.(status);
         break;
       case 'bridge.event':
         this.handleBridge(message.sessionId, message.message);
