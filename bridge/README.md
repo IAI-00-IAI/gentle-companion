@@ -1,13 +1,15 @@
-# bridge — experimental web client for the tailcat tunnel
+# bridge — manual test harness for the tailcat tunnel transport
 
-This directory holds an experimental browser client for Companion's
-[Tailcat tunnel](../README.md#tailcat-tunnel). It is a static page
-(`index.html` plus plain JavaScript, no build step) that loads the
-tailcat WASM build and reaches the Companion daemon through the tunnel:
-it dials the daemon's `tc…` tunnel address and then serves HTTP
-(`/api/context`) and WebSocket (`/ws/browser`, using the `token.<t>`
-subprotocol) over the tunneled stream, the same routes the paired-device
-surface uses.
+This directory holds the tailcat tunnel transport shims shared with the
+real Companion UI, plus a static test page for exercising them. The
+HTTP-over-stream shim (`http.js`) and the WebSocket-over-stream shim
+(`ws.js`) are the single source consumed by both this page and the
+Companion UI (which imports them directly — there are no copies); this
+page (`index.html` plus plain JavaScript, no build step) remains as a
+manual harness: it loads the tailcat WASM build, dials the daemon's
+`tc…` tunnel address, and then serves HTTP (`/api/context`) and
+WebSocket (`/ws/browser`, using the `token.<t>` subprotocol) over the
+tunneled stream, the same routes the paired-device surface uses.
 
 > **Experimental.** This is a development tool for exercising the
 > tunnel, not a finished product. Expect rough edges and changes.
@@ -17,15 +19,14 @@ surface uses.
 - A running daemon with **Settings → Tunnel** enabled, so it prints a
   `tc…` tailcat address (shown in **Settings → Tunnel**, with a copy
   button and a QR code).
-- The vendor WASM distribution (see below), because the tailcat browser
-  client is not committed to this repository.
+- The vendor WASM distribution (see below), which ships in this repository.
 
 ## Building the vendor distribution
 
 The page needs the prebuilt tailcat WASM artifacts in `bridge/vendor/`:
-`main.wasm`, `main.wasm.gz` and `wasm_exec.js` (~35 MB, gitignored).
+`main.wasm`, `main.wasm.gz` and `wasm_exec.js` (~35 MB, committed to the repository now).
 They are built from the tailcat repository; see
-[vendor/README.md](vendor/README.md) for the exact build commands.
+[vendor/README.md](vendor/README.md) / [es-ES](vendor/README_es-ES.md) for the exact build commands.
 
 ## Hosting the page
 
