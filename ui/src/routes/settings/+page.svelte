@@ -32,7 +32,7 @@
   }
 
   let data = $state<SettingsResponse | null>(null);
-  let draft = $state<Settings>({ publicUrl: '', pairingTtlMinutes: 5, maxUploadMb: 25, allowedUploadTypes: [], bridgeEnabled: true, tailcatEnabled: false, tailcatAddress: '', tailcatPort: 0 });
+  let draft = $state<Settings>({ publicUrl: '', pairingTtlMinutes: 5, maxUploadMb: 25, allowedUploadTypes: [], bridgeEnabled: true, tailcatEnabled: false, tailcatAddress: '', tailcatPort: 0, deviceBind: '', pairingHttps: false, tlsSelfSigned: false });
   /** Comma or newline separated MIME patterns, edited as text. */
   let typesText = $state('');
   let saving = $state(false);
@@ -89,7 +89,10 @@
       bridgeEnabled: response.settings?.bridgeEnabled ?? true,
       tailcatEnabled: response.settings?.tailcatEnabled ?? false,
       tailcatAddress: response.settings?.tailcatAddress ?? '',
-      tailcatPort: Number(response.settings?.tailcatPort ?? 0)
+      tailcatPort: Number(response.settings?.tailcatPort ?? 0),
+      deviceBind: response.settings?.deviceBind ?? '',
+      pairingHttps: response.settings?.pairingHttps ?? false,
+      tlsSelfSigned: response.settings?.tlsSelfSigned ?? false
     };
     tailcatStatus = response.tailcatStatus ?? null;
     data = { ...response, settings };
@@ -125,7 +128,10 @@
           bridgeEnabled: draft.bridgeEnabled,
           tailcatEnabled: draft.tailcatEnabled,
           tailcatAddress: draft.tailcatAddress,
-          tailcatPort: Number(draft.tailcatPort)
+          tailcatPort: Number(draft.tailcatPort),
+          deviceBind: draft.deviceBind.trim(),
+          pairingHttps: draft.pairingHttps,
+          tlsSelfSigned: draft.tlsSelfSigned
         })
       );
       toasts.show(t('settings.toast.saved'), 'success');
@@ -269,6 +275,27 @@
             <span>{t('settings.tailcat.label')}</span>
           </label>
           <div class="field">
+            <label for="device-bind">{t('settings.device.bind.label')}</label>
+            <div class="unit">
+              <input id="device-bind" class="input" type="text" placeholder="0.0.0.0:43722" bind:value={draft.deviceBind} />
+            </div>
+            <span class="hint">{t('settings.device.bind.hint')}</span>
+          </div>
+          <div class="field">
+            <label class="check-field" for="tls-self-signed">
+              <input id="tls-self-signed" type="checkbox" bind:checked={draft.tlsSelfSigned} aria-describedby="tls-hint" />
+              <span>{t('settings.tls.label')}</span>
+            </label>
+            <span class="hint" id="tls-hint">{t('settings.tls.hint')}</span>
+          </div>
+          <div class="field">
+            <label class="check-field" for="pairing-https">
+              <input id="pairing-https" type="checkbox" bind:checked={draft.pairingHttps} aria-describedby="pairing-https-hint" />
+              <span>{t('settings.pairing.https.label')}</span>
+            </label>
+            <span class="hint" id="pairing-https-hint">{t('settings.pairing.https.hint')}</span>
+          </div>
+          <div class="field">
             <label for="tailcat-port">{t('settings.tailcat.port.label')}</label>
             <div class="unit">
               <input id="tailcat-port" class="input" type="number" min="0" max="65535" bind:value={draft.tailcatPort} />
@@ -387,6 +414,17 @@
     align-items: center;
     gap: 10px;
     min-height: 44px;
+  }
+
+  /* The global form-control rules give inputs a 40px min-height and a focus shadow that
+     look wrong on a checkbox, especially in the light theme. AutomationEditor already
+     neutralises them the same way; without this the box renders inside a stray frame. */
+  .check-field input {
+    min-height: auto;
+    width: 18px;
+    height: 18px;
+    accent-color: var(--accent);
+    box-shadow: none;
   }
 
   .narrow {

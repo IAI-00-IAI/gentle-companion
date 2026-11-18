@@ -1,6 +1,6 @@
 {
   "name": "@rgaricano/gentle-companion",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Local-first remote control for Gentle Shell sessions: live activity feed, steering, git diff, file drop and phone pairing from a single Rust daemon.",
   "keywords": [
     "pi-package",
@@ -52,6 +52,8 @@
     "daemon:service:install": "node tools/daemon-service.mjs install",
     "daemon:service:uninstall": "node tools/daemon-service.mjs uninstall",
     "daemon:service:status": "node tools/daemon-service.mjs status",
+    "client:publish": "node tools/publish-client.mjs",
+    "client:publish:check": "node tools/publish-client.mjs --check",
     "automation:mcp": "node --experimental-strip-types --no-warnings src/automation-mcp.ts",
     "pair": "node --experimental-strip-types --no-warnings src/pair-cli.ts",
     "server:dev": "npm run serve",
@@ -64,7 +66,8 @@
     "test:extension": "node --test --experimental-strip-types --no-warnings test/*.test.ts ui/automation.test.ts ui/tests/*.test.ts",
     "test:server": "cargo test --manifest-path server/Cargo.toml",
     "test:smoke": "npm run ui:build && cargo build --manifest-path server/Cargo.toml --locked && node tools/smoke-automations.mjs",
-    "test:previews": "npm run ui:build && cargo build --manifest-path server/Cargo.toml --locked && node tools/smoke-previews.mjs"
+    "test:previews": "npm run ui:build && cargo build --manifest-path server/Cargo.toml --locked && node tools/smoke-previews.mjs",
+    "knowledge:check": "python3 tools/check-knowledge.py"
   },
   "pi": {
     "extensions": [

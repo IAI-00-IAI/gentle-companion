@@ -76,6 +76,14 @@ pub(crate) fn post_json(path: &str, origin: Option<&str>, body: Value) -> HttpRe
         .unwrap()
 }
 
+pub(crate) fn put_json(path: &str, origin: Option<&str>, body: Value) -> HttpRequest<Body> {
+    request("PUT", path, origin, None)
+        .header("content-type", "application/json")
+        .header("user-agent", "TestPhone/1.0")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
 fn upload(path: &str, origin: Option<&str>, token: Option<&str>, file_name: &str, content_type: &str, data: &[u8]) -> HttpRequest<Body> {
     let boundary = "pi-companion-test-boundary";
     let mut body = format!(
@@ -127,6 +135,228 @@ async fn shared_downloads_are_private_attachments_and_sources_are_recorded() {
         assert_eq!(call(&local, get(&path, None, None)).await.0, StatusCode::FORBIDDEN);
     }
     let _ = fs::remove_dir_all(&state.temp_root).await;
+}
+
+/// The client offers a link from the plain-HTTP LAN page to the HTTPS surface, so the
+/// context has to say where that surface is. Absent when TLS is off: a link to a port
+/// nothing listens on is worse than no link.
+/// A paired phone that switches from the plain-HTTP LAN page to the HTTPS surface changes
+/// origin: same host, different scheme and port. Requiring the operator to list the HTTPS
+/// twin of every origin by hand means the switch fails with 403 until they notice — and
+/// the phone's address is not even the one in publicUrl when it is on another interface.
+/// So each allowed origin also admits its HTTPS twin on the TLS port.
+#[tokio::test]
+async fn each_allowed_origin_admits_its_https_twin() {
+    let state = test_state();
+    state.tls_port.store(43723, std::sync::atomic::Ordering::Relaxed);
+
+    let origins = device_origins(&state).await;
+    assert!(
+        origins.iter().any(|origin| origin == "https://127.0.0.1:43723"),
+        "the HTTPS twin of loopback must be allowed: {origins:?}"
+    );
+    // The plain origins stay allowed: nothing about turning TLS on may break HTTP.
+    assert!(origins.iter().any(|origin| origin.starts_with("http://")));
+
+    // A LAN origin the operator listed explicitly gets its twin too — this is the phone
+    // case: it dials the interface it is actually on, not the publicUrl address.
+    let lan = "http://192.168.43.73:43722".to_string();
+    let mut with_lan = state.clone();
+    with_lan.extra_origins = vec![lan];
+    let origins = device_origins(&with_lan).await;
+    assert!(
+        origins.iter().any(|origin| origin == "https://192.168.43.73:43723"),
+        "an explicitly allowed LAN origin needs its HTTPS twin: {origins:?}"
+    );
+}
+
+/// With TLS off there is no HTTPS surface, so no HTTPS twin may be invented.
+#[tokio::test]
+async fn no_https_twin_exists_when_tls_is_off() {
+    let state = test_state();
+    state.tls_port.store(0, std::sync::atomic::Ordering::Relaxed);
+    let origins = device_origins(&state).await;
+    assert!(
+        !origins.iter().any(|origin| origin.starts_with("https://")),
+        "TLS is off, so nothing may be allowed over HTTPS: {origins:?}"
+    );
+}
+
+/// The QR must be able to point at the HTTPS surface: a phone that pairs over plain HTTP
+/// never gets a secure context, so the app cannot be installed. The switch is explicit
+/// because the HTTPS surface is opt-in and may not be running.
+#[tokio::test]
+async fn the_pairing_qr_can_target_the_https_surface() {
+    let state = test_state();
+    state.tls_port.store(43723, std::sync::atomic::Ordering::Relaxed);
+    {
+        let mut settings = state.settings.write().await;
+        settings.public_url = "http://192.168.43.73:43722".into();
+        settings.pairing_https = true;
+    }
+    let (status, text) = call(&local_router(state.clone()), post_json("/api/pairing/start", Some(CONSOLE_ORIGIN), json!({}))).await;
+    assert_eq!(status, StatusCode::OK);
+    let response: Value = serde_json::from_str(&text).unwrap();
+    let url = response["url"].as_str().unwrap();
+    assert!(
+        url.starts_with("https://192.168.43.73:43723/pair?invite="),
+        "the QR must use the HTTPS surface on the TLS port: {url}"
+    );
+
+    // With the switch off the QR keeps the plain address, so nothing changes by default.
+    {
+        let mut settings = state.settings.write().await;
+        settings.pairing_https = false;
+    }
+    let (_, text) = call(&local_router(state.clone()), post_json("/api/pairing/start", Some(CONSOLE_ORIGIN), json!({}))).await;
+    let response: Value = serde_json::from_str(&text).unwrap();
+    assert!(response["url"].as_str().unwrap().starts_with("http://192.168.43.73:43722/pair?invite="));
+}
+
+/// Asking for an HTTPS QR when the TLS surface is not running would hand the phone a link
+/// to a closed port. The daemon falls back to plain HTTP instead.
+#[tokio::test]
+async fn the_https_qr_falls_back_when_tls_is_off() {
+    let state = test_state();
+    state.tls_port.store(0, std::sync::atomic::Ordering::Relaxed);
+    {
+        let mut settings = state.settings.write().await;
+        settings.public_url = "http://192.168.43.73:43722".into();
+        settings.pairing_https = true;
+    }
+    let (_, text) = call(&local_router(state.clone()), post_json("/api/pairing/start", Some(CONSOLE_ORIGIN), json!({}))).await;
+    let response: Value = serde_json::from_str(&text).unwrap();
+    let url = response["url"].as_str().unwrap();
+    assert!(url.starts_with("http://192.168.43.73:43722/pair?invite="), "must fall back to plain HTTP: {url}");
+}
+
+/// Trusting the certificate on a phone is the step that makes the app installable, and the
+/// guide tells the user to open https://<ip>:<tls-port>/cert.pem to get it. That route has
+/// to exist, or the instruction sends them to a 404.
+#[tokio::test]
+async fn the_https_surface_serves_its_own_certificate() {
+    let state = test_state();
+    let dir = scratch("tls-cert");
+    let (cert, _key, _) = tls::ensure_self_signed(&dir, &["companion.test".to_string()]).unwrap();
+    *state.tls_cert.write().unwrap() = Some(std::sync::Arc::new(cert.clone()));
+
+    for (router, origin) in [
+        (local_router(state.clone()), CONSOLE_ORIGIN),
+        (remote_router(state.clone()), DEVICE_ORIGIN),
+    ] {
+        let (status, body) = call(&router, get("/cert.pem", Some(origin), None)).await;
+        assert_eq!(status, StatusCode::OK, "the certificate must be downloadable");
+        assert!(body.contains("BEGIN CERTIFICATE"), "must be the PEM itself: {body}");
+    }
+
+    // With TLS off there is no certificate to hand out.
+    *state.tls_cert.write().unwrap() = None;
+    let (status, _) = call(&local_router(state.clone()), get("/cert.pem", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// `tailcat_address` is discovered by the daemon when the tunnel starts, not chosen by the
+/// user. Saving settings must not overwrite it with whatever the client sent: the settings
+/// page round-trips the whole struct, so a stale or empty value would erase the address and
+/// silently disable the tunnel fallback — the phone then goes offline the moment it leaves
+/// the LAN, because it was never told where the tunnel is.
+#[tokio::test]
+async fn saving_settings_does_not_erase_the_discovered_tunnel_address() {
+    let state = test_state();
+    let discovered = "tcpGFwWCCexampleTunnelAddress".to_string();
+    {
+        let mut settings = state.settings.write().await;
+        settings.tailcat_enabled = true;
+        settings.tailcat_address = discovered.clone();
+    }
+
+    // The client round-trips the struct with an empty address, as a stale page would.
+    let mut incoming = state.settings.read().await.clone();
+    incoming.tailcat_address = String::new();
+    incoming.max_upload_mb = 30;
+    let body = serde_json::to_value(&incoming).unwrap();
+    let (status, _) = call(&local_router(state.clone()), put_json("/api/settings", Some(CONSOLE_ORIGIN), body)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let settings = state.settings.read().await.clone();
+    assert_eq!(
+        settings.tailcat_address, discovered,
+        "the daemon-discovered tunnel address must survive a settings save"
+    );
+    assert_eq!(settings.max_upload_mb, 30, "the user's real change must still apply");
+}
+
+/// A client that sends only the fields it knows about must not reset the rest. The struct
+/// derives `Default`, so a partial body would silently turn every omitted field into its
+/// default — including `bridge_enabled` (true) and the upload limit.
+#[tokio::test]
+async fn a_partial_settings_body_does_not_reset_unrelated_fields() {
+    let state = test_state();
+    {
+        let mut settings = state.settings.write().await;
+        settings.max_upload_mb = 42;
+        settings.bridge_enabled = false;
+        settings.pairing_ttl_minutes = 30;
+    }
+    // Only the field the client actually wants to change.
+    let (status, _) = call(
+        &local_router(state.clone()),
+        put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({ "pairingHttps": true })),
+    ).await;
+    assert_eq!(status, StatusCode::OK);
+    let settings = state.settings.read().await.clone();
+    assert!(settings.pairing_https, "the requested change must apply");
+    assert_eq!(settings.max_upload_mb, 42, "an omitted field must keep its value");
+    assert!(!settings.bridge_enabled, "an omitted field must keep its value");
+    assert_eq!(settings.pairing_ttl_minutes, 30, "an omitted field must keep its value");
+}
+
+/// The TLS surface must not depend on the service environment alone.
+///
+/// `daemon.json` is rewritten from Pi's own environment every time the supervisor is
+/// reinstalled, so a TLS setting that lives only in the environment disappears silently —
+/// which is exactly what happened: the HTTPS port vanished and the phone could not connect.
+/// The switch therefore belongs in settings, next to `deviceBind`, which is persisted for
+/// the same reason.
+#[tokio::test]
+async fn the_https_switch_lives_in_settings_not_only_in_the_environment() {
+    let state = test_state();
+    {
+        let mut settings = state.settings.write().await;
+        settings.tls_self_signed = true;
+    }
+    // Persisted, so a supervisor rewrite cannot drop it.
+    let persisted = config::Persisted { settings: state.settings.read().await.clone(), devices: Vec::new() };
+    let json = serde_json::to_value(&persisted).unwrap();
+    assert_eq!(json["settings"]["tlsSelfSigned"], json!(true));
+
+    // And a settings save keeps it (it round-trips like every other user-chosen field).
+    let body = json!({ "tlsSelfSigned": false });
+    let (status, _) = call(&local_router(state.clone()), put_json("/api/settings", Some(CONSOLE_ORIGIN), body)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!state.settings.read().await.tls_self_signed, "the user's choice must apply");
+}
+
+#[tokio::test]
+async fn context_reports_the_https_port_only_when_tls_is_enabled() {
+    let state = test_state();
+    let (status, text) = call(&remote_router(state.clone()), get("/api/context", Some(DEVICE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let context: Value = serde_json::from_str(&text).unwrap();
+    assert!(
+        context.get("httpsPort").is_none(),
+        "TLS is off, so there is no HTTPS surface to link to: {context}"
+    );
+
+    {
+        let mut settings = state.settings.write().await;
+        settings.device_bind = "0.0.0.0:43722".into();
+    }
+    state.tls_port.store(43723, std::sync::atomic::Ordering::Relaxed);
+    let (status, text) = call(&remote_router(state.clone()), get("/api/context", Some(DEVICE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let context: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(context["httpsPort"], 43723);
 }
 
 #[tokio::test]
