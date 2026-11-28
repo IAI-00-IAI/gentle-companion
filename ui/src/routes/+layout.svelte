@@ -1,8 +1,5 @@
 <script lang="ts">
   import '../app.css';
-  // Generated from the gentle-shell theme catalogue by tools/theme-catalogue.mjs.
-  // Regenerate with `node tools/theme-catalogue.mjs`; never edit by hand.
-  import '../catalogue.css';
   import { onMount } from 'svelte';
   import { beforeNavigate, goto } from '$app/navigation';
   import { page, updated } from '$app/state';
