@@ -118,7 +118,12 @@ export function catalogueDir(env = process.env) {
 if (import.meta.filename === process.argv[1]) {
   const dir = catalogueDir();
   if (!dir) {
-    console.error("theme-catalogue: no catalogue found. Set GENTLE_PI_THEMES to gentle-shell/themes.");
+    // Fail rather than write an empty file: a build that silently ships no catalogue is
+    // exactly the drift this generator exists to prevent, and CI has no sibling checkout.
+    console.error(
+      "theme-catalogue: no catalogue found. Set GENTLE_PI_THEMES to a gentle-shell themes directory " +
+      "(CI must provide it, e.g. a checkout of gentle-shell, or the pinned npm package).",
+    );
     process.exit(1);
   }
   const out = "ui/src/catalogue.css";

@@ -75,3 +75,20 @@ test('a missing catalogue file fails loudly, never a silent half-emitted palette
   const dir = catalogue({ 'Gentleman-Cute': ALL['Gentleman-Cute'] });
   assert.throws(() => renderCatalogue(dir), /ENOENT|no such file/i);
 });
+
+test('CI without a catalogue fails loudly instead of building an empty stylesheet', async () => {
+  // The CLI must exit non-zero when no catalogue resolves: a green build with no
+  // catalogue is exactly the silent drift this generator exists to prevent.
+  const { execFileSync } = await import('node:child_process');
+  const { mkdtempSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { copyFileSync } = await import('node:fs');
+  const dir = mkdtempSync(join(tmpdir(), 'ci-nocat-'));
+  mkdirSync(join(dir, 'tools'), { recursive: true });
+  copyFileSync(join(import.meta.dirname, '..', 'tools', 'theme-catalogue.mjs'), join(dir, 'tools', 'theme-catalogue.mjs'));
+  assert.throws(
+    () => execFileSync(process.execPath, [join(dir, 'tools', 'theme-catalogue.mjs')], { env: { ...process.env, GENTLE_PI_THEMES: '' }, stdio: 'pipe' }),
+    (error: { status?: number }) => error.status === 1,
+  );
+});
