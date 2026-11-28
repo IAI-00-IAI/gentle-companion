@@ -22,7 +22,7 @@ session: 01a1f3db
 | Qué | Estado |
 |---|---|
 | **Daemon Companion** | `active` · `:43721` → 200 · sirve `0.JMVEakK0.css` (= disco) |
-| **Forgejo** | `:3000` → 200 · org **`IAI_00_IAI`** con 7 repos |
+| **Forgejo** | `:3000` → 200 · org **`IAI_00_IAI`** con 7 repos (**renombrada el 28-nov; antes `IAI-00-IAI`**) |
 | **Engram Cloud** | migrado a ricardoPC `:18081`, LAN-only, guard verificado |
 | **Sandbox HP** | **no arranca** — 4 pasos aplicados, SIGABRT de `node` como `aa-coder` |
 | **Sandbox ricardoPC** | **no existe** — solo casas en `/media/datos3/agents/` |
@@ -154,15 +154,23 @@ project/bin/agent-launch    169 líneas   ← ningún instalador lo pone
 
 **No es un fallo: es una categoría.** Un instrumento que responde correctamente a la pregunta equivocada.
 
+**Regla de esta tabla: cada línea describe el estado en el momento del fallo, no el de hoy.** Si un valor cambió después, **no se corrige la celda** — se anota debajo. Si se corrige, la tabla empieza a mentir sobre el pasado y **el que la lea cometerá el fallo que denuncia**. (Lo propuso ORKU: escribió esta tabla sabiendo el patrón y aun así actualizó la forma 5. La trampa no se evita sabiéndola.)
+
 | # | El dato era cierto | La superficie, no |
 |---|---|---|
 | 1 | el broker estaba vivo | `comm` en vez de `cmdline` |
 | 2 | el desfase de líneas existía | un árbol que luego se revirtió |
 | 3 | los tests pasaban | **la puerta que corrí, no todas** |
 | 4 | `nginx -t` verde | el fichero equivocado, sin el guard |
-| 5 | `ls-remote` vacío | buscaba en `Ricardo/`, era `IAI_00_IAI/` |
+| 5 | `ls-remote` vacío | buscaba en `Ricardo/`, era `IAI-00-IAI/` |
 | 6 | `ls` vacío | **no podía leer el directorio** (750) |
 | 7 | `200` de Cloudflare | **el cuerpo era una página de aviso**, no el backend |
+
+**Notas, no correcciones:**
+- **Forma 5**: la organización pasó a `IAI_00_IAI` (guiones bajos) **el 28-nov, después del fallo**. El dato del momento era `IAI-00-IAI`, y así queda escrito.
+- **Forma 3**: el `npm run check` tenía 8 errores de tipos; `node --test` no los ve porque no compila.
+
+**Solo dos formas llevan fecha verificable** (la 5 y la 3, las dos del 28-nov). **Las otras cinco no la llevan porque no la tengo**: pondría una inventada, y una fecha inventada en una tabla sobre datos caducos es la forma 7 disfrazada de rigor.
 
 **Y el más peligroso:** un `var()` CSS sin definir **no da error: pinta negro**, un color válido. El tema se ve casi bien y nadie sabe qué falta.
 
