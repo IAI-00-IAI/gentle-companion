@@ -9,11 +9,15 @@
 [data-theme='dark'] {
   color-scheme: dark;
   --bg: #1a1218;
-  /* The TEXT FIELD inside the composer (not the panel). Ricardo, choosing from
-     the captured variants: "C y C" - the field takes the tint, the panel stays
-     as it was. In dark the field sinks to near-black so there is a clear well
-     to type into: 1.41:1 against the #2a262a panel, up from 1.00:1 where the
-     field and panel were the same colour and the box was invisible. */
+  /* The TEXT FIELD inside the composer (not the panel). Ricardo chose "C y C"
+     from captured variants: the field takes the tint, the panel stays as it was.
+     In dark the field sinks to near-black so there is a clear well to type into.
+
+     Measured against the real panel token (--surface #20161e): 1.19:1.
+     An earlier version of this comment said 1.41:1 against #2a262a, a colour
+     that is not in this theme - the figure was measured against the variant I
+     had injected for comparison, not against the shipped panel. Corrected by
+     BONSAI's review; 1.19:1 is the honest number. */
   --field-bg: #000000;
   --bg-sunken: #000000;
   --surface: #20161e;
