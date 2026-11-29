@@ -50,6 +50,6 @@ test('every field the form saves is also compared for dirtiness', () => {
 test('the two booleans that gate HTTPS are compared, since toggling them is silent', () => {
 	// Named separately because these two are the exact ones Ricardo hit: a
 	// checkbox that flips with no save bar reads as "already applied".
-	assert.match(dirty[1], /draft\.tlsSelfSigned !== data!\.settings\.tlsSelfSigned/);
-	assert.match(dirty[1], /draft\.pairingHttps !== data!\.settings\.pairingHttps/);
+	assert.match(dirty![1], /draft\.tlsSelfSigned !== data!\.settings\.tlsSelfSigned/);
+	assert.match(dirty![1], /draft\.pairingHttps !== data!\.settings\.pairingHttps/);
 });
