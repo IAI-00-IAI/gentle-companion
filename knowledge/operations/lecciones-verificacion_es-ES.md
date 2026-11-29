@@ -179,3 +179,84 @@ UUIDs del documento que no existen:  0
 
 **La regla**: un identificador que solo importa cuando algo se rompe debe verificarse
 cuando nada está roto.
+
+---
+
+## 9. Probar una instancia y generalizar es el error. Probar la que motivó la regla es el mismo error con mejor prensa.
+
+**Incidente** (2026-11-29): se escribió una norma diciendo a nueve agentes que usaran
+`~/.config/forgejo/tokens/`. Medido después: `tokens/KOS` devuelve 404 y el viejo
+`kos.token` devuelve 200.
+
+La regla no se probó contra las nueve. Se probó contra el caso que la motivó — y **el caso
+que motiva una regla siempre funciona**, o no habría regla. Lo que hay que probar son las
+demás.
+
+**La comprobación mala**: verificar la ruta con la única instancia que tenías a mano.
+
+**El arreglo**: contar las instancias y probar cada una.
+
+```bash
+ls ~/.config/forgejo/tokens/ | wc -l    # ¿cuántas existen?
+# frente a
+ls ~/.config/forgejo/*.token | wc -l    # ¿cuántas reemplazaba la regla?
+```
+
+**La regla**: una norma escrita no es una norma aplicada. Mide cada instancia que la norma
+cubre, no la que la sugirió.
+
+---
+
+## 10. Un índice no es el contenido.
+
+**Incidente** (2026-11-29): se reportó que el nginx de ricardoHP no servía
+`git.torre-nueva.net`, basándose en que `ls sites-enabled/` no mostraba ningún `git.conf`.
+
+El vhost existe — dentro de `ricardohp.conf`, que sirve seis nombres.
+
+**La comprobación mala**: listar nombres de fichero y concluir qué contienen.
+
+**El arreglo**: buscar dentro de los ficheros.
+
+```bash
+grep -l "server_name git.torre-nueva.net" /etc/nginx/sites-enabled/*.conf
+```
+
+**La regla**: un nombre de fichero es una etiqueta, no una prueba. La configuración que
+sirve muchos nombres vive en un solo fichero, y el nombre del fichero no dice cuáles.
+
+---
+
+## 11. «Mi túnel está conectado» y «mi nombre llega por él» son dos preguntas, y solo una está en el log.
+
+**Incidente** (2026-11-29): `journalctl -u cloudflared` mostraba cuatro conexiones
+registradas. Eso prueba que cloudflared alcanza Cloudflare. **No** prueba que Cloudflare
+enrute `torre-nueva.net` a ese túnel — ese mapeo vive en el panel.
+
+**La comprobación mala**: leer `Registered tunnel connection` y concluir que el sitio
+público funciona.
+
+**El arreglo**: medir desde fuera de la red, o leer el panel de Cloudflare. Desde dentro,
+el DNS puede apuntar a una dirección interceptada y cada prueba local mide esa en su lugar.
+
+**La regla**: el log habla de tu extremo. El otro extremo es una medición aparte.
+
+---
+
+## 12. Una IP que responde el mismo certificado para cualquier nombre no es el servicio que crees.
+
+**Incidente** (2026-11-29): verificando extremos públicos con `--resolve` contra
+`188.114.97.5` devolvía `CN=core1.netops.test` — un certificado de laboratorio — para
+`torre-nueva.net`, `git.torre-nueva.net`, `example.com` y `cloudflare.com` por igual.
+
+**La comprobación mala**: suponer que una IP del rango de Cloudflare es Cloudflare.
+
+**El arreglo**: pedirle a la IP un nombre que no pueda tener, y comparar.
+
+```bash
+openssl s_client -connect 188.114.97.5:443 -servername cloudflare.com </dev/null \
+  | openssl x509 -noout -subject      # un certificado de laboratorio aquí significa IP interceptada
+```
+
+**La regla**: un extremo que responde idénticamente a nombres no relacionados no está
+enrutando. Está respondiendo por defecto, y toda medición a través de él habla del defecto.

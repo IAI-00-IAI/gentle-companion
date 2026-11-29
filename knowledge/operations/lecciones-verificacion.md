@@ -177,3 +177,84 @@ UUIDs in the document that do not exist:  0
 
 **The rule**: an identifier that only matters when something breaks must be verified when
 nothing is broken.
+
+---
+
+## 9. Testing one instance and generalising is the error. Testing the one that motivated the rule is the same error with better press.
+
+**Incident** (2026-11-29): a rule was written telling nine agents to use
+`~/.config/forgejo/tokens/`. Measured afterwards: `tokens/KOS` returns 404 and the old
+`kos.token` returns 200.
+
+The rule was not tested against the nine. It was tested against the case that motivated
+it — and **the case that motivates a rule always works**, or there would be no rule. What
+needs testing is the others.
+
+**The bad check**: verifying the path with the one instance you had in hand.
+
+**The fix**: count the instances, then test each.
+
+```bash
+ls ~/.config/forgejo/tokens/ | wc -l    # how many exist?
+# versus
+ls ~/.config/forgejo/*.token | wc -l    # how many the rule replaced?
+```
+
+**The rule**: a written norm is not an applied norm. Measure every instance the norm
+covers, not the one that suggested it.
+
+---
+
+## 10. An index is not the content.
+
+**Incident** (2026-11-29): it was reported that ricardoHP's nginx did not serve
+`git.torre-nueva.net`, based on `ls sites-enabled/` showing no `git.conf`.
+
+The vhost exists — inside `ricardohp.conf`, which serves six names.
+
+**The bad check**: listing file names and concluding what they contain.
+
+**The fix**: search inside the files.
+
+```bash
+grep -l "server_name git.torre-nueva.net" /etc/nginx/sites-enabled/*.conf
+```
+
+**The rule**: a file name is a label, not evidence. Config that serves many names lives
+in one file, and the file name says nothing about which names.
+
+---
+
+## 11. "My tunnel is connected" and "my name arrives through it" are two questions, and only one is in the log.
+
+**Incident** (2026-11-29): `journalctl -u cloudflared` showed four registered connections.
+That proves cloudflared reaches Cloudflare. It does **not** prove Cloudflare routes
+`torre-nueva.net` to that tunnel — that mapping lives in the panel.
+
+**The bad check**: reading `Registered tunnel connection` and concluding the public site
+works.
+
+**The fix**: measure from outside the network, or read the Cloudflare panel. From inside,
+the DNS may point at an intercepted address and every local test measures that instead.
+
+**The rule**: the log tells you about your end. The other end is a separate measurement.
+
+---
+
+## 12. An IP that answers the same certificate for every name is not the service you think.
+
+**Incident** (2026-11-29): verifying public endpoints with `--resolve` against
+`188.114.97.5` returned `CN=core1.netops.test` — a lab certificate — for `torre-nueva.net`,
+`git.torre-nueva.net`, `example.com` and `cloudflare.com` alike.
+
+**The bad check**: assuming an IP in Cloudflare's range is Cloudflare.
+
+**The fix**: ask the IP for a name it cannot own, and compare.
+
+```bash
+openssl s_client -connect 188.114.97.5:443 -servername cloudflare.com </dev/null \
+  | openssl x509 -noout -subject      # a lab cert here means the IP is intercepted
+```
+
+**The rule**: an endpoint that answers identically for unrelated names is not routing.
+It is answering by default, and every measurement through it is about the default.
