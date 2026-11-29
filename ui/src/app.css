@@ -5,6 +5,17 @@
  *   sidebar · page content · feeds/lists/code blocks inside panels.
  */
 
+/* Palettes from the gentle-shell catalogue. Generated - do not hand-edit.
+   Applied via [data-catalogue] on <html>; see lib/theme.svelte.ts.
+
+   `@import` must precede other rules, so this cannot move below :root. The
+   catalogue therefore wins on specificity instead of order: it targets
+   `[data-theme='dark'][data-catalogue='...']`, which is two attributes against
+   the theme block's one. With a single attribute they tied and the Companion
+   tokens won by document order - measured: the attribute was set and every
+   token still resolved to #1a1218. */
+@import './catalogue.css';
+
 :root,
 [data-theme='dark'] {
   color-scheme: dark;

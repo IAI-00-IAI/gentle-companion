@@ -5,7 +5,7 @@
   import Icon, { type IconName } from '#lib/Icon.svelte';
   import { companion } from '#lib/companion.svelte.ts';
   import DevicePermissions from '#lib/DevicePermissions.svelte';
-  import { theme, type ThemePreference } from '#lib/theme.svelte.ts';
+  import { theme, CATALOGUE_THEMES, type ThemePreference, type CatalogueTheme } from '#lib/theme.svelte.ts';
   import { langStore, setLang, LOCALES, localeName, t } from '#lib/i18n.svelte.ts';
   import { errorMessage, toasts } from '#lib/toast.svelte.ts';
   import type { Settings, SettingsResponse, TailcatStatus } from '#lib/types.ts';
@@ -71,6 +71,17 @@
     { value: 'light' as ThemePreference, label: t('settings.theme.light.label'), hint: t('settings.theme.light.hint'), icon: 'sun' as IconName },
     { value: 'dark' as ThemePreference, label: t('settings.theme.dark.label'), hint: t('settings.theme.dark.hint'), icon: 'moon' as IconName }
   ]);
+
+  // Palettes from the gentle-shell catalogue. Ricardo: "Que se adopten los temas
+  // de gentle-shell." Only the dark palettes exist there, so the control is
+  // disabled in the light theme and says why rather than silently doing nothing.
+  const catalogues = $derived(
+    CATALOGUE_THEMES.map((value) => ({
+      value,
+      label: t(`settings.catalogue.${value}.label`),
+      hint: t(`settings.catalogue.${value}.hint`)
+    }))
+  );
 
   const statusClass = (status: TailcatStatus) => {
     if (status.running) return 'ok';
@@ -176,6 +187,30 @@
         </button>
       {/each}
     </div>
+  </section>
+
+  <section class="card tile section" aria-labelledby="catalogue">
+    <div class="section-copy">
+      <h2 id="catalogue">{t('settings.catalogue.label')}</h2>
+      <p class="muted">{t('settings.catalogue.hint')}</p>
+    </div>
+    <div class="themes catalogue" role="radiogroup" aria-labelledby="catalogue">
+      {#each catalogues as option (option.value)}
+        <button
+          class="theme-option"
+          role="radio"
+          aria-checked={theme.catalogue === option.value}
+          disabled={theme.resolved !== 'dark'}
+          onclick={() => theme.setCatalogue(option.value)}>
+          <span class="swatch catalogue-{option.value}" aria-hidden="true"><Icon name="sparkle" /></span>
+          <strong>{option.label}</strong>
+          <span class="subtle">{option.hint}</span>
+        </button>
+      {/each}
+    </div>
+    {#if theme.resolved !== 'dark'}
+      <p class="muted catalogue-note">{t('settings.catalogue.darkonly')}</p>
+    {/if}
   </section>
 
   <section class="card tile section" aria-labelledby="language">
@@ -630,6 +665,44 @@
   .swatch.system {
     background: linear-gradient(135deg, #f8f5f7 0 50%, #1a1218 50% 100%);
     color: #F095C8;
+  }
+
+  /* The catalogue has four options, not three: copying .themes verbatim would
+   * put four cards in a three-column grid. */
+  .themes.catalogue {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  .theme-option:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
+  /* Swatches read their own palette, so the preview cannot drift from the
+   * tokens catalogue.css actually applies. */
+  .swatch.catalogue-none {
+    background: #1a1218;
+    color: #FFB1DD;
+  }
+
+  .swatch.catalogue-cute {
+    background: #060407;
+    color: #F095C8;
+  }
+
+  .swatch.catalogue-gentle {
+    background: #06080f;
+    color: #E0C15A;
+  }
+
+  .swatch.catalogue-sexy {
+    background: #060407;
+    color: #F43888;
+  }
+
+  .catalogue-note {
+    margin: 10px 0 0;
+    font-size: 0.82rem;
   }
 
   .savebar {
