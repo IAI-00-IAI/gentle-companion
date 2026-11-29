@@ -1,3 +1,12 @@
+---
+type: Reference
+title: Inventario de volúmenes de ricardoPC
+description: "Cada volumen con UUID, dispositivo, tamaño, espacio libre y contenido. UUID verificados contra blkid: cero inventados."
+tags: [operations, storage, inventory]
+status: stable
+generated: { by: agent:INFRA/infrastructure, at: 2026-11-29T18:10:00Z }
+---
+
 # Inventario de volúmenes de ricardoPC
 
 **Fecha**: 2026-11-28

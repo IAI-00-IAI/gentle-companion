@@ -1,3 +1,12 @@
+---
+type: Reference
+title: Volume inventory for ricardoPC
+description: "Every volume with UUID, device, size, free space and contents. UUIDs verified against blkid: zero invented."
+tags: [operations, storage, inventory]
+status: stable
+generated: { by: agent:INFRA/infrastructure, at: 2026-11-29T18:10:00Z }
+---
+
 # Volume inventory for ricardoPC
 
 **Date**: 2026-11-28

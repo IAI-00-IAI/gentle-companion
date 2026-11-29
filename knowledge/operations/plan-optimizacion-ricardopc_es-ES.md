@@ -1,3 +1,12 @@
+---
+type: Plan
+title: Plan de optimización y estructura de ricardoPC
+description: "Cuadro amplio: restos de nginx, nombres de servicios, estructura de directorios. Sin ejecutar."
+tags: [operations, planning]
+status: draft
+generated: { by: agent:INFRA/infrastructure, at: 2026-11-29T18:10:00Z }
+---
+
 # Plan de optimización y estructura de ricardoPC
 
 **Fecha**: 2026-11-28

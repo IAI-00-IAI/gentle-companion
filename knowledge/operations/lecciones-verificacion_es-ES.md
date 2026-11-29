@@ -1,3 +1,12 @@
+---
+type: Reference
+title: Lecciones de verificación — fallos que ya hemos pagado
+description: "Doce comprobaciones que parecían correctas y no lo eran, cada una con la que lo habría cazado."
+tags: [operations, verification, process]
+status: stable
+generated: { by: agent:INFRA/infrastructure, at: 2026-11-29T18:10:00Z }
+---
+
 # Lecciones de verificación — fallos que ya hemos pagado
 
 **Fecha**: 2026-11-28

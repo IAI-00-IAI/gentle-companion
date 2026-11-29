@@ -1,3 +1,12 @@
+---
+type: Plan
+title: Plan de estructura de volúmenes en ricardoPC
+description: "Qué hacer con el espacio y qué no tocar. Nada se limpia hasta que Ricardo lo revise."
+tags: [operations, storage, planning]
+status: draft
+generated: { by: agent:INFRA/infrastructure, at: 2026-11-29T18:10:00Z }
+---
+
 # Plan de estructura de volúmenes en ricardoPC
 
 **Fecha**: 2026-11-28

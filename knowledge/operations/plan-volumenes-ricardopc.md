@@ -1,3 +1,12 @@
+---
+type: Plan
+title: Volume layout plan for ricardoPC
+description: "What to do with the space and what not to touch. Nothing is cleaned until Ricardo reviews it."
+tags: [operations, storage, planning]
+status: draft
+generated: { by: agent:INFRA/infrastructure, at: 2026-11-29T18:10:00Z }
+---
+
 # Volume layout plan for ricardoPC
 
 **Date**: 2026-11-28

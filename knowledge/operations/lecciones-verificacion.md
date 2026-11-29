@@ -1,3 +1,12 @@
+---
+type: Reference
+title: Verification lessons — failures we have already paid for
+description: "Twelve checks that looked correct and were not, each with the check that would have caught it."
+tags: [operations, verification, process]
+status: stable
+generated: { by: agent:INFRA/infrastructure, at: 2026-11-29T18:10:00Z }
+---
+
 # Verification lessons — failures we have already paid for
 
 **Date**: 2026-11-28

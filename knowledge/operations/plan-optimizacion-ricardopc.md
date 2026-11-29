@@ -1,3 +1,12 @@
+---
+type: Plan
+title: Optimisation and layout plan for ricardoPC
+description: "Wider picture: nginx leftovers, service naming, directory layout. Nothing executed."
+tags: [operations, planning]
+status: draft
+generated: { by: agent:INFRA/infrastructure, at: 2026-11-29T18:10:00Z }
+---
+
 # Optimisation and layout plan for ricardoPC
 
 **Date**: 2026-11-28
