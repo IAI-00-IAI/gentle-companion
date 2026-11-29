@@ -208,3 +208,23 @@ inventario previo y sin `rm` hasta tener el mapa.
 
 `Risk: item 5` — las Fases 2 y 3 tocan nginx y systemd de la máquina que sirve el portal.
 Cada cambio va con `nginx -t` y verificación posterior.
+
+---
+
+## Funcionalidades aplazadas (no son infraestructura, se anotan aquí para no perderlas)
+
+Son cambios de producto dentro del daemon, no trabajo de servidor. Se registran porque se
+pidieron y ningún agente debería implementarlos sin una decisión.
+
+### Companion con backend PostgreSQL configurable
+
+**Pedido** por Ricardo, 2026-11-29. **Estado**: RFC escrita, sin implementar, sin prisa.
+
+`knowledge/architecture/companion-state-backend_es-ES.md` — tres opciones con diagramas,
+cuatro preguntas de diseño abiertas, y la medición que lo reencuadra: el daemon guarda
+115 KB de JSON y no tiene ningún driver de base de datos, así que es funcionalidad, no una
+bandera de configuración.
+
+**Pregunta abierta que puede volverlo innecesario**: la base solo hace falta si las dos
+instancias deben *servir* Companion. Si una solo debe *relevar*, el arreglo actual de dos
+túneles ya lo da.

@@ -207,3 +207,22 @@ inventory and no `rm` until the map exists.
 
 `Risk: item 5` — Phases 2 and 3 touch nginx and systemd on the machine serving the
 portal. Every change goes with `nginx -t` and later verification.
+
+---
+
+## Deferred features (not infrastructure, tracked here so they are not lost)
+
+These are product changes inside the daemon, not server work. Recorded because they
+were requested and neither agent should implement them without a decision.
+
+### Companion with a configurable PostgreSQL backend
+
+**Requested** by Ricardo, 2026-11-29. **Status**: RFC written, not implemented, no rush.
+
+`knowledge/architecture/companion-state-backend.md` — three options with diagrams, four
+open design questions, and the measurement that reframes it: the daemon stores 115 KB of
+JSON and has no database driver at all, so this is a feature, not a configuration flag.
+
+**Open question that may make it unnecessary**: the database is only needed if both
+instances must *serve* Companion. If one only needs to *take over*, the current two-tunnel
+arrangement already gives that.
