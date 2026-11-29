@@ -2,7 +2,7 @@
    Regenerate: node tools/theme-catalogue.mjs
    Source: GENTLE_PI_THEMES (defaults to a sibling gentle-shell checkout). */
 
-[data-catalogue='cute'] {
+[data-theme='dark'][data-catalogue='cute'] {
   --bg: #060407;
   --surface: #100A0F;
   --border: #563040;
@@ -19,7 +19,7 @@
   --tool-pending-bg: #100A0F;
 }
 
-[data-catalogue='gentle'] {
+[data-theme='dark'][data-catalogue='gentle'] {
   /* not in this theme, Companion value kept: --accent-hover (activePink), --deep-pink (deepPink), --danger (error) */
   --bg: #06080f;
   --surface: #06080f;
@@ -34,7 +34,7 @@
   --tool-pending-bg: #0d0f14;
 }
 
-[data-catalogue='sexy'] {
+[data-theme='dark'][data-catalogue='sexy'] {
   --bg: #060407;
   --surface: #100A0F;
   --border: #563040;

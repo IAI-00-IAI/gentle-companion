@@ -39,8 +39,11 @@ test('an unconfigured build emits nothing, so the hand-written blocks stay autho
 
 test('every catalogue theme becomes one data-catalogue block, with the mapped tokens', () => {
   const css = renderCatalogue(catalogue(ALL));
-  for (const selector of ['cute', 'gentle', 'sexy']) assert.ok(css.includes(`[data-catalogue='${selector}']`), selector);
-  assert.match(css, /\[data-catalogue='cute'\] \{\n {2}--bg: #060407;/);
+  // Two attributes, so the block wins on specificity: `[data-catalogue]` alone ties with
+  // app.css's `[data-theme='dark']` and loses on order, because @import must come first.
+  for (const selector of ['cute', 'gentle', 'sexy']) assert.ok(css.includes(`[data-theme='dark'][data-catalogue='${selector}']`), selector);
+  assert.match(css, /\[data-theme='dark'\]\[data-catalogue='cute'\] \{\n {2}--bg: #060407;/);
+  assert.ok(!/^\[data-catalogue=/m.test(css), 'a bare data-catalogue selector would lose the cascade');
   assert.match(css, /--accent: #F095C8;/);
   assert.match(css, /--accent-hover: #FFB1DD;/);
 });

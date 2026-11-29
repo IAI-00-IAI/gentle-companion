@@ -90,7 +90,11 @@ export function renderCatalogue(catalogueDir) {
   if (!catalogueDir) return "";
   const blocks = Object.entries(DARK_THEMES).map(([selector, theme]) => {
     const text = declarations(join(catalogueDir, `${theme}.json`), theme);
-    return `[data-catalogue='${selector}'] {\n${text}\n}`;
+    // Two attributes, not one: `[data-catalogue]` alone has the same specificity as
+    // app.css's `[data-theme='dark']`, and with equal specificity the later rule wins —
+    // which is app.css's block, because @import must precede other rules. Two attributes
+    // win by specificity instead of by order, so the import position stops mattering.
+    return `[data-theme='dark'][data-catalogue='${selector}'] {\n${text}\n}`;
   });
   return [
     "/* GENERATED from the gentle-shell theme catalogue — do not edit by hand.",
