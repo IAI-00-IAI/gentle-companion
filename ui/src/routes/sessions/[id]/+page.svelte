@@ -313,12 +313,44 @@
     pinnedTop = feedEl.scrollTop;
   }
 
+  // Loading older activity, and the height to restore after prepending.
+  let loadingOlder = $state(false);
+  let olderError = $state(false);
+
   function onFeedScroll() {
     if (!feedEl) return;
     if (feedEl.scrollTop === pinnedTop) return;
     pinnedTop = -1;
     follow = feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight < 48;
     if (follow) unseen = 0;
+    // Near the top: ask for one older page. The guard inside the store means a
+    // flick cannot drain the log, and `loadingOlder` keeps the indicator honest
+    // without blocking a second request the store would reject anyway.
+    if (feedEl.scrollTop < 160) void loadOlder();
+  }
+
+  async function loadOlder() {
+    if (loadingOlder || !companion.hasOlderActivity(id)) return;
+    loadingOlder = true;
+    olderError = false;
+    // A prepend pushes everything down by the height of what was added. Measure
+    // before and after, then restore the reader's position - otherwise the text
+    // they were reading jumps out from under them. There is no anchor element to
+    // scrollIntoView: the feed re-renders as one list.
+    const container = feedEl;
+    const before = container ? container.scrollHeight : 0;
+    try {
+      const more = await companion.loadOlderActivity(id);
+      if (more === false && !companion.hasOlderActivity(id)) return;
+      await tick();
+      if (!container) return;
+      const after = container.scrollHeight;
+      if (after > before) container.scrollTop += after - before;
+    } catch {
+      olderError = true;
+    } finally {
+      loadingOlder = false;
+    }
   }
 
   function jumpToLatest() {
@@ -644,6 +676,13 @@ $effect(() => { $langStore; });
             <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
             <div class="feed scroll" bind:this={feedEl} use:previewLinks={{ sessionId: id, files, loadFiles: previewFileList, onpreview: showPreview, onerror: previewError }} onscroll={onFeedScroll} tabindex="0" aria-label={t('session.detail.activity.aria')}>
               <p class="line banner" aria-label={t('session.detail.sessiondir')}><span class="glyph">~</span><span title={session.cwd}>{prettyPath(session.cwd)}</span></p>
+              {#if loadingOlder}
+                <p class="line dim older-note" role="status"><span class="glyph">…</span><span>{t('session.detail.activity.loadingolder')}</span></p>
+              {:else if olderError}
+                <p class="line dim older-note" role="status"><span class="glyph">!</span><span>{t('session.detail.activity.olderfailed')}</span></p>
+              {:else if !companion.hasOlderActivity(id) && feed.length > 0}
+                <p class="line dim older-note" role="status"><span class="glyph">·</span><span>{t('session.detail.activity.oldest')}</span></p>
+              {/if}
               {#if feed.length === 0}
                 <p class="line dim"><span class="glyph">#</span><span>{t('session.detail.activity.empty')}</span></p>
               {:else}
@@ -1172,6 +1211,14 @@ $effect(() => { $langStore; });
   .dim,
   .lifecycle {
     color: var(--term-dim);
+  }
+
+  /* The older-activity note sits at the top of the feed. It must not look like
+     content: it is a boundary, so it is dim, small and non-interactive. */
+  .older-note {
+    font-size: 0.78rem;
+    opacity: 0.75;
+    justify-content: center;
   }
 
   .banner {
