@@ -55,6 +55,14 @@
         draft.bridgeEnabled !== data!.settings.bridgeEnabled ||
         draft.tailcatEnabled !== data!.settings.tailcatEnabled ||
         Number(draft.tailcatPort) !== data!.settings.tailcatPort ||
+        // Four fields saved by save() but missing from this comparison. Toggling
+        // any of them left `dirty` false, so the save bar never appeared and the
+        // change could not be persisted at all - the UI showed the box checked
+        // and silently dropped it. Ricardo: "solo 1 dispara el guardar".
+        draft.tlsSelfSigned !== data!.settings.tlsSelfSigned ||
+        draft.pairingHttps !== data!.settings.pairingHttps ||
+        draft.deviceBind.trim() !== data!.settings.deviceBind ||
+        draft.tailcatAddress.trim() !== data!.settings.tailcatAddress ||
         parseTypes(typesText).join(',') !== (data!.settings.allowedUploadTypes ?? []).join(','))
   );
 
