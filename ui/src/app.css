@@ -1,3 +1,8 @@
+/* Generated from the gentle-shell theme catalogue by tools/theme-catalogue.mjs.
+   Imported here, not in a component, so every page gets it and regenerating the
+   file needs no second edit. */
+@import './catalogue.css';
+
 /*
  * Gentle Companion design system.
  * Warm rose on plum (dark) or paper (light), matching gentle-shell.

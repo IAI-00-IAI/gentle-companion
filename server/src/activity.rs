@@ -70,6 +70,73 @@ impl ActivityLog {
         json!({ "seq": self.seq, "messages": self.messages })
     }
 
+    /// A bounded slice of the log, for the paginated feed.
+    ///
+    /// Contract (PINTO, v2): four request shapes, one response shape.
+    ///
+    ///   none                         the whole log, byte-identical to `snapshot()`
+    ///   limit only                   the `limit` most recent entries
+    ///   before=<seq>&limit           the `limit` newest entries with `seq < before`
+    ///   since=<seq>&limit            the `limit` oldest entries with `seq > since`
+    ///
+    /// `before` and `since` are both exclusive. The route rejects them together with a
+    /// 400 rather than silently preferring one, because `hasMore` cannot mean two
+    /// directions at once and a client that guessed wrong would read "no more" for "no
+    /// more in the other direction".
+    ///
+    /// `hasMore` always answers the same question: **is there more in the direction the
+    /// caller was looking?** With `since`, that is newer than the last entry returned;
+    /// otherwise it is older than the first.
+    ///
+    /// It does not promise full history. The deque keeps `MAX_MESSAGES` and drops the
+    /// rest, so `hasMore: false` means "nothing more in this buffer", not "nothing more
+    /// ever happened". Claiming otherwise would be the silent-lie pattern.
+    pub fn page(&self, since: Option<u64>, before: Option<u64>, limit: Option<usize>) -> Value {
+        // No bounds and no limit: the caller wants the snapshot, and must get exactly it.
+        if since.is_none() && before.is_none() && limit.is_none() {
+            return self.snapshot();
+        }
+
+        let total = self.messages.len();
+        let limit = limit.unwrap_or(total).min(total);
+
+        // Collect the window as (start, end) over the deque, so slicing is one operation.
+        let (start, end) = if let Some(since) = since {
+            // Forward: everything strictly newer, oldest first, capped at `limit`.
+            let start = self.messages.iter().position(|m| m["seq"].as_u64().unwrap_or(0) > since).unwrap_or(total);
+            (start, (start + limit).min(total))
+        } else if let Some(before) = before {
+            // Backward: everything strictly older, the newest `limit` of those, in order.
+            let end = self
+                .messages
+                .iter()
+                .position(|m| m["seq"].as_u64().unwrap_or(0) >= before)
+                .unwrap_or(total);
+            (end.saturating_sub(limit), end)
+        } else {
+            // No direction: the most recent `limit`.
+            (total.saturating_sub(limit), total)
+        };
+
+        let messages: Vec<Value> = self.messages.iter().skip(start).take(end - start).cloned().collect();
+
+        let has_more = if since.is_some() {
+            end < total
+        } else if start > 0 {
+            true
+        } else {
+            false
+        };
+
+        let oldest = messages.first().and_then(|m| m["seq"].as_u64()).unwrap_or(0);
+        json!({
+            "seq": self.seq,
+            "messages": messages,
+            "hasMore": has_more,
+            "oldestSeq": oldest,
+        })
+    }
+
     /// Whether anything the agent or its tools produced contains `needle`. What people typed
     /// into the companion is excluded, so a prompt cannot vouch for a path or URL.
     pub fn mentions(&self, needle: &str, kind: MentionKind) -> bool {
@@ -143,6 +210,14 @@ impl ActivityStore {
 
     pub fn snapshot(&self, session_id: &str) -> Value {
         self.logs.get(session_id).map(ActivityLog::snapshot).unwrap_or_else(|| json!({ "seq": 0, "messages": [] }))
+    }
+
+    /// Paginated view. A session with no log yet answers with an empty page, not a 404:
+    /// the session may exist and simply have produced nothing.
+    pub fn page(&self, session_id: &str, since: Option<u64>, before: Option<u64>, limit: Option<usize>) -> Value {
+        self.logs.get(session_id).map(|log| log.page(since, before, limit)).unwrap_or_else(|| {
+            json!({ "seq": 0, "messages": [], "hasMore": false, "oldestSeq": 0 })
+        })
     }
 
     pub fn remove(&mut self, session_id: &str) {
@@ -256,5 +331,108 @@ mod tests {
         let answer = user_message(&json!({"type":"ask_answer","answers":{"a":["x","y"],"b":["z"]}})).unwrap();
         assert!(answer["payload"]["text"].as_str().unwrap().contains("x, y"));
         assert!(user_message(&json!({"type":"git_diff"})).is_none());
+    }
+
+    // --- pagination (contract v2, PINTO) ---------------------------------------
+    //
+    // Four rules, each asserted:
+    //   1. no parameters        -> byte-identical to today (the one that must not break)
+    //   2. limit only           -> the N most recent
+    //   3. before=<seq>         -> the N immediately older, EXCLUSIVE
+    //   4. since=<seq>          -> the N immediately newer, EXCLUSIVE
+    // hasMore always means "there is more in the direction you asked about".
+
+    /// Build a log with `n` distinct entries, seq 1..=n.
+    fn log_with(n: usize) -> ActivityLog {
+        let mut log = ActivityLog::default();
+        for i in 1..=n {
+            log.record(json!({"type":"event","event":format!("e{i}"),"payload":{}}));
+        }
+        log
+    }
+
+    fn seqs(page: &Value) -> Vec<u64> {
+        page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["seq"].as_u64().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn no_parameters_is_identical_to_the_old_snapshot() {
+        let log = log_with(5);
+        // page() with no bounds must equal snapshot() exactly, key for key.
+        assert_eq!(log.page(None, None, None), log.snapshot());
+    }
+
+    #[test]
+    fn limit_alone_returns_the_most_recent() {
+        let log = log_with(10);
+        let page = log.page(None, None, Some(3));
+        assert_eq!(seqs(&page), vec![8, 9, 10], "the last three, in order");
+        assert_eq!(page["hasMore"], json!(true), "there are older entries");
+        assert_eq!(page["oldestSeq"], json!(8));
+    }
+
+    #[test]
+    fn before_is_exclusive_and_pages_backwards() {
+        let log = log_with(10);
+        let page = log.page(None, Some(8), Some(3));
+        assert_eq!(seqs(&page), vec![5, 6, 7], "strictly older than 8, three newest of those");
+        assert_eq!(page["hasMore"], json!(true));
+
+        // The oldest page: nothing older exists, so hasMore is false.
+        let oldest = log.page(None, Some(3), Some(5));
+        assert_eq!(seqs(&oldest), vec![1, 2]);
+        assert_eq!(oldest["hasMore"], json!(false), "nothing below seq 1");
+    }
+
+    #[test]
+    fn since_is_exclusive_and_pages_forwards() {
+        let log = log_with(10);
+        let page = log.page(Some(7), None, Some(3));
+        assert_eq!(seqs(&page), vec![8, 9, 10]);
+        assert_eq!(page["hasMore"], json!(false), "nothing newer than seq 10");
+
+        let partial = log.page(Some(7), None, Some(2));
+        assert_eq!(seqs(&partial), vec![8, 9]);
+        assert_eq!(partial["hasMore"], json!(true), "seq 10 is still newer");
+    }
+
+    #[test]
+    fn paginated_request_never_returns_the_whole_snapshot() {
+        // The guard PINTO asked for: if a bounded request returns everything, this fails.
+        let log = log_with(200);
+        let page = log.page(None, None, Some(10));
+        assert_eq!(seqs(&page).len(), 10, "a limit of 10 must not return 200 entries");
+        assert!(seqs(&page).len() < log.snapshot()["messages"].as_array().unwrap().len());
+    }
+
+    #[test]
+    fn an_empty_log_pages_to_an_empty_page() {
+        let log = ActivityLog::default();
+        let page = log.page(None, None, Some(10));
+        assert_eq!(seqs(&page).len(), 0);
+        assert_eq!(page["hasMore"], json!(false));
+    }
+
+    #[test]
+    fn limit_zero_returns_nothing_but_does_not_panic() {
+        let log = log_with(5);
+        let page = log.page(None, None, Some(0));
+        assert_eq!(seqs(&page).len(), 0);
+    }
+
+    #[test]
+    fn rejecting_both_directions_is_the_route_s_decision_not_the_log_s() {
+        // page() itself accepts both and lets `since` win, because it is a pure function.
+        // The 400 lives in the route (ActivityQuery::bounds). This test pins the reason:
+        // the two are mutually exclusive by contract, so nothing downstream should rely
+        // on page() resolving the conflict on its own.
+        let log = log_with(10);
+        let page = log.page(Some(2), Some(8), Some(3));
+        assert_eq!(seqs(&page), vec![3, 4, 5], "since wins inside page(); the route must refuse first");
     }
 }
