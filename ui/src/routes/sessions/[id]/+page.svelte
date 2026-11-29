@@ -1896,12 +1896,22 @@ $effect(() => { $langStore; });
     min-height: 42px;
     max-height: min(180px, 24dvh);
     padding: 10px;
-    border: 0;
-    /* Ricardo: the field, not the panel. It was , so the field and
-       the white panel were one shape (1.00:1) and there was no box to see - the
-       reason "no se distingue el cuadro de entrada". The tinted field gives the
-       caret somewhere to live and marks where typing goes before you click. */
+    /* Ricardo: the field, not the panel. It used to be `transparent`, so the
+       field and the panel were one shape and there was no box to see - the
+       reason "no se distingue el cuadro de entrada".
+
+       The tinted surface now does the work in the light theme. In dark it could
+       not: measured dE against the panel is 11.7 for pure black, and going
+       darker is impossible, so no background change can separate them further -
+       contrast ratio (1.19:1) cannot express the difference and neither can a
+       darker fill.
+
+       So the dark field gets a border instead. #7d5874 measures 3.52:1 against
+       the #000000 field and 2.95:1 against the #20161e panel, which is the
+       WCAG 1.4.11 threshold for a non-text component boundary. The light theme
+       keeps borderless because its tint already separates (dE 15.2). */
     background: var(--field-bg);
+    border: 1px solid transparent;
     border-radius: 12px;
     color: var(--term-text);
     caret-color: var(--term-accent);
@@ -1909,6 +1919,10 @@ $effect(() => { $langStore; });
     resize: none;
     overflow-y: auto;
     outline: none;
+  }
+
+  :global([data-theme='dark']) .prompt-row textarea {
+    border-color: #7d5874;
   }
   .prompt-row textarea::placeholder { color: var(--term-dim); }
   .composer-bar { display: flex; align-items: center; gap: 8px; min-width: 0; }
