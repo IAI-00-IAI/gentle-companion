@@ -260,3 +260,30 @@ openssl s_client -connect 188.114.97.5:443 -servername cloudflare.com </dev/null
 
 **La regla**: un extremo que responde idénticamente a nombres no relacionados no está
 enrutando. Está respondiendo por defecto, y toda medición a través de él habla del defecto.
+
+---
+
+## Doce no bastan, y esto es la prueba
+
+**2026-11-29, por la tarde.** El caso 3 de este documento se escribió por la mañana: *un
+comando que termina bien no necesariamente ha hecho algo.* Esa misma tarde, la misma
+persona editó `/etc/hosts` con `sudo su -c 'cat >> ... <<EOF'`. El heredoc no se expandió
+bajo `su`; el comando devolvió éxito y no escribió nada. Se detectó solo porque `getent`
+seguía devolviendo la dirección equivocada.
+
+Después, el reintento, hecho bien, **se ejecutó dos veces** y dejó el bloque duplicado:
+19 líneas idénticas con el mismo comentario, las dos copias con la misma fecha.
+
+**Escribir la lección no inmuniza contra la lección.** Saber que hay una trampa no es lo
+mismo que evitarla: la trampa no se caza con memoria, se caza con una comprobación que
+corre siempre.
+
+**Lo que habría cazado las dos**: contar el efecto.
+
+```bash
+grep -c "git.torre-nueva.net" /etc/hosts    # debe ser 1
+getent hosts git.torre-nueva.net            # debe mostrar la dirección buscada
+```
+
+**La regla**: para cada lección de arriba hay una comprobación de una línea. Corre la
+comprobación; no recuerdes la lección.

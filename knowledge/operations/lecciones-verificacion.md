@@ -258,3 +258,30 @@ openssl s_client -connect 188.114.97.5:443 -servername cloudflare.com </dev/null
 
 **The rule**: an endpoint that answers identically for unrelated names is not routing.
 It is answering by default, and every measurement through it is about the default.
+
+---
+
+## Twelve are not enough, and this is the proof
+
+**2026-11-29, evening.** Case 3 of this document was written in the morning: *a command
+that succeeds has not necessarily done anything.* That afternoon, the same person edited
+`/etc/hosts` with `sudo su -c 'cat >> ... <<EOF'`. The heredoc did not expand under `su`;
+the command returned success and wrote nothing. It was caught only because `getent`
+still returned the wrong address.
+
+Then the retry, done properly, **ran twice** and left the block duplicated — 19 identical
+lines with the same comment, both copies dated the same day.
+
+**Writing the lesson did not immunise against the lesson.** Knowing a trap is not the
+same as avoiding it: the trap is not caught by memory, it is caught by a check that runs
+every time.
+
+**What would have caught both**: count the effect.
+
+```bash
+grep -c "git.torre-nueva.net" /etc/hosts    # must be 1
+getent hosts git.torre-nueva.net            # must show the intended address
+```
+
+**The rule**: for every lesson above, there is a one-line check. Run the check; do not
+recall the lesson.
