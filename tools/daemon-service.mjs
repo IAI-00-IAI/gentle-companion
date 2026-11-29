@@ -21,8 +21,8 @@ import { delimiter, join } from "node:path";
 import { promisify } from "node:util";
 
 const exec = promisify(execFile);
-const name = "pi-companion";
-const label = "dev.pi-companion.daemon";
+const name = "gentle-companion";
+const label = "dev.gentle-companion.daemon";
 const taskName = "Pi Companion";
 
 function die(msg) {
@@ -153,14 +153,42 @@ async function writeSupervisorFiles(dir, binary) {
 
 // --- Platform registration ---------------------------------------------------
 
+// Guard: the unit name must match the one already installed. A rename here that
+// does not match the live unit silently installs a SECOND daemon under the old
+// name, both enabled, and the older one keeps the ports -- so the new one opens,
+// fails to bind, exits, and its supervisor retries forever while the port keeps
+// answering 200. Measured 2026-11-29: two units, two supervisors, same ports.
+function assertUnitNameMatchesInstall() {
+  const installed = join(homedir(), ".config", "systemd", "user");
+  const ours = join(installed, name + ".service");
+  const legacy = join(installed, "pi-companion.service");
+  if (name === "pi-companion") {
+    // Writing the legacy name again is what resurrected the duplicate unit.
+    die(
+      `refusing to install a unit named "pi-companion": that is the retired name.\n` +
+        `Rename to "gentle-companion" or the retired unit will come back and fight\n` +
+        `for the same ports. See the rename decision of 2026-11-28.`,
+    );
+  }
+  if (existsSync(legacy)) {
+    console.error(
+      `warning: a retired unit still exists at ${legacy}.\n` +
+        `  It is probably enabled and will fight for the ports. Remove it:\n` +
+        `  systemctl --user disable --now pi-companion.service && rm ${legacy}`,
+    );
+  }
+  return ours;
+}
+
 async function installLinux(dir, execRun) {
+  const unitPath = assertUnitNameMatchesInstall();
   const script = join(dir, "supervisor.mjs");
   const unitDir = join(homedir(), ".config", "systemd", "user");
   await mkdir(unitDir, { recursive: true });
-  const unit = join(unitDir, name + ".service");
+  const unit = unitPath;
   await writeFile(
     unit,
-    `[Unit]\nDescription=Pi Companion daemon\n[Service]\nExecStart=${shellQuote(process.execPath)} ${shellQuote(script)}\nRestart=always\nRestartSec=3\n[Install]\nWantedBy=default.target\n`,
+    `[Unit]\nDescription=Gentle Companion daemon\n[Service]\nExecStart=${shellQuote(process.execPath)} ${shellQuote(script)}\nRestart=always\nRestartSec=3\n[Install]\nWantedBy=default.target\n`,
     { mode: 0o600 }
   );
   await execRun("systemctl", ["--user", "daemon-reload"]);
@@ -294,6 +322,11 @@ async function isDaemonUp(timeoutMs = 800) {
 // --- Actions -----------------------------------------------------------------
 
 async function doInstall(options) {
+  // Before anything else: if the unit name is the retired one, stop here rather
+  // than after resolving a binary. A guard that fires only on a fully prepared
+  // install is a guard that never fires on the machine where the binary is
+  // missing, which is exactly where someone would install a second daemon.
+  assertUnitNameMatchesInstall();
   const binary = await resolveBinary(options.binary);
   if (!binary) {
     throw new Error(
