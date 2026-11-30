@@ -12,6 +12,22 @@ generated: { by: agent:INFRA/infrastructure, at: 2026-11-30T08:40:00Z }
 Tres días, tres frentes: el servidor web y su migración, la seguridad de los agentes,
 y el gateway de Mistral con su fallo intermitente.
 
+
+> **REVERTIDO el 30-nov a las 23:00.** Los cuatro commits del gateway
+> (`903981c`, `460c08e`, `ae27ac6`, `acd7e4e`) se revirtieron a petición de Ricardo
+> tras ver parte del mensaje de una sesión en la respuesta de otra. `gateway.py` es
+> idéntico a su estado anterior; `capture.py` ya no existe.
+>
+> **No está confirmado qué los causó.** Ninguno de los cuatro toca estado compartido y
+> todos corren dentro de una sola petición. El buffering de `acd7e4e` es el primer
+> sospechoso porque es el único que cambia cómo se arma una respuesta, pero es una
+> hipótesis, no una medición. Si el síntoma se repite con el gateway limpio, la causa
+> está en otro sitio.
+>
+> **Lo que sigue siendo cierto de este documento**: el diagnóstico del fallo (etiquetas
+> de cierre sin argumentos, `U+FF5C`, el journal con `forwarded=0B`), las mediciones, y
+> el cierre del 443. **Lo que ya no**: que el gateway tenga retry o normalización.
+
 ---
 
 ## 1. El servidor: ricardoPC como primario

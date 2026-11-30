@@ -18,6 +18,22 @@ in English would produce a translation nobody reads. This file exists so the bil
 pair is real, and it carries the same headings so the two can be compared section by
 section.
 
+
+> **REVERTED on 30 Nov at 23:00.** The four gateway commits (`903981c`, `460c08e`,
+> `ae27ac6`, `acd7e4e`) were reverted at Ricardo's request after part of one session's
+> message appeared in another session's response. `gateway.py` is identical to its
+> previous state; `capture.py` no longer exists.
+>
+> **It is not confirmed which commit caused it.** None of the four touches shared state
+> and all run inside a single request. The buffering from `acd7e4e` is the first suspect
+> because it is the only one that changes how a response is assembled, but that is a
+> hypothesis, not a measurement. If the symptom returns with a clean gateway, the cause
+> is somewhere else.
+>
+> **What still holds in this document**: the diagnosis (closing tags with no arguments,
+> `U+FF5C`, the journal showing `forwarded=0B`), the measurements, and the 443 closure.
+> **What no longer holds**: that the gateway has retry or normalisation.
+
 ---
 
 ## 1. The server: ricardoPC as primary
