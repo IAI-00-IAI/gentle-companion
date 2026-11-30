@@ -287,6 +287,8 @@
     lastLength = length;
     if (follow) void tick().then(pin);
     else unseen += 1;
+    // Marks depend on layout, so they are measured after the new nodes exist.
+    void tick().then(measureUserMarks);
   });
 
   // Layout changes (an ask card appearing, the composer growing, rotation) shrink the
@@ -312,6 +314,56 @@
     feedEl.scrollTop = feedEl.scrollHeight;
     pinnedTop = feedEl.scrollTop;
   }
+
+  // Reference marks for the reader's own messages, drawn on the scrollbar rail.
+  // Positions come from the real layout (offsetTop / scrollHeight), not from the
+  // index, so a long message occupies a proportional band - the mark shows where
+  // in the transcript it is, not just how many messages precede it.
+  type UserMark = { id: number; top: number; height: number; label: string };
+  let userMarks = $state<UserMark[]>([]);
+
+  function measureUserMarks() {
+    const container = feedEl;
+    if (!container) return;
+    const total = container.scrollHeight;
+    if (!total) {
+      userMarks = [];
+      return;
+    }
+    const base = container.getBoundingClientRect().top - container.scrollTop;
+    const marks: UserMark[] = [];
+    for (const li of container.querySelectorAll<HTMLElement>('li.line.user[data-feed-id]')) {
+      const rect = li.getBoundingClientRect();
+      const top = rect.top - base;
+      // A minimum band so a one-line message is still visible on a long session.
+      const height = Math.max(rect.height, total * 0.004);
+      marks.push({
+        id: Number(li.dataset.feedId),
+        top: Math.min(100, (top / total) * 100),
+        height: Math.min(100, (height / total) * 100),
+        label: li.querySelector('.speaker')?.textContent?.trim().slice(0, 60) ?? ''
+      });
+    }
+    userMarks = marks;
+  }
+
+  function scrollToEntry(entryId: number) {
+    const container = feedEl;
+    if (!container) return;
+    const target = container.querySelector<HTMLElement>(`li.line[data-feed-id="${entryId}"]`);
+    if (!target) return;
+    // Scrolling up off the bottom must release the follow lock, or the next
+    // incoming message pins the view back to the end.
+    follow = false;
+    target.scrollIntoView({ block: 'center' });
+  }
+
+  // First render of a session: the feed element exists but no length change has
+  // fired yet, so measure once it is mounted.
+  $effect(() => {
+    if (!feedEl) return;
+    void tick().then(measureUserMarks);
+  });
 
   // Loading older activity, and the height to restore after prepending.
   let loadingOlder = $state(false);
@@ -689,7 +741,7 @@ $effect(() => { $langStore; });
                 <ol aria-live="polite" aria-relevant="additions">
                   {#each feed as entry, index (entry.id)}
                     {@const liveThought = entry.kind === 'thinking' && index === feed.length - 1 && session.status === 'active'}
-                    <li class="line {entry.kind} {entry.status ?? ''}" class:live-thought={liveThought}>
+                    <li class="line {entry.kind} {entry.status ?? ''}" class:live-thought={liveThought} id={'feed-' + entry.id} data-feed-id={entry.id}>
                       <span class="glyph" aria-hidden="true">{glyph[entry.kind]}</span>
                       <div class="line-main">
                         {#if entry.kind === 'tool'}
@@ -787,6 +839,21 @@ $effect(() => { $langStore; });
             </div>
             {#if unseen > 0 && !follow}
               <button class="btn btn-sm jump" onclick={jumpToLatest}>{t('session.detail.jump')}<Icon name="chevron" size={14} /></button>
+            {/if}
+            {#if userMarks.length > 0}
+              <!-- Reference marks for the reader's own messages, overlaid on the
+                   scrollbar rail. Not a second scrollbar: the native one stays. -->
+              <div class="feed-marks" aria-hidden="true">
+                {#each userMarks as mark (mark.id)}
+                  <button
+                    type="button"
+                    class="feed-mark"
+                    style="top: {mark.top}%; height: {mark.height}%"
+                    tabindex="-1"
+                    onclick={() => scrollToEntry(mark.id)}
+                    title={mark.label}></button>
+                {/each}
+              </div>
             {/if}
           </div>
         {:else if tab === 'files'}
@@ -1211,6 +1278,53 @@ $effect(() => { $langStore; });
   .dim,
   .lifecycle {
     color: var(--term-dim);
+  }
+
+  /* Reference marks for the reader's own messages, drawn over the scrollbar rail.
+     Positioned against .term (which owns the relative box), NOT inside the
+     scroller - inside, they would scroll away with the content. */
+  .term {
+    position: relative;
+  }
+
+  .feed-marks {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    right: 1px;
+    width: 6px;
+    pointer-events: none;
+    z-index: 2;
+  }
+
+  .feed-mark {
+    position: absolute;
+    left: 0;
+    width: 100%;
+    padding: 0;
+    border: 0;
+    border-radius: 2px;
+    background: var(--accent);
+    opacity: 0.55;
+    pointer-events: auto;
+    cursor: pointer;
+    transition: opacity 120ms var(--ease);
+  }
+
+  .feed-mark:hover,
+  .feed-mark:focus-visible {
+    opacity: 1;
+    outline: none;
+    box-shadow: 0 0 0 1px var(--surface);
+  }
+
+  /* Below 900px the rail is narrow and a 6px hit target would eat the scroll
+     gesture, so the marks stay but stop taking clicks. */
+  @media (max-width: 900px) {
+    .feed-mark {
+      pointer-events: none;
+      opacity: 0.7;
+    }
   }
 
   /* The older-activity note sits at the top of the feed. It must not look like
