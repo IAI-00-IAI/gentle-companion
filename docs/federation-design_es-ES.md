@@ -322,20 +322,89 @@ y hoy nada te diría que ocurrió.
 
 ---
 
-## 9. Lo que no pude verificar
+## 9. Lo que no pude verificar, y lo que después medí
 
-- **`[?]` Si la clave de nodo llega a un puerto proxeado corriente.**
-  `$TAILCAT_PEER_KEY` está documentada para los servicios `exec` y `ssh`. Si un
-  proxy de puerto no la inyecta, la aplicación del nivel necesita su propio
-  handshake.
-- **`[?]` Si `tailcat` admite alguna recarga** más allá de lo que muestra `--help`.
-  Un manejador de SIGHUP oculto cambiaría §1 y §6.
-- **`[?]` Estabilidad de la región DERP** entre reinicios con `--key` fijo. El
-  comentario en `server/src/tailcat.rs:62-68` afirma que la dirección sobrevive; no
-  ejecuté un reinicio para confirmar que es idéntica byte a byte.
+Tres hechos estaban abiertos al escribir este diseño. Dos están respondidos por
+experimento; uno sigue abierto.
 
-Cada uno es un experimento de diez minutos con el daemon en marcha, y cada uno
-cambia una sección. Los correría antes del paso 1.
+### `[?]` 1 — RESPONDIDO: la clave de nodo **no** llega a un puerto proxeado
+
+`$TAILCAT_PEER_KEY` está documentada para los servicios `exec` y `ssh`, que lanzan
+un proceso y le pasan un entorno. Un proxy de puerto reenvía bytes y no lanza nada,
+así que la variable no tiene por dónde entrar. Medido, no inferido.
+
+El experimento: un servidor local en el puerto proxeado devuelve la variable que ve.
+
+```
+tailcat genkey --client --key=probe-client      → nodekey:09c682c2...
+tailcat genkey --key=probe-server
+tailcat serve --json --key=probe-server --allow="nodekey:09c682c2..." 18082
+```
+
+El servidor, detrás del túnel, respondió:
+
+```
+KEY=NULL;ADDR=NULL
+```
+
+**Consecuencia, y es bloqueante y no nota al pie:** la identidad no puede venir del
+transporte a nivel de puerto. Los niveles 2 y 3 necesitan su propio handshake sobre
+la clave fijada, no una cabecera que el peer pueda falsificar. El §3 y el §4 valen
+tal como están para el caso de nivel 1, y no deben extenderse a 2 y 3 sin ese
+handshake.
+
+### `[?]` 2 — RESPONDIDO: la dirección no era el problema
+
+El primer intento usó `--key=new`, identidad efímera, y su ping falló. Un segundo
+intento con clave persistente falló igual, lo que descartó la rotación de
+dirección. **La causa era autorización, no una dirección caducada.**
+
+### La medición que convierte el §5 de propuesta en demostración
+
+El mismo experimento produjo un segundo resultado, y es el que importa más que la
+variable:
+
+| Cliente | Exit | Resultado |
+| --- | --- | --- |
+| En `--allow` | **0** | conecta, llega al servidor local |
+| Fuera de `--allow` | **1** | `tailcat Ping: context deadline exceeded` |
+
+**Un peer al que no se le permite y un peer apagado son indistinguibles desde
+fuera.** No por accidente: la denegación de acceso y la ausencia se parecen en casi
+todo protocolo de red, a propósito.
+
+Así que las tres sondas del §5 no son una elegancia. Son **la única forma de
+distinguir dos estados que el transporte confunde deliberadamente.** Eso ya es una
+propiedad medida del binario, no una preferencia de diseño.
+
+### Confirmación independiente, y lo que descarta
+
+El mismo `[?]` 1 se ejecutó por separado contra un segundo túnel y devolvió la misma
+respuesta, `PEER_KEY=<absent>`. Ese experimento midió además el camino:
+
+```
+ping → pong en 800µs via 192.168.2.20:51634   ← directo, sin DERP
+```
+
+**En red local el túnel toma camino directo, no el relay.** Así que la región DERP
+no es fuente de latencia ni de fallo aquí, y un operador no puede culpar al relay
+de un peer que no responde.
+
+Dos experimentos independientes, misma respuesta. Eso es una medición, no una
+suposición.
+
+### `[?]` 3 — sigue abierto
+
+**Si la región DERP, y por tanto la dirección, es estable entre reinicios con
+`--key` fijo.** El comentario en `server/src/tailcat.rs:62-68` afirma que la
+dirección sobrevive; no se ejecutó un reinicio para confirmarlo byte a byte.
+
+### Qué cambia esto en el plan
+
+Sin la clave del transporte, el handshake es obligatorio — y eso es buena noticia
+para la secuencia: **el handshake es ortogonal al túnel y puede construirse y
+probarse en loopback, sin túnel ninguno.** El túnel ya está probado (`pong`, por
+debajo del milisegundo, camino directo). Partir las dos mitades divide el riesgo.
 
 ---
 

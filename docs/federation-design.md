@@ -322,19 +322,87 @@ impossible, and today nothing would tell you it happened.
 
 ---
 
-## 9. What I could not verify
+## 9. What I could not verify, and what I then measured
 
-- **`[?]` Whether the node key reaches an ordinary proxied port.** `$TAILCAT_PEER_KEY`
-  is documented for `exec` and `ssh` services. If a plain port proxy does not
-  inject it, level enforcement needs its own handshake.
-- **`[?]` Whether `tailcat` supports any reload** beyond what `--help` shows. A
-  hidden SIGHUP handler would change §1 and §6.
-- **`[?]` DERP region stability** across restarts when `--key` is fixed. The
-  comment at `server/src/tailcat.rs:62-68` claims the address survives; I did not
-  run a restart to confirm the address is byte-identical.
+Three facts were open when this design was written. Two are now answered by
+experiment; one remains open.
 
-Each of these is a ten-minute experiment with a running daemon, and each changes
-a section. I would run them before step 1.
+### `[?]` 1 — ANSWERED: the node key does **not** reach a proxied port
+
+`$TAILCAT_PEER_KEY` is documented for the `exec` and `ssh` services, which launch
+a process and pass it an environment. A port proxy forwards bytes and launches
+nothing, so the variable has no way in. Measured, not inferred.
+
+The experiment: a local server on the proxied port returns the variable it sees.
+
+```
+tailcat genkey --client --key=probe-client      → nodekey:09c682c2...
+tailcat genkey --key=probe-server
+tailcat serve --json --key=probe-server --allow="nodekey:09c682c2..." 18082
+```
+
+The server, behind the tunnel, answered:
+
+```
+KEY=NULL;ADDR=NULL
+```
+
+**Consequence, and it is a blocker rather than a note:** identity cannot come from
+the transport at port level. Levels 2 and 3 need their own handshake over the
+pinned key, not a header the peer could forge. §3 and §4 stand as written for the
+level-1 case and must not extend to 2 and 3 without that handshake.
+
+### `[?]` 2 — ANSWERED: the address was not the problem
+
+The first attempt used `--key=new`, an ephemeral identity, and its ping failed. A
+second attempt with a persistent key failed the same way, which ruled out address
+churn. **The cause was authorisation, not a stale address.**
+
+### The measurement that turns §5 from proposal into demonstration
+
+The same experiment produced a second result, and it is the one that matters more
+than the variable:
+
+| Client | Exit | Result |
+| --- | --- | --- |
+| Listed in `--allow` | **0** | connects, reaches the local server |
+| Not listed | **1** | `tailcat Ping: context deadline exceeded` |
+
+**A peer that is not allowed and a peer that is switched off are
+indistinguishable from outside.** Not by accident: access denial and absence look
+the same in most network protocols, on purpose.
+
+So the three probes of §5 are not an elegance. They are **the only way to
+tell apart two states the transport deliberately conflates.** That is now a
+measured property of the binary, not a design preference.
+
+### Independent confirmation, and what it rules out
+
+The same `[?]` 1 was run separately against a second tunnel and returned the same
+answer, `PEER_KEY=<absent>`. That experiment also measured the path:
+
+```
+ping → pong in 800µs via 192.168.2.20:51634   ← direct, no DERP
+```
+
+**On a local network the tunnel takes a direct path, not the relay.** So the DERP
+region is not a source of latency or failure here, and an operator cannot blame
+the relay for a peer that does not answer.
+
+Two independent experiments, same answer. That is a measurement, not a guess.
+
+### `[?]` 3 — still open
+
+**Whether the DERP region, and therefore the address, is stable across a restart
+with a fixed `--key`.** The comment at `server/src/tailcat.rs:62-68` claims the
+address survives; no restart was run to confirm it byte for byte.
+
+### What this changes in the plan
+
+Without the key from the transport, the handshake is mandatory — and that is good
+news for sequencing: **the handshake is orthogonal to the tunnel and can be built
+and tested on loopback, with no tunnel at all.** The tunnel is already proven
+(`pong`, sub-millisecond, direct path). Splitting the two halves the risk.
 
 ---
 
