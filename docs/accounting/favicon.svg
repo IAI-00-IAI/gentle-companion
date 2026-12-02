@@ -1,14 +1,17 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
 <metadata id="okf">
-type: &quot;Icon Asset&quot;
-title: &quot;Favicon CONTA — rosa + barras de evolución&quot;
-description: &quot;Favicon del dashboard de contabilidad: rosa (linaje visual de la app) sobre barras doradas de evolución. Legible a 16 px.&quot;
-status: &quot;draft&quot;
-generated: &quot;2026-11-19T00:25:00+01:00&quot;
+
+type: "Icon Asset"
+title: "Favicon CONTA — rosa + barras de evolución"
+description: "Favicon del dashboard de contabilidad: rosa (linaje visual de la app) sobre barras doradas de evolución. Legible a 16 px."
+status: "draft"
+generated: "2026-11-19T00:25:00+01:00"
+author: unrecorded
 source:
-  - &quot;Linaje visual: gentle-companion/ui/static/favicon.png (rosa carmesí)&quot;
-verified: &quot;2026-11-19&quot;
-stale_after: &quot;2027-06-30&quot;
+  - "Linaje visual: gentle-companion/ui/static/favicon.png (rosa carmesí)"
+verified: "2026-11-19"
+stale_after: "2027-06-30"
+
 </metadata>
 
   <title>CONTA — contabilidad y financiación</title>

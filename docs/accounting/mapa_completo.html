@@ -1,26 +1,35 @@
 <!-- OKF-METADATA
 ---
 type: Navigation Page
-title: "Mapa de financiación — vista completa"
-description: "Contenedor del mapa de financiación en la vista estática publicable. Sin JavaScript."
+title: "Mapa de financiación — las 31 vías en una tabla"
+description: "Tabla completa de las vías de financiación identificadas, con cuantía y plazo,
+  generada desde el OKF de cada ficha. Sin JavaScript."
 status: verified
-generated: 2026-11-21T01:29:01+01:00
+generated: { by: process:build_static_site, at: 2026-12-02T05:05:35+01:00 }
 source:
-  - "accounting/mapa_financiacion.md (26 vías con fuente y fecha)"
-  - "accounting/fichas/*.html"
-verified: 2026-11-21
-stale_after: 2026-12-01
+  - "accounting/fichas/*.html (título, cuantía y plazo de cada OKF)"
+verified: 2026-12-02
+stale_after: 2027-06-30
+language: es
+tags: [financiacion, mapa, indice]
 ---
 -->
 <!DOCTYPE html>
-<html lang="es"><head><meta charset="utf-8"><title>Mapa de financiación</title>
-<style>body{font-family:system-ui;background:#0f172a;color:#e2e8f0;margin:24px auto;max-width:1000px}a{color:#7dd3fc}</style>
-</head><body>
-<p><a href="index.html">← volver al dashboard</a></p>
-<h1>🗺️ Mapa de financiación — 26 vías</h1>
-<p>El mapa completo con la tabla de las 26 vías está en el dashboard:
-<a href="index.html#mapa">ver la sección del mapa en el inicio</a>.</p>
-<p>Fichas individuales: <a href="fichas/1-nlnet-restack.html">#1 NLnet/Restack</a> ·
-<a href="opcion1.html">Crédito fiscal I+D+i (ficha ampliada)</a> ·
-<a href="fichas/14-credito-fiscal.html">#14 crédito fiscal</a></p>
-</body></html>
+<html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mapa de financiación — CONTA</title>
+<style>body{font:15px/1.6 system-ui,sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:28px 20px}
+main{max-width:1100px;margin:0 auto}h1{color:#7dd3fc;font-size:1.5em}
+table{border-collapse:collapse;width:100%;margin-top:16px}
+th,td{border:1px solid #334155;padding:8px 10px;text-align:left;vertical-align:top}
+th{background:#1e293b;color:#7dd3fc}a{color:#7dd3fc}
+.muted{color:#94a3b8;font-size:.92em}.n{color:#7dd3fc;font-weight:600;width:2.5em}
+.back{font-size:.9em;color:#94a3b8}</style></head><body><main>
+<a class="back" href="index.html">← panel</a>
+<h1>Mapa de financiación</h1>
+<p class="muted">31 vías, ordenadas por número de ficha. Cuantía y plazo se leen
+del documento de cada una: si una ficha cambia, esta tabla cambia con ella.</p>
+<table><tr><th>#</th><th>Vía</th><th>Cuantía</th><th>Plazo</th></tr><tr><td class="n">1</td><td><a href="fichas/1-nlnet-restack.html">#1 NLnet / Restack Open Call #2</a></td><td>5.000-50.000 € (1ª)</td><td class="muted">3-ene-2027 12:00 CET (ABIERTA)</td></tr><tr><td class="n">2</td><td><a href="fichas/2-aina-hack.html">#2 Aina Hack 2026 (Barcelona, 11-12 dic)</a></td><td>6.000 € premios (1º 4.000 €)</td><td class="muted">inscripción hasta 1-dic-2026</td></tr><tr><td class="n">3</td><td><a href="fichas/3-kits-gumroad.html">#3 Kits de agentes IA (Gumroad/Polar)</a></td><td>9-299 $/kit</td><td class="muted">continuo</td></tr><tr><td class="n">4</td><td><a href="fichas/4-articulos-pagados.html">#4 Artículos técnicos pagados</a></td><td>300-1.500 $/art (Airbyte 900 $, Honeybadger 500 $, DigitalOcean 300-500 $, LogRocket 350-600 $)</td><td class="muted">continuo (programas activos ago 2026)</td></tr><tr><td class="n">5</td><td><a href="fichas/5-cdti-step.html">#5 CDTI Innterconecta STEP 2026</a></td><td>subvención FEDER (bolsa 150 M€; proyectos típicos 300k-1M)</td><td class="muted">ABIERTA 17-nov → 23-dic-2026 12:00</td></tr><tr><td class="n">6</td><td><a href="fichas/6-enisa.html">#6 ENISA Startups y Pymes</a></td><td>préstamo 25k-1,5M €</td><td class="muted">continuo (Portal Cliente online)</td></tr><tr><td class="n">7</td><td><a href="fichas/7-kit-digital.html">#7 Kit Digital como Agente Digitalizador</a></td><td>bonos cliente 3k/6k/12k/25k/29k €</td><td class="muted">según convocatoria (POR CONFIRMAR ventana abierta)</td></tr><tr><td class="n">8</td><td><a href="fichas/8-kit-consulting.html">#8 Kit Consulting (Red.es)</a></td><td>12k-24k € por cliente (servicios de 6k)</td><td class="muted">por convocatoria — varias cerradas 2026, POR CONFIRMAR próxima</td></tr><tr><td class="n">9</td><td><a href="fichas/9-prototype-fund.html">#9 Prototype Fund (Alemania) — 3 líneas</a></td><td>hasta 47.500 € ind. / 95.000 € equipo (ronda 03: hasta 79k/158k)</td><td class="muted">30-nov-2026 15:00 (⚠️ 12 días)</td></tr><tr><td class="n">10</td><td><a href="fichas/10-codesupply.html">#10 CodeSupply 2nd call (NLnet)</a></td><td>fondo de metadatos de paquetes OSS (cuantía según proyecto)</td><td class="muted">3-ene-2027 12:00 CET</td></tr><tr><td class="n">11</td><td><a href="fichas/11-sponsors-polar.html">#11 GitHub Sponsors / Polar / Ko-fi</a></td><td>benchmarks reales: 73 devs >1k$/mes de ~18k perfiles; top 8k$/mes; mediana baja</td><td class="muted">continuo</td></tr><tr><td class="n">12</td><td><a href="fichas/12-sovereign-tech.html">#12 Sovereign Tech Fund/Agency</a></td><td>contrato de trabajo OSS (no grant): auditorías, hardening, releases</td><td class="muted">continuo, por invitación/convocatoria</td></tr><tr><td class="n">13</td><td><a href="fichas/13-bsc-ai-factory.html">#13 BSC AI Factory Accelerator</a></td><td>aceleracion equity-free + supercomputacion (MareNostrum 5); 25 startups/sede x 4 sedes</td><td class="muted">1a call cerro 9-nov-2026; proximas POR ANUNCIAR</td></tr><tr><td class="n">14</td><td><a href="fichas/14-credito-fiscal.html">#14 Credito fiscal I+D+i (IS, art. 35.2 LIS)</a></td><td>VERIFICADO AEAT/art.39.2 LIS: deduccion 25% gasto I+D (42% exceso); ABONO en efectivo del 80% si perdidas/sin cuota; limites 3M EUR/año I+D+IT, 1M EUR IT, 5M EUR si gasto ></td><td class="muted">—</td></tr><tr><td class="n">15</td><td><a href="fichas/15-madrid-emprende.html">#15 Madrid Emprende Aceleracion 2026-27</a></td><td>aceleracion 6 meses (vivero municipal, sin coste de alquiler); sin grant cash</td><td class="muted">candidaturas 7-sep → 16-oct-2026 (CERRADA ahora; siguiente edicion por anunciar)</td></tr><tr><td class="n">16</td><td><a href="fichas/16-repsol.html">#16 Fundacion Repsol Fondo Emprendedores 15a</a></td><td>aceleracion + validacion con clientes (energia/transicion)</td><td class="muted">30-ene → 15-mar-2026 CERRADA; 16a convocatoria POR ANUNCIAR</td></tr><tr><td class="n">17</td><td><a href="fichas/17-barcelona-build.html">#17 The Barcelona Build (Mainloop) — hackathon</a></td><td>10.000/7.000/5.000/2.000/1.000 EUR + 500 EUR (6º-10º) — bolsa ~30.000 EUR, gratis</td><td class="muted">8-15 ene-2027 (remoto)</td></tr><tr><td class="n">18</td><td><a href="fichas/18-aiod-deployai.html">#18 AIoD Open Call (DeployAI, Private Sector)</a></td><td>hasta 60.000 EUR (AI Provider) + 15.000 EUR (Adopter)</td><td class="muted">OC1 cerró 8-jun-2026 — próximas convocatorias POR ANUNCIAR (monitorear aiodp.ai)</td></tr><tr><td class="n">19</td><td><a href="fichas/19-alpha-omega.html">#19 Alpha-Omega Seasonal Grant (nuevo)</a></td><td>grant por temporada (importe por anunciar) — mantenimiento OSS crítico</td><td class="muted">cadencia trimestral 12 semanas (mes 1: submission)</td></tr><tr><td class="n">20</td><td><a href="fichas/20-herodevs.html">#20 HeroDevs OSS Sustainability Fund</a></td><td>funding para maintainers (soporte extendido de OSS deprecado)</td><td class="muted">rolling (abierto)</td></tr><tr><td class="n">21</td><td><a href="fichas/21-otf.html">#21 Open Technology Fund (OTF) — internet freedom</a></td><td>10.000-900.000 USD (EL MAYOR TECHO) — herramientas libertad de internet</td><td class="muted">rolling (RFPs abiertos)</td></tr><tr><td class="n">22</td><td><a href="fichas/22-mozilla.html">#22 Mozilla Fellowship 2027-2028</a></td><td>hasta 125.000 USD + 12 meses + red 200 Fellows (10 plazas)</td><td class="muted">call 2027 abierta — fecha exacta POR VERIFICAR</td></tr><tr><td class="n">23</td><td><a href="fichas/23-emprendexxi.html">#23 Premios EmprendeXXI (ENISA + DayOne, 20a ed.)</a></td><td>premio + visibilidad + ecosistema inversor</td><td class="muted">cierre 22-ene-2027</td></tr><tr><td class="n">24</td><td><a href="fichas/24-dtf.html">#24 Democratic Tech Fund (DTF) — crowdfunding + Call for Projects</a></td><td>por proyecto (comunidad-centred, colaborativo)</td><td class="muted">ABIERTO desde 29-oct-2026</td></tr><tr><td class="n">25</td><td><a href="fichas/25-transfiere.html">#25 Transfiere 2027 (Málaga) — Call for Startups</a></td><td>visibilidad + networking inversor (sin cash directo)</td><td class="muted">convocatoria abierta (nov-2026)</td></tr><tr><td class="n">26</td><td><a href="fichas/26-nlnet-calendario.html">#26 NLnet — calendario recurrente (dato clave)</a></td><td>igual que fila #1 (5k-50k/150k)</td><td class="muted">RECURRENTE: deadline el 3 de cada MES IMPAR (3-ene, 3-mar, 3-may 2027...)</td></tr><tr><td class="n">27</td><td><a href="fichas/27-secure-cra.html">#27 SECURE 2nd Open Call (CRA)</a></td><td>hasta 30.000 € al 50 % (lump sum)</td><td class="muted">29-ene-2027</td></tr><tr><td class="n">28</td><td><a href="fichas/28-catalyst-ai.html">#28 Catalyst Fund (software de investigación e IA)</a></td><td>hasta 50.000 $ (típico 15-50k)</td><td class="muted">31-dic-2026</td></tr><tr><td class="n">29</td><td><a href="fichas/29-spiral-grants.html">#29 Spiral Open Intelligence Grants</a></td><td>~100.000 $ a 12 meses (típico)</td><td class="muted">continuo</td></tr><tr><td class="n">30</td><td><a href="fichas/30-github-secure-oss.html">#30 GitHub Secure Open Source Fund</a></td><td>10.000 $ en 3 tramos + 10.000 $ créditos Azure</td><td class="muted">continuo</td></tr><tr><td class="n">31</td><td><a href="fichas/31-floss-fund.html">#31 FLOSS/fund (Zerodha)</a></td><td>hasta 100.000 $/año por proyecto (mín. 10.000)</td><td class="muted">—</td></tr></table>
+<p class="muted" style="margin-top:18px">Ficha ampliada:
+<a href="opcion1.html">crédito fiscal I+D+i</a>.</p>
+</main></body></html>
