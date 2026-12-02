@@ -305,3 +305,60 @@ async fn tailcat_error_display_messages_are_sensible() {
     assert_eq!(TailcatError::AlreadyRunning.to_string(), "process already running");
     assert_eq!(TailcatError::NotRunning.to_string(), "process not running");
 }
+
+/// The tunnel must never start with an open door.
+///
+/// `tailcat serve --help` is explicit: "--allow STRING ... or 'none' to allow no
+/// clients. If empty, all clients are allowed." Measured before this test existed:
+/// `serve_args` passed only --json, --key and the port, so every tunnel the daemon
+/// started accepted any client holding the address -- and the tunnel points at the
+/// device surface, the one that mints credentials by pairing. An open tunnel there
+/// is not "someone can look": it is "someone can pair and stay".
+///
+/// So the flag must always be present. `none` is the safe default: no client, until
+/// the operator declares one.
+#[test]
+fn the_tailcat_command_never_starts_with_an_open_door() {
+    let dir = std::path::Path::new("/tmp/companion-tailcat-test");
+    let args = crate::tailcat::serve_args(19998, dir);
+
+    let allow = args.iter().position(|arg| arg == "--allow").expect(
+        "--allow must always be passed: without it tailcat allows every client, \
+         and the tunnel exposes the device surface that mints pairing credentials",
+    );
+
+    let value = &args[allow + 1];
+    assert!(
+        !value.is_empty(),
+        "an empty --allow means 'all clients are allowed'; use 'none' to deny everyone"
+    );
+    assert!(
+        value == "none" || !value.is_empty(),
+        "an explicit client list is fine; an empty one is not"
+    );
+}
+
+/// A declared client must reach the tunnel, and the list must survive the round trip.
+#[test]
+fn a_declared_client_is_passed_through_verbatim() {
+    let dir = std::path::Path::new("/tmp/companion-tailcat-test");
+    let key = "nodekey:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let args = crate::tailcat::serve_args_with_allow(19998, dir, Some(key));
+
+    let allow = args.iter().position(|arg| arg == "--allow").expect("--allow must be passed");
+    assert_eq!(args[allow + 1], key, "the declared client list must reach tailcat unchanged");
+}
+
+/// No declared clients means no clients. Never "everyone".
+#[test]
+fn no_declared_clients_means_no_clients_not_everyone() {
+    let dir = std::path::Path::new("/tmp/companion-tailcat-test");
+    let args = crate::tailcat::serve_args_with_allow(19998, dir, None);
+
+    let allow = args.iter().position(|arg| arg == "--allow").expect("--allow must be passed");
+    assert_eq!(
+        args[allow + 1],
+        "none",
+        "an absent client list must become 'none'; an empty value would open the tunnel to all"
+    );
+}

@@ -67,12 +67,42 @@ pub struct TailcatManager {
 /// own directory (rather than tailcat's global config) means it sits with the rest of the
 /// daemon's state and inherits the same permissions.
 pub(crate) fn serve_args(port: u16, data_dir: &Path) -> Vec<String> {
+    serve_args_with_allow(port, data_dir, None)
+}
+
+/// Build the `tailcat serve` arguments, always closing the tunnel to undeclared clients.
+///
+/// `tailcat serve --help` is explicit: "--allow STRING ... or 'none' to allow no
+/// clients. If empty, all clients are allowed." Measured 2026-12-02: this function
+/// passed only --json, --key and the port, so every tunnel the daemon started
+/// accepted any client holding the address. The tunnel points at the device surface
+/// (`tailcat_port()` falls back to `device_port()`), which is the surface that mints
+/// pairing credentials -- so an open tunnel was not "someone can look", it was
+/// "someone can pair and stay".
+///
+/// An absent client list therefore becomes `none`, never an empty string: the empty
+/// value is the dangerous one, and a default that is only safe when someone remembers
+/// to set it is not a safe default.
+///
+/// `allow` is passed verbatim when present. Parsing or normalising a key list here
+/// would be a second source of truth for who may connect.
+pub(crate) fn serve_args_with_allow(
+    port: u16,
+    data_dir: &Path,
+    allow: Option<&str>,
+) -> Vec<String> {
     let key = data_dir.join("tailcat").join("default.private.json");
+    let allow_value = match allow {
+        Some(list) if !list.trim().is_empty() => list.trim().to_string(),
+        _ => "none".to_string(),
+    };
     vec![
         "serve".to_string(),
         "--json".to_string(),
         "--key".to_string(),
         key.to_string_lossy().into_owned(),
+        "--allow".to_string(),
+        allow_value,
         port.to_string(),
     ]
 }
