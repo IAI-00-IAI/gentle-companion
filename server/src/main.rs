@@ -52,12 +52,26 @@ fn listen_addr(var: &str, default: &'static str) -> &'static str {
 }
 
 static LOCAL_ADDR_CELL: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+static FEDERATION_ADDR_CELL: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 static REMOTE_ADDR_CELL: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
 fn local_addr() -> &'static str { LOCAL_ADDR_CELL.get_or_init(|| listen_addr("PI_COMPANION_ADMIN_ADDR", "127.0.0.1:43721")) }
 /// Loopback default for the device surface; overridden by `remote_bind_addr` when the
 /// public URL points at a LAN IP address.
 fn remote_addr() -> &'static str { REMOTE_ADDR_CELL.get_or_init(|| listen_addr("PI_COMPANION_DEVICE_ADDR", "127.0.0.1:43722")) }
+
+/// Federation surface: loopback only, reached through a tunnel.
+///
+/// Deliberately NOT the device surface. `tailcat_port()` falls back to `device_port()`,
+/// so a federated peer arriving through the tunnel would otherwise land on the surface
+/// that mints pairing credentials. With its own listener the worst case for a peer is a
+/// 401 instead of a credential.
+///
+/// `listen_addr` refuses anything that is not `127.0.0.1`, and that is wanted here: the
+/// tunnel forwards to loopback, so nothing needs to be exposed on an interface.
+fn federation_addr() -> &'static str {
+    FEDERATION_ADDR_CELL.get_or_init(|| listen_addr("PI_COMPANION_FEDERATION_ADDR", "127.0.0.1:43724"))
+}
 
 /// Host:port parsed out of an `http(s)://host:port` URL, ignoring path/query.
 /// Returns `None` if the URL has no usable authority.
@@ -481,6 +495,27 @@ async fn main() {
         }
     }
 
+    // Federation surface. Binding is optional on purpose: a new surface must never stop
+    // the ones that predate it, so a taken port is reported and the daemon keeps serving.
+    let federation = federation_router(state.clone());
+    let mut federation_shutdown = state.shutdown_tx.subscribe();
+    match tokio::net::TcpListener::bind(federation_addr()).await {
+        Ok(listener) => {
+            tokio::spawn(async move {
+                let _ = axum::serve(listener.tap_io(|tcp| { let _ = tcp.set_nodelay(true); }), federation)
+                    .with_graceful_shutdown(async move { let _ = federation_shutdown.recv().await; })
+                    .await;
+            });
+        }
+        Err(error) => {
+            eprintln!(
+                "gentle-companion-server: federation surface not started on {} ({error}). \
+                 The console and device surfaces are unaffected.",
+                federation_addr()
+            );
+        }
+    }
+
     // Small, latency-sensitive frames (questions, answers, deltas): disable Nagle.
     let (local_result, remote_result) = tokio::join!(
         axum::serve(local_listener.tap_io(|tcp| { let _ = tcp.set_nodelay(true); }), local)
@@ -585,6 +620,27 @@ async fn start_tls_listener(state: AppState, mode: tls::TlsMode, port: u16) {
     if let Err(error) = result {
         tracing::warn!(%error, "TLS listener failed");
     }
+}
+
+/// What a peer asks first: who is on the other side of this tunnel.
+///
+/// It answers without touching session state, which is the rule the three designs set:
+/// a level is enforced before anything is read. Version only, for now — peers and levels
+/// arrive with `peers/`.
+async fn federation_whoami() -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({
+        "service": "gentle-companion",
+        "version": env!("CARGO_PKG_VERSION"),
+        "federation": true,
+    }))
+}
+
+/// The federation surface. Its own router on its own listener, never merged into the
+/// device router: a merged route is a route reachable from the wrong port.
+fn federation_router(state: AppState) -> Router {
+    Router::new()
+        .route("/federation/whoami", get(federation_whoami))
+        .with_state(state)
 }
 
 fn local_router(state: AppState) -> Router {

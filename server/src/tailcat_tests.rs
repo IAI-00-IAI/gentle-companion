@@ -362,3 +362,32 @@ fn no_declared_clients_means_no_clients_not_everyone() {
         "an absent client list must become 'none'; an empty value would open the tunnel to all"
     );
 }
+
+/// Federation needs a surface of its own, and the tunnel must not reach the device port.
+///
+/// `tailcat_port()` falls back to `device_port()`, so today a federated peer arriving
+/// through the tunnel lands on the surface that mints pairing credentials. The three
+/// designs agreed on the fix: a separate federation surface, loopback only, reached
+/// through the tunnel.
+///
+/// This test pins the two halves that can be checked without a network: the default is
+/// its own port, and it is never the device port.
+#[test]
+fn federation_has_its_own_loopback_surface_not_the_device_one() {
+    let federation = crate::federation_addr();
+    let device = crate::remote_addr();
+
+    assert!(
+        federation.starts_with("127.0.0.1:"),
+        "the federation surface is loopback only; a peer arrives through the tunnel: {federation}"
+    );
+    assert_ne!(
+        federation, device,
+        "federation must not share the device port: that is the surface that mints pairing \
+         credentials, and a federated peer must not reach it"
+    );
+    assert!(
+        !federation.ends_with(":43722"),
+        "43722 is the device port; the federation surface needs its own"
+    );
+}
