@@ -53,3 +53,7 @@ odd/assets/borradores/*
 odd/assets/descartados/*
 !odd/assets/borradores/OKF-MANIFEST.md
 !odd/assets/descartados/OKF-MANIFEST.md
+
+# Operations data is private: volume inventories, team roster, deployment specifics.
+# Kept locally, never committed. See the note in knowledge/operations/README.local.md
+knowledge/operations/
