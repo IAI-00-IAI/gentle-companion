@@ -1364,3 +1364,145 @@ async fn the_replay_cache_survives_a_request_boundary() {
 // The guarantee itself is not lost: `federation_auth::verify` refuses a directory whose
 // key does not hash to its own name, and its own tests assert that by cause, where the
 // distinction is visible.
+
+// --- Federation: what the four probes must report, measured against real sockets ---
+//
+// `federation_states` classifies from probes, and its tests fabricate them by hand.
+// That proves the classification and nothing about the world: a wrong probe would
+// make every one of them pass. These tests derive the probes from real sockets, which
+// is also the executable specification of what the production probe has to report —
+// including the difference between `NotRun` and `Failed` on the rungs it never reached.
+
+/// The four signals, as a socket can produce them today.
+///
+/// `transport` answers "did anything on that address reply at all", which is what a
+/// reset tells us and a timeout does not. `whoami` needs a request this test does not
+/// speak yet, so it stays `NotRun` rather than being assumed either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Signals {
+    transport: federation_states::Probe,
+    port: federation_states::Probe,
+    whoami: federation_states::Probe,
+    identity: federation_states::Probe,
+}
+
+impl Signals {
+    fn evaluate(self) -> federation_states::PeerState {
+        federation_states::evaluate(self.transport, self.port, self.whoami, self.identity)
+    }
+}
+
+/// An address that no host answers: TEST-NET-1 is reserved for documentation and is
+/// not routed, so a connect either times out or comes back unreachable.
+async fn unreachable_address() -> SocketAddr {
+    "192.0.2.1:9".parse().expect("valid socket address")
+}
+
+/// A port on loopback that was listening a moment ago and is not any more, so the host
+/// answers with a reset. This is "the peer is up and refused me", not "the peer is off".
+async fn refused_address() -> SocketAddr {
+    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("ephemeral port");
+    let address = probe.local_addr().expect("bound address");
+    drop(probe);
+    address
+}
+
+async fn probe(address: SocketAddr, timeout: Duration) -> Signals {
+    use federation_states::Probe::{Failed, NotRun, Reached};
+    use std::io::ErrorKind;
+
+    match tokio::time::timeout(timeout, TcpStream::connect(address)).await {
+        // A reset means something answered. The host is up and the port is closed, which
+        // is the peer refusing the door, not the peer being absent.
+        Ok(Err(error)) if error.kind() == ErrorKind::ConnectionRefused => Signals {
+            transport: Reached,
+            port: Failed,
+            whoami: NotRun,
+            identity: NotRun,
+        },
+        // Nothing answered: no route, no listener, or the host is off. Deeper probes were
+        // never run, so they must not be reported as failures.
+        Ok(Err(_)) | Err(_) => Signals {
+            transport: Failed,
+            port: NotRun,
+            whoami: NotRun,
+            identity: NotRun,
+        },
+        Ok(Ok(_stream)) => Signals {
+            transport: Reached,
+            port: Reached,
+            whoami: NotRun,
+            identity: NotRun,
+        },
+    }
+}
+
+/// A peer that does not answer is `offline`, and the ladder stops there.
+///
+/// The assertion that matters is the second one: the three deeper probes are `NotRun`,
+/// not `Failed`. A probe that reported `Failed` for a question it never asked would
+/// name a cause it did not observe, and a test that only checked the final state could
+/// not tell the two apart.
+#[tokio::test]
+async fn a_peer_that_does_not_answer_is_offline_and_stops_the_ladder() {
+    let signals = probe(unreachable_address().await, Duration::from_millis(250)).await;
+
+    assert_eq!(
+        signals.transport,
+        federation_states::Probe::Failed,
+        "nothing answered, so transport failed"
+    );
+    assert_eq!(
+        (signals.port, signals.whoami, signals.identity),
+        (
+            federation_states::Probe::NotRun,
+            federation_states::Probe::NotRun,
+            federation_states::Probe::NotRun
+        ),
+        "unasked probes must be NotRun, never Failed"
+    );
+    assert_eq!(signals.evaluate(), federation_states::PeerState::Offline);
+}
+
+/// A peer that answers and refuses the port is `blocked`, which is the state the
+/// transport cannot distinguish from `offline` on its own.
+///
+/// Both tests use a real socket and the same `evaluate`; only the socket's answer
+/// differs. That is the point: the distinction is measured, not asserted about an enum.
+#[tokio::test]
+async fn a_peer_that_refuses_the_port_is_blocked_and_not_offline() {
+    let signals = probe(refused_address().await, Duration::from_secs(1)).await;
+
+    assert_eq!(
+        signals.transport,
+        federation_states::Probe::Reached,
+        "a reset proves something answered"
+    );
+    assert_eq!(signals.port, federation_states::Probe::Failed);
+    assert_eq!(signals.whoami, federation_states::Probe::NotRun);
+
+    let state = signals.evaluate();
+    assert_eq!(state, federation_states::PeerState::Blocked);
+    assert_ne!(
+        state,
+        federation_states::PeerState::Offline,
+        "a refused key and a switched-off machine must not classify the same"
+    );
+}
+
+/// One unreachable peer must not decide anything about another one.
+///
+/// Probing them in sequence and checking both results is what catches a shared failure
+/// flag: the first probe failing must leave no trace on the second.
+#[tokio::test]
+async fn a_dead_peer_does_not_change_the_answer_for_a_live_one() {
+    let dead = probe(unreachable_address().await, Duration::from_millis(250)).await;
+    let refused = probe(refused_address().await, Duration::from_secs(1)).await;
+
+    assert_eq!(dead.evaluate(), federation_states::PeerState::Offline);
+    assert_eq!(
+        refused.evaluate(),
+        federation_states::PeerState::Blocked,
+        "the second peer classifies on its own answer, not on the first peer's failure"
+    );
+}
