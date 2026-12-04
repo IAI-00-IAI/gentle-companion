@@ -1,4 +1,6 @@
 mod activity;
+mod federation_auth;
+mod peers;
 mod federation_states;
 mod usage;
 mod automation;

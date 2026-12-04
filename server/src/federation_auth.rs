@@ -238,6 +238,30 @@ impl ReplayCache {
     }
 }
 
+/// The peer's identity, as hex. A peer also has `transport.key` -- the WireGuard key
+/// `tailcat --allow` compares, which is where you reach it, not who it is. A
+/// transport key does not sign, so the two cannot share a file.
+pub const SIGNING_KEY_FILE: &str = "signing.key";
+
+/// Reads a peer's signing key: 64 hex characters, no prefix, decoded to 32 bytes.
+///
+/// Trailing whitespace is tolerated because a key written with `echo` carries a
+/// newline, and failing on that would be a papercut with no security value.
+///
+/// A `nodekey:` prefix needs no guard of its own: `:` and the letters of `nodekey`
+/// are not hex, so `decode_hex` already refuses it. An explicit check was written,
+/// then removed once a test showed it changed no outcome — a guard that no test can
+/// distinguish is a guard nobody is testing.
+fn read_signing_key(path: &Path) -> Result<Vec<u8>, AuthError> {
+    let raw = std::fs::read_to_string(path).map_err(|_| AuthError::UnknownPeer)?;
+    let text = raw.trim();
+    let bytes = decode_hex(text).ok_or(AuthError::UnknownPeer)?;
+    if bytes.len() != 32 {
+        return Err(AuthError::UnknownPeer);
+    }
+    Ok(bytes)
+}
+
 /// Verifies a signed request against the peer directory and the replay cache.
 ///
 /// `peers_dir` holds one directory per fingerprint, each with a `public.key`. The
@@ -261,15 +285,18 @@ pub fn verify(
         return Err(AuthError::StaleTime(skew));
     }
 
-    let key_path = peers_dir.join(&request.fingerprint).join("public.key");
-    let public_key = std::fs::read(&key_path).map_err(|_| AuthError::UnknownPeer)?;
-    if sha256_hex(&public_key) != request.fingerprint {
+    let key_path = peers_dir.join(&request.fingerprint).join(SIGNING_KEY_FILE);
+    let signing_key = read_signing_key(&key_path)?;
+    // The fingerprint names the **decoded 32 bytes**, not the hex that carries them.
+    // Hashing the text would make the name depend on capitalisation and trailing
+    // whitespace, so two spellings of one key would be two peers.
+    if sha256_hex(&signing_key) != request.fingerprint {
         // The directory promises a key; if it does not hash to its own name, the
         // directory is lying and this is not a peer we can name.
         return Err(AuthError::UnknownPeer);
     }
 
-    let verifier = UnparsedPublicKey::new(&signature::ED25519, &public_key);
+    let verifier = UnparsedPublicKey::new(&signature::ED25519, &signing_key);
     verifier
         .verify(request.canonical().as_bytes(), &request.signature)
         .map_err(|_| AuthError::BadSignature)?;
@@ -286,8 +313,13 @@ pub fn now_secs() -> u64 {
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    digest.iter().map(|b| format!("{:02x}", b)).collect()
+    hex_encode(&Sha256::digest(bytes))
+}
+
+/// Lowercase hex, the only spelling this module writes. `decode_hex` accepts either
+/// case; equality is decided on the decoded bytes, never on the text.
+pub fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
 fn decode_hex(text: &str) -> Option<Vec<u8>> {
@@ -340,7 +372,9 @@ mod tests {
         let fingerprint = sha256_hex(&public);
         let dir = peers_dir.join(&fingerprint);
         std::fs::create_dir_all(&dir).expect("peer dir");
-        std::fs::write(dir.join("public.key"), &public).expect("public key");
+        // Hex, the shape `read_signing_key` accepts — a raw-bytes file would be a peer
+        // that exists on disk and can never authenticate.
+        std::fs::write(dir.join(SIGNING_KEY_FILE), hex_encode(&public)).expect("signing key");
         (fingerprint, key_pair)
     }
 
@@ -456,8 +490,8 @@ mod tests {
         let (fingerprint, key) = peer(dir.path());
         let other = peer(dir.path());
         std::fs::write(
-            dir.path().join(&fingerprint).join("public.key"),
-            std::fs::read(dir.path().join(&other.0).join("public.key")).unwrap(),
+            dir.path().join(&fingerprint).join(SIGNING_KEY_FILE),
+            std::fs::read(dir.path().join(&other.0).join(SIGNING_KEY_FILE)).unwrap(),
         )
         .unwrap();
         let replay = ReplayCache::new();
@@ -500,6 +534,60 @@ mod tests {
             verify(&request, dir.path(), &replay, 1_700_000_001),
             Err(AuthError::BadFingerprint)
         );
+    }
+
+    /// The contract that ended the disagreement: identity and transport are two
+    /// files because a WireGuard key does not sign. What this pins is the outcome a
+    /// caller depends on -- a transport key in the signing file never authenticates.
+    /// It is refused by `decode_hex` rather than by a dedicated check, and that is
+    /// the point: the guarantee comes from the format, so it cannot be forgotten.
+    #[test]
+    fn a_transport_key_in_the_signing_file_is_refused() {
+        let dir = Scratch::new();
+        let (fingerprint, _) = peer(dir.path());
+        let transport = format!("nodekey:{}", "ab".repeat(32));
+        std::fs::write(dir.path().join(&fingerprint).join(SIGNING_KEY_FILE), transport).unwrap();
+
+        let raw = dir.path().join(&fingerprint).join(SIGNING_KEY_FILE);
+        assert_eq!(
+            read_signing_key(&raw),
+            Err(AuthError::UnknownPeer),
+            "a prefixed transport key is not an identity"
+        );
+    }
+
+    /// The fingerprint names the decoded key, so its spelling cannot create a second
+    /// peer. Uppercase hex and a trailing newline are the same peer.
+    #[test]
+    fn the_fingerprint_ignores_the_spelling_of_the_key() {
+        let dir = Scratch::new();
+        let key_pair = Ed25519KeyPair::from_pkcs8(
+            Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap().as_ref(),
+        )
+        .unwrap();
+        let public = key_pair.public_key().as_ref().to_vec();
+        let fingerprint = sha256_hex(&public);
+        let peer_dir = dir.path().join(&fingerprint);
+        std::fs::create_dir_all(&peer_dir).unwrap();
+        // Uppercase, with the newline `echo` would leave.
+        std::fs::write(peer_dir.join(SIGNING_KEY_FILE), format!("{}\n", hex_encode(&public).to_uppercase())).unwrap();
+
+        let replay = ReplayCache::new();
+        let request = signed(&fingerprint, &key_pair, "GET", "/federation/whoami", b"", 1_700_000_000, NONCE);
+        verify(&request, dir.path(), &replay, 1_700_000_001)
+            .expect("uppercase hex with a trailing newline is the same peer");
+    }
+
+    /// A signing file that is not 32 decoded bytes cannot be an Ed25519 key, and
+    /// saying "unknown" is better than handing ring a shape it will reject later.
+    #[test]
+    fn a_signing_key_of_the_wrong_length_is_refused() {
+        let dir = Scratch::new();
+        let (fingerprint, _) = peer(dir.path());
+        let short = "ab".repeat(16); // 16 bytes, half a key
+        std::fs::write(dir.path().join(&fingerprint).join(SIGNING_KEY_FILE), short).unwrap();
+        let raw = dir.path().join(&fingerprint).join(SIGNING_KEY_FILE);
+        assert_eq!(read_signing_key(&raw), Err(AuthError::UnknownPeer));
     }
 
     /// `decode_hex` reads an attacker-controlled header. A multi-byte character with
