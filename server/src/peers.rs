@@ -68,6 +68,15 @@ pub struct PeerMeta {
     pub level: String,
     #[serde(default)]
     pub last_seen: Option<String>,
+    /// Where this peer's federation surface answers, when it is known.
+    ///
+    /// `transport.key` is a WireGuard node key: it says how to reach the peer's tunnel,
+    /// not what URL to ask. Through a tunnel the answer is "whatever `tailcat` mapped on
+    /// my side", which this file cannot know. So probing needs an address, and a peer
+    /// without one is not unreachable -- it is unmeasured, which is a different thing and
+    /// is reported as such.
+    #[serde(default)]
+    pub endpoint: Option<String>,
 }
 
 /// A peer read from the registry.

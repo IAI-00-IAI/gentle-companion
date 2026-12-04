@@ -1,0 +1,289 @@
+//! What one daemon asks another, and what it signs to be answered.
+//!
+//! A federated request carries four headers and a signature over them. This module is the
+//! only place that builds them, so the spelling of the path and the shape of the canonical
+//! string have one owner: a second copy would drift, and a drifted signature is a refusal
+//! that looks like a broken peer.
+//!
+//! HTTP is written by hand over a `TcpStream`. That is not an economy: it is a GET with
+//! four headers, and the alternative is a client library whose connection pooling, retries
+//! and redirects would each have to be reasoned about before a probe could be called a
+//! measurement. A probe that follows a redirect measures a machine nobody registered.
+
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::{Duration, Instant};
+
+use crate::federation_auth::{self, SignedRequest};
+use crate::federation_identity::Identity;
+use crate::federation_states::Probe;
+
+/// Why a federated call did not produce an answer.
+///
+/// Kept as a type rather than a `String` because the caller must tell "nobody answered"
+/// from "someone answered and refused me": they are different states downstream, and a
+/// message cannot carry that difference reliably.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallFailure {
+    /// The connection did not complete: no route, or nothing listening.
+    NoConnection,
+    /// The connection completed and no complete response arrived inside the timeout.
+    NoAnswer,
+    /// A response arrived with a status that is not 2xx.
+    Refused(u16),
+    /// A response arrived and its body was not the shape this surface promises.
+    Malformed(String),
+}
+
+/// Splits `host:port` out of an endpoint, which may carry a scheme and a path.
+///
+/// The probe talks to exactly the authority the operator wrote. A path is dropped, because
+/// the endpoint names a daemon, and the daemon's routes are its own.
+pub fn authority(endpoint: &str) -> Result<String, CallFailure> {
+    let rest = endpoint
+        .trim()
+        .strip_prefix("http://")
+        .unwrap_or_else(|| endpoint.trim().strip_prefix("https://").unwrap_or(endpoint.trim()));
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    if authority.is_empty() || !authority.contains(':') {
+        return Err(CallFailure::Malformed(format!(
+            "{endpoint:?} does not name a host:port"
+        )));
+    }
+    Ok(authority.to_string())
+}
+
+/// Opens a TCP connection, refusing to exceed the deadline.
+///
+/// `ToSocketAddrs` is used rather than parsing the host ourselves: a name with several
+/// addresses should be tried in the order the resolver gives, and a hand-rolled loop would
+/// silently only try the first.
+fn connect(authority: &str, timeout: Duration) -> Result<TcpStream, CallFailure> {
+    let deadline = Instant::now() + timeout;
+    let mut last = CallFailure::NoConnection;
+    for address in authority.to_socket_addrs().map_err(|_| CallFailure::NoConnection)? {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(CallFailure::NoConnection);
+        }
+        match TcpStream::connect_timeout(&address, remaining) {
+            Ok(stream) => {
+                let _ = stream.set_read_timeout(Some(remaining));
+                let _ = stream.set_write_timeout(Some(remaining));
+                return Ok(stream);
+            }
+            Err(error) => {
+                last = match error.kind() {
+                    // A refused connection is an answer: something is there and said no.
+                    // It is still not a reachable daemon, so it stays a failure here and
+                    // `evaluate` reads the transport rung, not this one.
+                    _ => CallFailure::NoConnection,
+                }
+            }
+        }
+    }
+    Err(last)
+}
+
+/// Reads a whole HTTP/1.1 response, honouring `Content-Length` and chunked bodies.
+///
+/// A body read until EOF would hang on a keep-alive server and truncate on a chunked one.
+fn read_response(stream: &mut TcpStream, timeout: Duration) -> Result<(u16, Vec<u8>), CallFailure> {
+    let deadline = Instant::now() + timeout;
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut header_end = None;
+
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(CallFailure::NoAnswer);
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                buffer.extend_from_slice(&chunk[..read]);
+                if header_end.is_none() {
+                    if let Some(position) = find(&buffer, b"\r\n\r\n") {
+                        header_end = Some(position + 4);
+                    }
+                }
+                if let Some(start) = header_end {
+                    let head = String::from_utf8_lossy(&buffer[..start]).to_ascii_lowercase();
+                    let body = &buffer[start..];
+                    let complete = if let Some(length) = content_length(&head) {
+                        body.len() >= length
+                    } else if head.contains("transfer-encoding: chunked") {
+                        ends_with_last_chunk(body)
+                    } else {
+                        false
+                    };
+                    if complete {
+                        break;
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                return Err(CallFailure::NoAnswer)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                return Err(CallFailure::NoAnswer)
+            }
+            Err(_) => return Err(CallFailure::NoAnswer),
+        }
+    }
+
+    let start = header_end.ok_or(CallFailure::NoAnswer)?;
+    let head = String::from_utf8_lossy(&buffer[..start]).to_string();
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or(CallFailure::NoAnswer)?;
+    let body = buffer[start..].to_vec();
+    let body = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+        decode_chunked(&body).ok_or_else(|| CallFailure::Malformed("chunked body".into()))?
+    } else {
+        body
+    };
+    Ok((status, body))
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|window| window == needle)
+}
+
+fn content_length(head: &str) -> Option<usize> {
+    head.lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .and_then(|value| value.trim().parse().ok())
+}
+
+fn ends_with_last_chunk(body: &[u8]) -> bool {
+    // The terminator is a zero-length chunk. Looking for it anywhere would accept a body
+    // that merely mentions it, so the tail is what is checked.
+    body.ends_with(b"0\r\n\r\n") || body.ends_with(b"\r\n0\r\n\r\n")
+}
+
+fn decode_chunked(body: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    loop {
+        let line_end = find(rest, b"\r\n")?;
+        let size = usize::from_str_radix(std::str::from_utf8(&rest[..line_end]).ok()?.trim(), 16).ok()?;
+        rest = &rest[line_end + 2..];
+        if size == 0 {
+            return Some(out);
+        }
+        if rest.len() < size {
+            return None;
+        }
+        out.extend_from_slice(&rest[..size]);
+        rest = &rest[size..];
+        // Each chunk's data is followed by CRLF.
+        rest = rest.strip_prefix(b"\r\n").unwrap_or(rest);
+    }
+}
+
+/// Asks a peer who it is, signing as ourselves.
+///
+/// The fingerprint sent is our own: the peer verifies the signature against the key it
+/// keeps for us, so the name in the header has to be the name it knows us by. The answer
+/// carries the peer's own fingerprint, which is what the caller compares.
+pub fn whoami(endpoint: &str, identity: &Identity, timeout: Duration) -> Result<Answer, CallFailure> {
+    let authority = authority(endpoint)?;
+    let mut request = SignedRequest {
+        method: "GET".into(),
+        path: "/federation/whoami".into(),
+        body_sha256: federation_auth::sha256_hex(&[]),
+        fingerprint: identity.fingerprint(),
+        time: federation_auth::now_secs(),
+        nonce: fresh_nonce(),
+        signature: Vec::new(),
+    };
+    request.signature = identity.sign(request.canonical().as_bytes());
+
+    let mut stream = connect(&authority, timeout)?;
+    let wire = format!(
+        "GET /federation/whoami HTTP/1.1\r\n\
+         Host: {authority}\r\n\
+         {key}: {fingerprint}\r\n\
+         {time}: {at}\r\n\
+         {nonce}: {nonce_value}\r\n\
+         {signature_header}: {signature}\r\n\
+         Connection: close\r\n\
+         \r\n",
+        key = federation_auth::HEADER_KEY,
+        fingerprint = request.fingerprint,
+        time = federation_auth::HEADER_TIME,
+        at = request.time,
+        nonce = federation_auth::HEADER_NONCE,
+        nonce_value = request.nonce,
+        signature_header = federation_auth::HEADER_SIGNATURE,
+        signature = federation_auth::hex_encode(&request.signature),
+    );
+    stream
+        .write_all(wire.as_bytes())
+        .map_err(|_| CallFailure::NoAnswer)?;
+
+    let (status, body) = read_response(&mut stream, timeout)?;
+    if status != 200 {
+        return Err(CallFailure::Refused(status));
+    }
+    let text = String::from_utf8(body).map_err(|_| CallFailure::Malformed("body is not utf-8".into()))?;
+    let parsed: serde_json::Value =
+        serde_json::from_str(&text).map_err(|error| CallFailure::Malformed(error.to_string()))?;
+    let fingerprint = parsed["fingerprint"]
+        .as_str()
+        .ok_or_else(|| CallFailure::Malformed("no fingerprint in the answer".into()))?;
+    let version = parsed["version"].as_str().unwrap_or_default();
+    // Validated on the way in: a fingerprint accepted unread would be compared unread, and
+    // a malformed one would never equal anything, which reads as "a different machine"
+    // when the truth is "an unreadable answer".
+    // Validated through the same constructor the daemon answers with, so an answer this
+    // client would refuse is one it also cannot compare.
+    crate::federation_states::whoami(fingerprint, version).map_err(CallFailure::Malformed)?;
+    Ok(Answer { fingerprint: fingerprint.to_string(), version: version.to_string() })
+}
+
+/// A peer's answer, owned, so it outlives the parse it came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answer {
+    pub fingerprint: String,
+    pub version: String,
+}
+
+/// A nonce: 16 random bytes, hex. Collisions would look like a replay to the peer.
+fn fresh_nonce() -> String {
+    let bytes: [u8; 16] = ring::rand::generate(&ring::rand::SystemRandom::new())
+        .expect("random")
+        .expose();
+    federation_auth::hex_encode(&bytes)
+}
+
+/// Reaching a peer's federation surface directly, with no tunnel in between.
+///
+/// Both rungs open the same socket, and that is not a shortcut: without a tunnel there is
+/// only one hop, so "the transport answers" and "the port is open" are the same
+/// measurement. Through a tunnel they are genuinely two (`tailcat ping` is the tailnet,
+/// the mapped port is the service), which is why the trait has two rungs at all.
+pub struct DirectHttp {
+    pub endpoint: String,
+}
+
+impl crate::federation_probe::Reachability for DirectHttp {
+    fn transport(&self, timeout: Duration) -> Probe {
+        match authority(&self.endpoint).and_then(|authority| connect(&authority, timeout)) {
+            Ok(_) => Probe::Reached,
+            Err(_) => Probe::Failed,
+        }
+    }
+
+    fn port(&self, timeout: Duration) -> Probe {
+        // Same hop, measured again on purpose: a caller that got a connection and a caller
+        // that did not must not be told apart by a cached value.
+        self.transport(timeout)
+    }
+}

@@ -1,6 +1,7 @@
 mod activity;
 mod federation_auth;
 mod peers;
+mod federation_client;
 mod federation_identity;
 mod federation_probe;
 mod federation_states;
@@ -659,18 +660,22 @@ async fn start_tls_listener(state: AppState, mode: tls::TlsMode, port: u16) {
 /// The fingerprint returned is the one the signature proved, so a caller can compare it
 /// with the peer it meant to reach: a well-formed answer from the wrong machine is
 /// worse than silence, because it looks like an answer.
-async fn federation_whoami(
-    axum::extract::State(state): axum::extract::State<AppState>,
-    headers: axum::http::HeaderMap,
-) -> axum::response::Response {
-    use axum::response::IntoResponse;
-
+/// Who is calling, or the refusal to return.
+///
+/// One place, because every federation route must refuse the same requests the same way:
+/// a second copy would drift, and a route that refused less would be the way in.
+async fn verified_federation_caller(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    path: &str,
+) -> Result<federation_auth::Peer, axum::response::Response> {
     let header = |name: &'static str| headers.get(name).and_then(|value| value.to_str().ok());
-    // GET, so the body is empty and hashes the empty string. The path is the one this
-    // handler is mounted at, spelled the same way the router spells it.
+    // GET, so the body is empty and hashes the empty string. The path is the one the route
+    // is mounted at, spelled the way the router spells it: a signature covers the path, so
+    // a mismatch here refuses every caller.
     let request = match federation_auth::SignedRequest::from_parts(
         "GET",
-        "/federation/whoami",
+        path,
         &[],
         header(federation_auth::HEADER_KEY),
         header(federation_auth::HEADER_TIME),
@@ -678,7 +683,7 @@ async fn federation_whoami(
         header(federation_auth::HEADER_SIGNATURE),
     ) {
         Ok(request) => request,
-        Err(error) => return refused_federation_request(&error),
+        Err(error) => return Err(refused_federation_request(&error)),
     };
 
     let peers_dir = state.data_dir.join("peers");
@@ -688,18 +693,29 @@ async fn federation_whoami(
     })
     .await;
 
-    let peer = match verified {
-        Ok(Ok(peer)) => peer,
-        Ok(Err(error)) => return refused_federation_request(&error),
-        // A panic in the verifier is not a verdict. Refusing is the only answer that
-        // does not turn a broken check into an accepted request.
-        Err(_) => return refused_federation_request(&federation_auth::AuthError::BadSignature),
-    };
+    match verified {
+        Ok(Ok(peer)) => Ok(peer),
+        Ok(Err(error)) => Err(refused_federation_request(&error)),
+        // A panic in the verifier is not a verdict. Refusing is the only answer that does
+        // not turn a broken check into an accepted request.
+        Err(_) => Err(refused_federation_request(&federation_auth::AuthError::BadSignature)),
+    }
+}
 
-    // The verified peer is the caller, not us. Reporting its fingerprint under "whoami"
-    // would answer "my identity" with the caller's, so every comparison would fail --
-    // and with one identity in the tests both values are the same, which is why no test
-    // saw it. The answer must be the identity of the machine that is answering.
+async fn federation_whoami(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    // The caller is verified and then not used: this route answers about this machine, and
+    // the caller only has to be someone we trust to hear it.
+    if let Err(refusal) = verified_federation_caller(&state, &headers, "/federation/whoami").await {
+        return refusal;
+    }
+    // Reporting the caller's fingerprint here would answer "my identity" with theirs, so
+    // every comparison would fail -- and with one identity in the tests both values are the
+    // same, which is why no test saw it.
     let Some(own) = state.identity.as_ref() else {
         return (
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -707,10 +723,151 @@ async fn federation_whoami(
         )
             .into_response();
     };
-    let _ = peer;
     match federation_states::whoami(&own.fingerprint(), env!("CARGO_PKG_VERSION")) {
         Ok(identity) => axum::Json(identity).into_response(),
         Err(_) => refused_federation_request(&federation_auth::AuthError::BadFingerprint),
+    }
+}
+
+/// How long one probe may take.
+///
+/// Longer than a loopback call on purpose: a peer is another machine behind a tunnel, and
+/// a deadline tuned for the same host reports a slow peer as a missing one. Short enough
+/// that a list of unreachable peers does not hold the response open.
+const FEDERATION_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The state of every peer in the registry, measured now.
+///
+/// Nothing here is cached and nothing is inferred from `last_seen`: a state is a
+/// measurement, so it is taken when asked. `level` is not measured -- it is the owner's
+/// decision, and it is reported beside the state rather than folded into it, because a
+/// peer whose level is `write` and whose state is `offline` is both things at once.
+///
+/// A peer with no endpoint is reported as `unknown` with a reason. It is not unreachable:
+/// nothing was asked, and saying "offline" would name a cause nobody measured.
+async fn federation_peers(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    if let Err(refusal) = verified_federation_caller(&state, &headers, "/federation/peers").await {
+        return refusal;
+    }
+
+    let peers = match peers::list_peers(&state.data_dir.join("peers")) {
+        Ok(peers) => peers,
+        // A registry that cannot be read is not an empty one. Reporting zero peers would
+        // say "nobody is registered", which is a different and reassuring claim.
+        Err(error) => {
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({ "error": format!("peer registry unreadable: {error}") })),
+            )
+                .into_response()
+        }
+    };
+
+    let identity = state.identity.clone();
+    let mut reports = Vec::with_capacity(peers.len());
+    for peer in peers {
+        let fingerprint = peer.fingerprint.clone();
+        let level = peer.meta.level.clone();
+        let label = peer.meta.label.clone();
+        let last_seen = peer.meta.last_seen.clone();
+
+        let measured = match (identity.clone(), peer.meta.endpoint.clone()) {
+            (Some(identity), Some(endpoint)) => {
+                let expected = fingerprint.clone();
+                tokio::task::spawn_blocking(move || {
+                    measure_peer(&endpoint, &expected, &identity)
+                })
+                .await
+                .ok()
+            }
+            _ => None,
+        };
+
+        let (state_code, hint, reachable, version, reason) = match measured {
+            Some(measured) => (
+                Some(measured.state.code()),
+                Some(measured.state.hint()),
+                Some(measured.state.is_reachable()),
+                measured.version,
+                None,
+            ),
+            None => (
+                None,
+                None,
+                None,
+                None,
+                Some("no endpoint recorded for this peer, or this daemon has no identity"),
+            ),
+        };
+
+        reports.push(serde_json::json!({
+            "fingerprint": fingerprint,
+            "label": label,
+            "level": level,
+            "last_seen": last_seen,
+            "state": state_code,
+            "hint": hint,
+            "reachable": reachable,
+            "version": version,
+            "reason": reason,
+        }));
+    }
+
+    axum::Json(serde_json::json!({ "peers": reports })).into_response()
+}
+
+struct Measured {
+    state: federation_states::PeerState,
+    version: Option<String>,
+}
+
+/// Runs the ladder for one peer. Synchronous: it is called inside `spawn_blocking`.
+fn measure_peer(
+    endpoint: &str,
+    expected: &str,
+    identity: &federation_identity::Identity,
+) -> Measured {
+    use crate::federation_states::Probe;
+
+    let reach = federation_client::DirectHttp { endpoint: endpoint.to_string() };
+    // The answer is fetched once and read twice: the `whoami` rung asks whether it arrived,
+    // the `identity` rung compares it. Asking twice would let a peer answer differently on
+    // the second call and be judged on a reply the first rung never saw.
+    let cached: std::cell::RefCell<Option<Result<federation_client::Answer, federation_client::CallFailure>>> =
+        std::cell::RefCell::new(None);
+
+    let probes = federation_probe::probe_peer(
+        &reach,
+        |timeout| {
+            let answer = federation_client::whoami(endpoint, identity, timeout);
+            let probe = if answer.is_ok() { Probe::Reached } else { Probe::Failed };
+            *cached.borrow_mut() = Some(answer);
+            probe
+        },
+        |_timeout| match cached.borrow().as_ref() {
+            // Validated on the way in, so a well-formed answer that is not this peer is a
+            // real mismatch, and an unreadable one never reaches this rung.
+            Some(Ok(answer)) if answer.fingerprint == expected => Probe::Reached,
+            Some(Ok(_)) => Probe::Failed,
+            _ => Probe::NotRun,
+        },
+        FEDERATION_PROBE_TIMEOUT,
+    );
+
+    let version = cached
+        .borrow()
+        .as_ref()
+        .and_then(|answer| answer.as_ref().ok())
+        .map(|answer| answer.version.clone());
+
+    Measured {
+        state: federation_states::evaluate(probes.transport, probes.port, probes.whoami, probes.identity),
+        version,
     }
 }
 
@@ -731,6 +888,7 @@ fn refused_federation_request(error: &federation_auth::AuthError) -> axum::respo
 fn federation_router(state: AppState) -> Router {
     Router::new()
         .route("/federation/whoami", get(federation_whoami))
+        .route("/federation/peers", get(federation_peers))
         .with_state(state)
 }
 
