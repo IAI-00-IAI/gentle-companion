@@ -2,11 +2,7 @@
 
 Lightweight, local-first remote control for Gentle Shell sessions.
 
-[![Watch the Gentle Companion walkthrough (2 min)](docs/pi-companion-promo.webp)](docs/pi-companion-promo.mp4)
-
 [Leer en español](README_es-ES.md)
-
-**[Watch the 2-minute narrated walkthrough](docs/pi-companion-promo.mp4)**: a real Gentle Shell session shared with `/remote-control`, a phone paired from the dashboard, Gentle Shell's questions answered from the phone, and an automation created, triggered and reviewed. It is recorded from the actual terminal and UI and composed in code in [`tools/promo-video`](tools/promo-video).
 
 **New in 0.6.0:** the **tailcat client** is now first-class — the daemon serves the full Companion UI itself, a phone pairs by QR (or a copyable link) and the client prefers the direct LAN path, falling back to the tailcat tunnel (tailcat's WASM client) when the daemon is not reachable that way. The daemon also serves its device surface on a loopback mirror while the tunnel is enabled, because `tailcat serve` always forwards to loopback. The static page in [`bridge/`](bridge/README.md) remains as a manual test harness. See [bridge/README.md](bridge/README.md).
 

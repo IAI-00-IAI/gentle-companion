@@ -4,10 +4,6 @@ Control remoto ligero, centrado en lo local, para sesiones de Gentle Shell.
 
 [Leer en inglés](README.md)
 
-[![Mira el recorrido de Gentle Companion (2 min)](docs/pi-companion-promo.webp)](docs/pi-companion-promo.mp4)
-
-**[Mira el recorrido narrado de 2 minutos](docs/pi-companion-promo.mp4)**: una sesión real de Gentle Shell compartida con `/remote-control`, un teléfono asociado desde el panel, las preguntas de Gentle Shell respondidas desde el teléfono, y una automatización creada, disparada y revisada. Está grabada desde el terminal y la interfaz reales y compuesta mediante código en [`tools/promo-video`](tools/promo-video).
-
 **Nuevo en 0.6.0:** el **cliente tailcat** es ahora de primera clase — el propio daemon sirve la UI completa de Companion, un teléfono se empareja por QR (o un enlace copiable) y el cliente prefiere el camino directo por LAN, recurriendo al túnel tailcat (el cliente WASM de tailcat) cuando el daemon no es alcanzable así. El daemon también sirve su superficie de dispositivo en un espejo loopback mientras el túnel está activo, porque `tailcat serve` siempre reenvía a loopback. La página estática de [`bridge/`](bridge/README_es-ES.md) queda como arnés de pruebas manual. Ver [bridge/README_es-ES.md](bridge/README_es-ES.md).
 
 **En 0.4.3:** Companion pasó a ser un puente hacia el ordenador que ejecuta Gentle Shell. Los enlaces y el `code` en línea que escribe el agente pueden abrir **servidores localhost** (`http://localhost:3000`) en un marco aislado (sandbox) retransmitido por el daemon, y los **archivos** que menciona el agente (rutas, enlaces `file://`) pueden recuperarse, verse en vista previa o descargarse en el dispositivo. Cada apertura o recuperación pide antes; los archivos se limitan al directorio de trabajo de la sesión y a las carpetas temporales de Companion de esa sesión; los archivos que se parecen a credenciales se omiten (best-effort). Puedes desactivar todo el puente en **Configuración → Puente**. Ver [Puente de Companion](#puente-de-companion).
