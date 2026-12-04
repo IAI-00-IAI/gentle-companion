@@ -23,7 +23,7 @@ use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 /// Directory under the daemon's data directory that holds this machine's identity.
@@ -93,9 +93,24 @@ impl Identity {
         let want = identity.public_hex();
         let have = fs::read_to_string(&public_path).ok().map(|text| text.trim().to_string());
         if have.as_deref() != Some(want.as_str()) {
-            fs::write(&public_path, format!("{want}\n"))
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o644)
+                .open(&public_path)
+                .map_err(|error| format!("cannot write {}: {error}", public_path.display()))?;
+            std::io::Write::write_all(&mut file, format!("{want}\n").as_bytes())
                 .map_err(|error| format!("cannot write {}: {error}", public_path.display()))?;
         }
+
+        // `mode()` only applies at creation, so an existing file keeps whatever mode it
+        // already had. The public key is shared on purpose - another node copies it into
+        // its registry - but it announces who this machine is, so it must not be writable
+        // by anyone else: a group-writable advertisement can be replaced with someone
+        // else's key. `0644` is readable by all callers and writable only by the owner.
+        fs::set_permissions(&public_path, std::fs::Permissions::from_mode(0o644))
+            .map_err(|error| format!("cannot set permissions on {}: {error}", public_path.display()))?;
 
         Ok(identity)
     }
@@ -168,6 +183,40 @@ mod tests {
         let (private_path, _) = paths(&dir);
         let mode = fs::metadata(&private_path).expect("metadata").permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "the private key must not be group or world readable");
+    }
+
+    /// The public half is shared but not writable by others: it announces who this
+    /// machine is, and a group-writable advertisement can be replaced by someone else's
+    /// key. The test runs under the process umask, which is how the defect was found:
+    /// with umask 0002 a plain `fs::write` produced `-rw-rw-r--`.
+    #[test]
+    fn the_public_key_is_not_writable_by_anyone_but_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = scratch("pubmode");
+        Identity::load_or_create(&dir).expect("identity");
+
+        let (_, public_path) = paths(&dir);
+        let mode = fs::metadata(&public_path).expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(mode & 0o022, 0, "group and other must not be able to write it: {mode:o}");
+        assert_eq!(mode & 0o400, 0o400, "the owner must be able to read it: {mode:o}");
+    }
+
+    /// A public file left group-writable by an earlier version is tightened on the next
+    /// load, not left as it was found.
+    #[test]
+    fn an_existing_loose_public_file_is_tightened_on_load() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = scratch("tighten");
+        Identity::load_or_create(&dir).expect("first");
+        let (_, public_path) = paths(&dir);
+
+        fs::set_permissions(&public_path, fs::Permissions::from_mode(0o664)).expect("loosen");
+        Identity::load_or_create(&dir).expect("second");
+
+        let mode = fs::metadata(&public_path).expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(mode & 0o022, 0, "a loose file from before must not stay writable: {mode:o}");
     }
 
     /// The advertised public hex is the key that actually signs, and its sha256 is the
