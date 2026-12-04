@@ -939,6 +939,7 @@ dependencies = [
  "mime_guess",
  "qrcode",
  "rcgen",
+ "ring",
  "rust-embed",
  "serde",
  "serde_json",
