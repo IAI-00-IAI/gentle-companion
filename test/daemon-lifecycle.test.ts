@@ -95,7 +95,18 @@ test('background services use one fixed identity and a restart supervisor on eac
       assert.match(script, /child.once\('exit', retry\)/);
       assert.match(script, /readFileSync/);
       if (platform === 'darwin') assert.ok(calls.some(c => c.name === 'launchctl' && c.args.includes('gui/' + process.getuid!() + '/dev.pi-companion.daemon')));
-      if (platform === 'linux') assert.ok(calls.some(c => c.name === 'systemctl' && c.args.join(' ') === '--user enable --now pi-companion.service'));
+      // The unit name is pinned, not incidental: it is the identity two writers must agree
+      // on. `tools/daemon-service.mjs` said it mirrored this file and had already drifted.
+      if (platform === 'linux') {
+        assert.ok(calls.some(c => c.name === 'systemctl' && c.args.join(' ') === '--user enable --now gentle-companion.service'),
+          'the unit is written under its current name: ' + JSON.stringify(calls));
+        // The pre-rename unit is retired by disabling it, never by deleting a file the
+        // service did not write.
+        assert.ok(calls.some(c => c.name === 'systemctl' && c.args.join(' ') === '--user disable pi-companion.service'),
+          'the unit from before the rename is retired: ' + JSON.stringify(calls));
+        assert.ok(!calls.some(c => c.name === 'systemctl' && c.args.join(' ').includes('enable --now pi-companion')),
+          'the retired unit must not be enabled: ' + JSON.stringify(calls));
+      }
       if (platform === 'win32') {
         assert.ok(calls.some(c => c.name === 'schtasks' && c.args.includes('Pi Companion')));
         const xml = await readFile(join(explicitHome, 'service', 'task.xml'), 'utf16le');
