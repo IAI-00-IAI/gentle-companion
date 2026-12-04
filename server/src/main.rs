@@ -1,5 +1,6 @@
 mod activity;
 mod federation_auth;
+mod listen_policy;
 mod peers;
 mod federation_client;
 mod federation_identity;
@@ -60,21 +61,26 @@ use uuid::Uuid;
 /// A variable nobody reads and a value silently refused look identical from outside, and
 /// neither leaves a trace to grep. This line is the only place either can be seen.
 fn listen_addr(var: &str, default: &'static str) -> &'static str {
-    let Ok(value) = std::env::var(var) else {
-        return default;
-    };
-    if value
-        .strip_prefix("127.0.0.1:")
-        .and_then(|port| port.parse::<u16>().ok())
-        .is_none()
-    {
-        eprintln!(
-            "gentle-companion-server: ignoring {var}={value:?} (not 127.0.0.1:PORT), using {default}"
-        );
-        return default;
+    let Ok(value) = std::env::var(var) else { return default };
+    match crate::listen_policy::judge(&value) {
+        crate::listen_policy::Verdict::Accepted { addr, resolved_to } => {
+            if addr == value {
+                eprintln!("gentle-companion-server: {var}={value:?} accepted, binding {addr}");
+            } else {
+                eprintln!(
+                    "gentle-companion-server: {var}={value:?} resolved to {resolved_to}, binding {addr}"
+                );
+            }
+            &*Box::leak(addr.into_boxed_str())
+        }
+        crate::listen_policy::Verdict::Refused { value: refused, reason } => {
+            eprintln!(
+                "gentle-companion-server: ERROR {var}={refused:?} refused ({}), using {default}",
+                reason.describe()
+            );
+            default
+        }
     }
-    // Leaked on purpose: read for the life of the process and held in `&'static str` cells.
-    &*Box::leak(value.into_boxed_str())
 }
 
 static LOCAL_ADDR_CELL: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
