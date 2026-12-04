@@ -67,7 +67,11 @@ pub struct TailcatManager {
 /// own directory (rather than tailcat's global config) means it sits with the rest of the
 /// daemon's state and inherits the same permissions.
 pub(crate) fn serve_args(port: u16, data_dir: &Path) -> Vec<String> {
-    serve_args_with_allow(port, data_dir, None)
+    // Who may connect is decided in one place: the peer registry. `allow_for_data_dir`
+    // returns "none" for an empty or unreadable registry, so this call can never widen
+    // the tunnel by omission.
+    let allow = crate::peers::allow_for_data_dir(data_dir);
+    serve_args_with_allow(port, data_dir, Some(&allow))
 }
 
 /// Build the `tailcat serve` arguments, always closing the tunnel to undeclared clients.

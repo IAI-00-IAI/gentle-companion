@@ -35,6 +35,8 @@
 
 #![allow(dead_code)] // Consumed by the probe wiring; the rules are what matter now.
 
+use serde::Serialize;
+
 /// The outcome of one probe.
 ///
 /// `NotRun` is not a failure: it means the previous probe did not get far enough
@@ -140,6 +142,67 @@ pub fn evaluate(transport: Probe, port: Probe, whoami: Probe) -> PeerState {
         (Reached, Reached, Failed) => PeerState::Unpaired,
         (Reached, Reached, Reached) => PeerState::Ready,
     }
+}
+
+/// The identity a peer can compare, which is what `/federation/whoami` has to answer.
+///
+/// It carries the fingerprint and never the label: in the peer registry a label is a
+/// comment that nothing checks, so two machines may claim the same one. The
+/// fingerprint is the thing that is verified, and it is therefore the only part of
+/// this reply a peer may act on.
+///
+/// Version is included because a peer that speaks an older contract should say so
+/// rather than fail obscurely, and `service` lets a caller reject a machine that
+/// answers on the port but is not this daemon at all.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Whoami<'a> {
+    pub service: &'static str,
+    pub version: &'a str,
+    pub federation: bool,
+    pub fingerprint: &'a str,
+}
+
+/// Build the reply a peer can compare against the identity it registered.
+///
+/// The fingerprint is validated here rather than trusted from the caller: a daemon
+/// that answers with a malformed fingerprint tells its peer nothing it can check,
+/// which is worse than not answering, because it looks like an answer.
+///
+/// Shape matches [`crate::peers::fingerprint`]: lowercase hex, no prefix. Lowercase
+/// matters — a peer comparing `ABC…` against `abc…` would see a mismatch and
+/// conclude it is talking to a stranger.
+pub fn whoami<'a>(fingerprint: &'a str, version: &'a str) -> Result<Whoami<'a>, String> {
+    let fingerprint = fingerprint.trim();
+    if fingerprint.len() != 64 || !fingerprint.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!(
+            "fingerprint must be 64 hex characters, found {}",
+            fingerprint.len()
+        ));
+    }
+    if fingerprint.chars().any(|c| c.is_ascii_uppercase()) {
+        return Err("fingerprint must be lowercase hex, or a peer comparing it sees a stranger".into());
+    }
+    let version = version.trim();
+    if version.is_empty() {
+        return Err("version must not be empty".into());
+    }
+    Ok(Whoami {
+        service: "gentle-companion",
+        version,
+        federation: true,
+        fingerprint,
+    })
+}
+
+/// Whether a peer's reply names the identity this side registered.
+///
+/// This is the check that keeps a successful probe from being read as the right peer.
+/// A machine that moved, regenerated its key, or simply answered on a reused address
+/// passes the third probe and is not the peer you paired with. Reported as a plain
+/// bool so the caller decides how loud to be; silently degrading it to "unpaired"
+/// would hide that something answered with the wrong identity.
+pub fn same_identity(expected_fingerprint: &str, reply: &Whoami<'_>) -> bool {
+    expected_fingerprint.trim().eq_ignore_ascii_case(reply.fingerprint)
 }
 
 #[cfg(test)]
@@ -248,6 +311,54 @@ mod tests {
 
         assert_eq!(PeerState::Blocked.code(), "blocked");
         assert_eq!(PeerState::Unpaired.code(), "unpaired");
+    }
+
+    /// The reply a peer can compare names the identity and nothing that is only a
+    /// comment. A label may be claimed by two machines; a fingerprint may not.
+    #[test]
+    fn whoami_carries_the_fingerprint_and_no_label() {
+        let fingerprint = "a".repeat(64);
+        let reply = whoami(&fingerprint, "0.7.1").expect("a well-formed reply");
+
+        assert_eq!(reply.fingerprint, fingerprint);
+        assert_eq!(reply.service, "gentle-companion");
+        assert!(reply.federation);
+
+        let body = serde_json::to_string(&reply).expect("serializes");
+        assert!(body.contains(&fingerprint), "the fingerprint must travel: {body}");
+        assert!(
+            !body.contains("label"),
+            "a label is a comment nothing checks, so it must not be part of identity: {body}"
+        );
+    }
+
+    /// A malformed fingerprint is refused rather than served. An answer a peer cannot
+    /// verify is worse than no answer, because it looks like one.
+    #[test]
+    fn a_malformed_fingerprint_is_refused() {
+        assert!(whoami("", "0.7.1").is_err(), "empty");
+        assert!(whoami(&"a".repeat(63), "0.7.1").is_err(), "too short");
+        assert!(whoami(&"g".repeat(64), "0.7.1").is_err(), "not hex");
+        assert!(whoami(&"A".repeat(64), "0.7.1").is_err(), "uppercase");
+        assert!(whoami(&"a".repeat(64), "  ").is_err(), "empty version");
+    }
+
+    /// The case that a successful third probe does not cover: something answered, and
+    /// it is not the peer that was registered. Treating this as a normal success is
+    /// how a graph ends up trusting the wrong machine.
+    #[test]
+    fn an_answer_from_a_different_identity_is_not_the_peer() {
+        let registered = "a".repeat(64);
+        let stranger = "b".repeat(64);
+
+        let expected = whoami(&registered, "0.7.1").expect("reply");
+        assert!(same_identity(&registered, &expected), "same key is the same peer");
+
+        let impostor = whoami(&stranger, "0.7.1").expect("reply");
+        assert!(
+            !same_identity(&registered, &impostor),
+            "a reply from another identity must not pass as the registered peer"
+        );
     }
 
     /// Every state names the probe that decided it, except `Unknown`, which by

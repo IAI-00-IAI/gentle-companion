@@ -200,6 +200,30 @@ pub fn allow_list(peers: &[Peer]) -> String {
         .join(",")
 }
 
+/// The `--allow` value for a data directory: read the registry, derive the list.
+///
+/// **This is the single producer of that value.** A registry that cannot be read
+/// closes the tunnel and says why; it never falls back to an empty string, which
+/// tailcat reads as "every client allowed". A peer registry is a security boundary
+/// whose failure mode must be "nobody" and not "everybody".
+///
+/// The caller hands this string to tailcat verbatim. `serve_args_with_allow` still
+/// normalises an empty value to `none`, but that guard no longer sits on this path:
+/// the value produced here is never empty. One producer, one guard for callers that
+/// do not go through the registry — not two places deciding who may connect.
+pub fn allow_for_data_dir(data_dir: &Path) -> String {
+    match list_peers(&data_dir.join("peers")) {
+        Ok(peers) => allow_list(&peers),
+        Err(error) => {
+            eprintln!(
+                "federation: cannot read the peer registry ({error}); \
+                 closing the tunnel rather than allowing everyone"
+            );
+            "none".to_string()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,5 +404,35 @@ mod tests {
     #[test]
     fn a_trailing_newline_does_not_change_the_fingerprint() {
         assert_eq!(print_of(&signing('a')), print_of(&format!("{}\n", signing('a'))));
+    }
+
+    /// The producer reads the registry under `data_dir/peers`.
+    #[test]
+    fn the_allow_value_comes_from_the_registry_in_the_data_dir() {
+        let data = scratch("datadir");
+        let peers_dir = data.join("peers");
+        fs::create_dir_all(&peers_dir).expect("peers dir");
+        write_peer(&peers_dir, &signing('a'), &transport('b'), "laptop");
+
+        let allow = allow_for_data_dir(&data);
+
+        assert!(allow.contains(&transport('b')), "the registered peer must be allowed: {allow}");
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    /// A registry that cannot be read closes the tunnel. It must never widen to an
+    /// empty value, which tailcat reads as "every client allowed".
+    #[test]
+    fn an_unreadable_registry_closes_the_tunnel_instead_of_opening_it() {
+        let data = scratch("broken");
+        let peers_dir = data.join("peers");
+        fs::create_dir_all(peers_dir.join("bad")).expect("dir");
+        fs::write(peers_dir.join("bad").join("meta.json"), "not json").expect("meta");
+
+        let allow = allow_for_data_dir(&data);
+
+        assert_eq!(allow, "none", "an unreadable registry must not become everybody");
+        assert_ne!(allow, "", "empty is the dangerous value: tailcat reads it as open");
+        let _ = fs::remove_dir_all(&data);
     }
 }
