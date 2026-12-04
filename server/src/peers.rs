@@ -195,9 +195,12 @@ pub fn list_peers(peers_dir: &Path) -> Result<Vec<Peer>, String> {
 /// as "every client is allowed", so the safe spelling has to be the one that
 /// survives someone forgetting to set it.
 ///
-/// `[?]` The exact separator for more than one key is unverified: the only measured
-/// call site passes a single key. This joins with a comma, the shape a STRING-valued
-/// list flag usually accepts; the caller that wires this into `tailcat` decides.
+/// The separator is a comma: `cmd/tailcat/tailcat.go:103` declares `--allow` as a
+/// "comma-separated list of public keys to allow access to the server, or 'none' to
+/// allow no clients. If empty, all clients are allowed." That is read from the source
+/// in `~/Trabajo/IAI/tailcat`, not from a help page: the binary is not installed on
+/// this machine, and a separator guessed from documentation is a separator nobody
+/// tested. It also confirms the entries are full public keys, not fingerprints.
 pub fn allow_list(peers: &[Peer]) -> String {
     if peers.is_empty() {
         return "none".to_string();
