@@ -1238,3 +1238,117 @@ async fn remote_bind_addr_still_returns_the_lan_ip_for_an_ip_public_url() {
     );
     assert_eq!(remote_bind_addr(&state).await, "192.168.7.42:43722");
 }
+
+// ---- federation surface ------------------------------------------------------------
+//
+// The surface that will carry peer identity. Two things are worth pinning here and not
+// in the module's own tests: that it refuses anyone who cannot sign, and that its replay
+// cache lives as long as the daemon rather than as long as a request.
+
+use ring::signature::{Ed25519KeyPair, KeyPair};
+
+/// A peer on disk under `data_dir/peers`, the layout `peers.rs` writes and
+/// `federation_auth` reads. Returns its fingerprint and the key that signs for it.
+fn federation_peer(state: &AppState) -> (String, Ed25519KeyPair) {
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).expect("generate");
+    let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("parse");
+    let public = key.public_key().as_ref().to_vec();
+    let fingerprint = federation_auth::sha256_hex(&public);
+    let dir = state.data_dir.join("peers").join(&fingerprint);
+    std::fs::create_dir_all(&dir).expect("peer dir");
+    std::fs::write(dir.join(federation_auth::SIGNING_KEY_FILE), federation_auth::hex_encode(&public))
+        .expect("signing key");
+    (fingerprint, key)
+}
+
+/// A signed GET for the identity endpoint, with the headers a real peer would send.
+fn signed_whoami(fingerprint: &str, key: &Ed25519KeyPair, nonce: &str) -> HttpRequest<Body> {
+    let request = federation_auth::SignedRequest {
+        method: "GET".into(),
+        path: "/federation/whoami".into(),
+        body_sha256: federation_auth::sha256_hex(&[]),
+        fingerprint: fingerprint.into(),
+        time: federation_auth::now_secs(),
+        nonce: nonce.into(),
+        signature: Vec::new(),
+    };
+    let mut request = request;
+    request.signature = key.sign(request.canonical().as_bytes()).as_ref().to_vec();
+    HttpRequest::builder()
+        .method("GET")
+        .uri("/federation/whoami")
+        .header(federation_auth::HEADER_KEY, &request.fingerprint)
+        .header(federation_auth::HEADER_TIME, request.time.to_string())
+        .header(federation_auth::HEADER_NONCE, &request.nonce)
+        .header(
+            federation_auth::HEADER_SIGNATURE,
+            federation_auth::hex_encode(&request.signature),
+        )
+        .body(Body::empty())
+        .expect("request")
+}
+
+#[tokio::test]
+async fn the_identity_endpoint_refuses_an_unsigned_caller() {
+    // It answered anyone once, and a healthcheck anyone can read also tells anyone
+    // whether a peer is here. Reachability belongs to `tailcat ping`, which never
+    // reaches the daemon.
+    let state = test_state();
+    let router = federation_router(state);
+    let (status, body) = call(
+        &router,
+        HttpRequest::builder()
+            .uri("/federation/whoami")
+            .body(Body::empty())
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "unsigned caller: {body}");
+    // The refusal names no field: a caller who is not a peer learns that it was
+    // refused, not what it got wrong.
+    assert!(!body.contains("x-peer"), "refusal leaks a header name: {body}");
+}
+
+#[tokio::test]
+async fn a_signed_caller_is_answered_with_the_fingerprint_it_proved() {
+    let state = test_state();
+    let (fingerprint, key) = federation_peer(&state);
+    let router = federation_router(state);
+    let (status, body) = call(&router, signed_whoami(&fingerprint, &key, "00112233445566778899aabbccddeeff")).await;
+    assert_eq!(status, StatusCode::OK, "signed caller: {body}");
+    let reply: serde_json::Value = serde_json::from_str(&body).expect("json");
+    // The fingerprint is the one the signature proved, so a caller can compare it with
+    // the peer it meant to reach.
+    assert_eq!(reply["fingerprint"], fingerprint.as_str(), "reply: {body}");
+}
+
+#[tokio::test]
+async fn the_replay_cache_survives_a_request_boundary() {
+    // The one failure that leaves everything working: a cache built per request accepts
+    // every replay, because each nonce is new to it. Only a cache that outlives the
+    // request refuses the second one, and this is the test that can tell.
+    let state = test_state();
+    let (fingerprint, key) = federation_peer(&state);
+    let router = federation_router(state);
+    let nonce = "ffeeddccbbaa99887766554433221100";
+
+    let (first, body) = call(&router, signed_whoami(&fingerprint, &key, nonce)).await;
+    assert_eq!(first, StatusCode::OK, "first use of the nonce: {body}");
+
+    let (second, body) = call(&router, signed_whoami(&fingerprint, &key, nonce)).await;
+    assert_eq!(
+        second,
+        StatusCode::UNAUTHORIZED,
+        "the same nonce was accepted twice, so the cache did not outlive the request: {body}"
+    );
+}
+
+// A test for "a key that does not hash to its directory is not a peer" was written here
+// and removed. It passed for the wrong reason: rewriting the key on disk also makes the
+// signature fail, and the endpoint answers 401 for both causes on purpose, since a
+// caller who is not a peer learns that it was refused and not which field it got wrong.
+// A test that cannot tell two causes apart does not prove the one it names.
+//
+// The guarantee itself is not lost: `federation_auth::verify` refuses a directory whose
+// key does not hash to its own name, and its own tests assert that by cause, where the
+// distinction is visible.

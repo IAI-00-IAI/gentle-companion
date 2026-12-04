@@ -236,6 +236,10 @@ struct AppState {
     shutdown_tx: broadcast::Sender<()>,
     temp_root: PathBuf,
     data_dir: PathBuf,
+    /// Nonces already accepted on the federation surface. One per process, on purpose:
+    /// a cache built per request would accept every replay, since each nonce would be
+    /// new to it. The anti-replay only exists because this lives as long as the daemon.
+    replay: Arc<federation_auth::ReplayCache>,
 }
 
 impl AppState {
@@ -271,6 +275,7 @@ impl AppState {
             shutdown_tx,
             temp_root,
             data_dir,
+            replay: Arc::new(federation_auth::ReplayCache::new()),
         }
     }
 }
@@ -627,15 +632,68 @@ async fn start_tls_listener(state: AppState, mode: tls::TlsMode, port: u16) {
 
 /// What a peer asks first: who is on the other side of this tunnel.
 ///
-/// It answers without touching session state, which is the rule the three designs set:
-/// a level is enforced before anything is read. Version only, for now — peers and levels
-/// arrive with `peers/`.
-async fn federation_whoami() -> axum::Json<serde_json::Value> {
-    axum::Json(serde_json::json!({
-        "service": "gentle-companion",
-        "version": env!("CARGO_PKG_VERSION"),
-        "federation": true,
-    }))
+/// The federation surface answers identity, and only to a peer that proves it.
+///
+/// It used to answer anyone: a healthcheck anyone can read also tells anyone whether a
+/// peer is here, which is the one fact this surface should not volunteer. Reachability
+/// is `tailcat ping`'s job, and that never reaches the daemon.
+///
+/// The fingerprint returned is the one the signature proved, so a caller can compare it
+/// with the peer it meant to reach: a well-formed answer from the wrong machine is
+/// worse than silence, because it looks like an answer.
+async fn federation_whoami(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    let header = |name: &'static str| headers.get(name).and_then(|value| value.to_str().ok());
+    // GET, so the body is empty and hashes the empty string. The path is the one this
+    // handler is mounted at, spelled the same way the router spells it.
+    let request = match federation_auth::SignedRequest::from_parts(
+        "GET",
+        "/federation/whoami",
+        &[],
+        header(federation_auth::HEADER_KEY),
+        header(federation_auth::HEADER_TIME),
+        header(federation_auth::HEADER_NONCE),
+        header(federation_auth::HEADER_SIGNATURE),
+    ) {
+        Ok(request) => request,
+        Err(error) => return refused_federation_request(&error),
+    };
+
+    let peers_dir = state.data_dir.join("peers");
+    let replay = state.replay.clone();
+    let verified = tokio::task::spawn_blocking(move || {
+        federation_auth::verify(&request, &peers_dir, &replay, federation_auth::now_secs())
+    })
+    .await;
+
+    let peer = match verified {
+        Ok(Ok(peer)) => peer,
+        Ok(Err(error)) => return refused_federation_request(&error),
+        // A panic in the verifier is not a verdict. Refusing is the only answer that
+        // does not turn a broken check into an accepted request.
+        Err(_) => return refused_federation_request(&federation_auth::AuthError::BadSignature),
+    };
+
+    match federation_states::whoami(&peer.fingerprint, env!("CARGO_PKG_VERSION")) {
+        Ok(identity) => axum::Json(identity).into_response(),
+        Err(_) => refused_federation_request(&federation_auth::AuthError::BadFingerprint),
+    }
+}
+
+/// One refusal shape for every cause. The cause is logged, never returned: a caller who
+/// is not a peer learns that it was refused, not which field it got wrong.
+fn refused_federation_request(error: &federation_auth::AuthError) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    eprintln!("gentle-companion-server: federation request refused ({}): {}", error.cause(), error.public_message());
+    (
+        axum::http::StatusCode::UNAUTHORIZED,
+        axum::Json(serde_json::json!({ "error": error.public_message() })),
+    )
+        .into_response()
 }
 
 /// The federation surface. Its own router on its own listener, never merged into the
