@@ -1624,3 +1624,163 @@ async fn two_nodes_measure_each_other_and_each_names_its_own_identity() {
         "A answers with A's key, so B measures A as paired: {report_body}"
     );
 }
+
+// ---- two real processes ------------------------------------------------------------
+//
+// Everything above runs two routers in one process. That proves the protocol, not the
+// deployment: two daemons are two `AppState`s, two identities loaded from two directories,
+// and two listeners that a real client reaches over a socket. This one starts the actual
+// binary twice and talks to it.
+//
+// Ignored by default: it spawns processes, binds ports and takes seconds. Run it with
+//   cargo test --manifest-path server/Cargo.toml two_daemons -- --ignored --nocapture
+
+/// The daemon binary next to the test binary, which is `target/debug/deps/<test>`.
+fn daemon_binary() -> std::path::PathBuf {
+    let mut path = std::env::current_exe().expect("test binary path");
+    path.pop(); // deps
+    path.pop(); // debug
+    path.push("gentle-companion-server");
+    path
+}
+
+/// A daemon in its own home on its own ports, killed when this struct is dropped.
+struct Daemon {
+    child: std::process::Child,
+    home: std::path::PathBuf,
+    federation: String,
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Daemon {
+    fn start(home: &std::path::Path, admin: u16, device: u16, federation: u16) -> Self {
+        std::fs::create_dir_all(home).expect("home");
+        let child = std::process::Command::new(daemon_binary())
+            .envs([
+                ("PI_COMPANION_HOME", home.as_os_str().to_owned()),
+                ("PI_COMPANION_ADMIN_ADDR", format!("127.0.0.1:{admin}").into()),
+                ("PI_COMPANION_DEVICE_ADDR", format!("127.0.0.1:{device}").into()),
+                ("PI_COMPANION_FEDERATION_ADDR", format!("127.0.0.1:{federation}").into()),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::fs::File::create(home.join("daemon.log")).expect("log"))
+            .spawn()
+            .expect("spawn daemon");
+        Self { child, home: home.to_path_buf(), federation: format!("127.0.0.1:{federation}") }
+    }
+
+    fn identity(&self) -> federation_identity::Identity {
+        federation_identity::Identity::load_or_create(&self.home).expect("identity")
+    }
+
+    /// Waits until the federation surface answers at all. It answers 401 to a stranger, and
+    /// that is the signal: the process is listening.
+    fn wait_until_listening(&self) {
+        for _ in 0..100 {
+            if std::net::TcpStream::connect(&self.federation).is_ok() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let log = std::fs::read_to_string(self.home.join("daemon.log")).unwrap_or_default();
+        panic!("{} never listened. daemon said:
+{log}", self.federation);
+    }
+}
+
+/// Puts `peer` in `mine`'s registry.
+///
+/// The key comes from `peer`'s own identity, read through the API rather than its file.
+/// That is not a shortcut -- it is what the protocol forces: `whoami` verifies the caller,
+/// so it cannot be used to introduce a caller the answering side has never heard of. Trust
+/// has to start somewhere, and it starts out of band: an operator copies the key, or reads
+/// it over a channel that does not require being known first.
+///
+/// Both daemons run on this machine, so the read is local. Across machines it is the same
+/// operation and the same bootstrap, which is exactly what makes it worth naming here.
+fn register(mine: &Daemon, peer: &Daemon) {
+    let peer_identity = peer.identity();
+    let public_key = peer_identity.public_hex();
+    let fingerprint = peer_identity.fingerprint();
+    let dir = mine.home.join("peers").join(&fingerprint);
+    std::fs::create_dir_all(&dir).expect("peer dir");
+    std::fs::write(dir.join(federation_auth::SIGNING_KEY_FILE), &public_key).expect("key");
+    std::fs::write(dir.join("transport.key"), format!("nodekey:{}", "ab".repeat(32)))
+        .expect("transport");
+    std::fs::write(
+        dir.join("meta.json"),
+        format!(
+            r#"{{"label":"peer","added_at":"2026-12-04","level":"read","endpoint":"http://{}"}}"#,
+            peer.federation
+        ),
+    )
+    .expect("meta");
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "spawns two daemons and binds ports; run with --ignored"]
+async fn two_daemons_measure_each_other_over_a_socket() {
+    let root = std::env::temp_dir().join(format!("fed-two-{}", Uuid::new_v4().simple()));
+    let a = Daemon::start(&root.join("a"), 46001, 46002, 46004);
+    let b = Daemon::start(&root.join("b"), 46101, 46102, 46104);
+
+    let a_identity = a.identity();
+    let b_identity = b.identity();
+    assert_ne!(a_identity.fingerprint(), b_identity.fingerprint(), "two daemons, two identities");
+    assert_ne!(a_identity.public_hex(), b_identity.public_hex(), "and two keys");
+
+    // Wait before registering: `register` needs the peer to answer, and a peer that has not
+    // bound its port yet answers with a refused connection, which reads as "no peer here".
+    a.wait_until_listening();
+    b.wait_until_listening();
+
+    // Registering needs each side to answer an unregistered caller first: identity is
+    // readable by anyone, and trust is what gets added on top.
+    register(&a, &b);
+    register(&b, &a);
+
+    let measured = measure_peer(
+        &format!("http://{}", b.federation),
+        &b_identity.fingerprint(),
+        &a_identity,
+    );
+    println!("A measures B: {:?} version {:?}", measured.state, measured.version);
+    assert_eq!(
+        measured.state,
+        federation_states::PeerState::Ready,
+        "A must reach B, be accepted, and compare the key it registered"
+    );
+
+    // Trust is not free in the other direction: each node decides on its own.
+    let back = measure_peer(
+        &format!("http://{}", a.federation),
+        &a_identity.fingerprint(),
+        &b_identity,
+    );
+    println!("B measures A: {:?}", back.state);
+    assert_eq!(back.state, federation_states::PeerState::Ready, "trust is symmetric here");
+
+    // A stranger is refused by the same socket that just answered.
+    let stranger =
+        federation_identity::Identity::load_or_create(&root.join("stranger")).expect("id");
+    let refused = measure_peer(
+        &format!("http://{}", b.federation),
+        &b_identity.fingerprint(),
+        &stranger,
+    );
+    println!("a stranger measures B: {:?}", refused.state);
+    assert_eq!(
+        refused.state,
+        federation_states::PeerState::Unpaired,
+        "B refuses a stranger, and a refusal is Unpaired -- not Ready"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
