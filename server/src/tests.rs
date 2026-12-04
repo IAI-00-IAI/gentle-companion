@@ -1310,16 +1310,26 @@ async fn the_identity_endpoint_refuses_an_unsigned_caller() {
 }
 
 #[tokio::test]
-async fn a_signed_caller_is_answered_with_the_fingerprint_it_proved() {
+async fn a_signed_caller_is_answered_with_the_answering_machines_fingerprint() {
+    // Two identities, and they must differ. With one identity, "my fingerprint" and "your
+    // fingerprint" are the same value, so an endpoint that answers "my identity" with the
+    // caller's passes every assertion -- which is exactly what this one did before.
     let state = test_state();
-    let (fingerprint, key) = federation_peer(&state);
+    let (caller, key) = federation_peer(&state);
+    let own = state
+        .identity
+        .as_ref()
+        .expect("the daemon has an identity")
+        .fingerprint();
     let router = federation_router(state);
-    let (status, body) = call(&router, signed_whoami(&fingerprint, &key, "00112233445566778899aabbccddeeff")).await;
+    let (status, body) = call(&router, signed_whoami(&caller, &key, "00112233445566778899aabbccddeeff")).await;
     assert_eq!(status, StatusCode::OK, "signed caller: {body}");
     let reply: serde_json::Value = serde_json::from_str(&body).expect("json");
-    // The fingerprint is the one the signature proved, so a caller can compare it with
-    // the peer it meant to reach.
-    assert_eq!(reply["fingerprint"], fingerprint.as_str(), "reply: {body}");
+    assert_ne!(
+        reply["fingerprint"], caller.as_str(),
+        "the answer is the caller's own fingerprint, so the caller learns nothing: {body}"
+    );
+    assert_eq!(reply["fingerprint"], own.as_str(), "reply: {body}");
 }
 
 #[tokio::test]

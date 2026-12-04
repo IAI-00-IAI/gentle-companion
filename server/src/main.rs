@@ -1,6 +1,8 @@
 mod activity;
 mod federation_auth;
 mod peers;
+mod federation_identity;
+mod federation_probe;
 mod federation_states;
 mod usage;
 mod automation;
@@ -240,6 +242,10 @@ struct AppState {
     /// a cache built per request would accept every replay, since each nonce would be
     /// new to it. The anti-replay only exists because this lives as long as the daemon.
     replay: Arc<federation_auth::ReplayCache>,
+    /// This daemon's own signing identity. Not a peer: a peer is someone we trust, and
+    /// this is who we are. It is what `whoami` reports, and the one value a caller can
+    /// compare to tell which machine answered.
+    identity: Option<Arc<federation_identity::Identity>>,
 }
 
 impl AppState {
@@ -249,6 +255,17 @@ impl AppState {
         let (browser_tx, _) = broadcast::channel(1024);
         let (kick_tx, _) = broadcast::channel(64);
         let (shutdown_tx, _) = broadcast::channel(2);
+        // A daemon without an identity cannot federate, but sessions and pairing must not
+        // die for it: the federation surface answers 503 and the rest keeps working.
+        let identity = match federation_identity::Identity::load_or_create(&data_dir) {
+            Ok(identity) => Some(Arc::new(identity)),
+            Err(error) => {
+                eprintln!(
+                    "gentle-companion-server: no federation identity, the federation surface will refuse ({error})"
+                );
+                None
+            }
+        };
         Self {
             automations: Arc::new(Mutex::new(automation::Store::default())),
             sessions: Arc::new(RwLock::new(HashMap::new())),
@@ -276,6 +293,7 @@ impl AppState {
             temp_root,
             data_dir,
             replay: Arc::new(federation_auth::ReplayCache::new()),
+            identity,
         }
     }
 }
@@ -678,7 +696,19 @@ async fn federation_whoami(
         Err(_) => return refused_federation_request(&federation_auth::AuthError::BadSignature),
     };
 
-    match federation_states::whoami(&peer.fingerprint, env!("CARGO_PKG_VERSION")) {
+    // The verified peer is the caller, not us. Reporting its fingerprint under "whoami"
+    // would answer "my identity" with the caller's, so every comparison would fail --
+    // and with one identity in the tests both values are the same, which is why no test
+    // saw it. The answer must be the identity of the machine that is answering.
+    let Some(own) = state.identity.as_ref() else {
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(serde_json::json!({ "error": "this daemon has no federation identity" })),
+        )
+            .into_response();
+    };
+    let _ = peer;
+    match federation_states::whoami(&own.fingerprint(), env!("CARGO_PKG_VERSION")) {
         Ok(identity) => axum::Json(identity).into_response(),
         Err(_) => refused_federation_request(&federation_auth::AuthError::BadFingerprint),
     }
