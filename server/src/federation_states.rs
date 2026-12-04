@@ -1,0 +1,263 @@
+//! What a peer's state is, and why measuring it is the only way to know.
+//!
+//! Three probes answer three different questions, cheapest first:
+//!
+//! ```text
+//! transport   is the address reachable at all?        (tailcat ping)
+//! port        does the tunnel let me into the port?   (TCP connect)
+//! whoami      does their daemon know my key?          (whoami reply)
+//! ```
+//!
+//! The reason this module exists is a measurement, not a preference: a client
+//! outside the peer's `--allow` list fails with the same `Ping: context deadline
+//! exceeded` as a peer that is switched off. Access denial and absence are
+//! deliberately indistinguishable in most network protocols, so from outside they
+//! look identical. Three probes are the only thing that separates them, and
+//! separating them is the difference between telling an operator "wait" and
+//! telling them "your key is not in their list".
+//!
+//! # What is not here, on purpose
+//!
+//! **No persistence.** A state is a measurement; writing it to disk makes it a
+//! claim about last time read as a fact about now. The same defect as an index
+//! that survives a parser change.
+//!
+//! **No clock.** Freshness belongs to the caller that stamped the probe result,
+//! not to the classification.
+//!
+//! **No I/O.** The caller runs the probes and hands in what they returned. That
+//! makes every rule here testable without a network, which matters because the
+//! states that are hardest to reach are the ones that need testing most.
+//!
+//! Level is deliberately absent too: it is the peer owner's decision and lives in
+//! the peer registry, not in an observation. `Ready` says the daemon accepted my
+//! key, not what it will let me do.
+
+#![allow(dead_code)] // Consumed by the probe wiring; the rules are what matter now.
+
+/// The outcome of one probe.
+///
+/// `NotRun` is not a failure: it means the previous probe did not get far enough
+/// to justify running this one. Collapsing it into `Failed` would report a cause
+/// that was never measured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Probe {
+    NotRun,
+    Reached,
+    Failed,
+}
+
+/// What the three probes together say about a peer.
+///
+/// Ordered from least to most known. `Blocked` and `Offline` are the pair this
+/// module exists for: they are the two the transport conflates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerState {
+    /// Nothing has been measured yet, or a probe stopped before classifying.
+    Unknown,
+    /// The transport did not answer: the peer is down, or nothing routes to it.
+    Offline,
+    /// The peer is up and its tunnel refused me: my key is not in its allow list.
+    Blocked,
+    /// The tunnel let me in and the daemon did not recognise my key.
+    Unpaired,
+    /// The daemon accepted my key. The level it grants comes from the registry.
+    Ready,
+}
+
+impl PeerState {
+    /// A stable wire/UI code. Strings do not drift when variants are reordered.
+    pub fn code(self) -> &'static str {
+        match self {
+            PeerState::Unknown => "unknown",
+            PeerState::Offline => "offline",
+            PeerState::Blocked => "blocked",
+            PeerState::Unpaired => "unpaired",
+            PeerState::Ready => "ready",
+        }
+    }
+
+    /// The probe that decided this state, for an operator reading a report.
+    pub fn decided_by(self) -> Option<&'static str> {
+        match self {
+            PeerState::Unknown => None,
+            PeerState::Offline => Some("transport"),
+            PeerState::Blocked => Some("port"),
+            PeerState::Unpaired => Some("whoami"),
+            PeerState::Ready => Some("whoami"),
+        }
+    }
+
+    /// What the operator should do next.
+    ///
+    /// This is the part that makes the distinction worth having. If `Offline` and
+    /// `Blocked` shared a hint, separating them would be cosmetic: the operator
+    /// would still be told the same wrong thing.
+    pub fn hint(self) -> &'static str {
+        match self {
+            PeerState::Unknown => "probe the peer before trusting any status",
+            PeerState::Offline => {
+                "the peer did not answer: it may be switched off, or nothing routes to it"
+            }
+            PeerState::Blocked => {
+                "the peer is up; your key is not in its --allow list, so it must add you"
+            }
+            PeerState::Unpaired => {
+                "the tunnel is open; their daemon does not know your key, so it must add you"
+            }
+            PeerState::Ready => "paired",
+        }
+    }
+
+    /// True when the peer answered at transport level, whatever it answered with.
+    ///
+    /// A `Blocked` peer is reachable. Treating it as missing is what makes an
+    /// operator stop looking for the real cause.
+    pub fn is_reachable(self) -> bool {
+        matches!(self, PeerState::Blocked | PeerState::Unpaired | PeerState::Ready)
+    }
+}
+
+/// Classify a peer from what the three probes returned.
+///
+/// The rule is the shallowest failure wins. A probe deeper than a failed one was
+/// not meaningfully run: if the transport is down, a `whoami` result cannot have
+/// come from that peer. Reporting the deeper value would turn contradictory input
+/// into a confident answer, and the dangerous direction is claiming `Ready`.
+///
+/// `Unknown` is returned whenever the probes stop before a failure or a success
+/// is established. It is a real answer — "not measured" — and not a placeholder
+/// for a guess.
+pub fn evaluate(transport: Probe, port: Probe, whoami: Probe) -> PeerState {
+    use Probe::{Failed, NotRun, Reached};
+
+    match (transport, port, whoami) {
+        (NotRun, _, _) => PeerState::Unknown,
+        (Failed, _, _) => PeerState::Offline,
+        (Reached, NotRun, _) => PeerState::Unknown,
+        (Reached, Failed, _) => PeerState::Blocked,
+        (Reached, Reached, NotRun) => PeerState::Unknown,
+        (Reached, Reached, Failed) => PeerState::Unpaired,
+        (Reached, Reached, Reached) => PeerState::Ready,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Probe::{Failed, NotRun, Reached};
+
+    /// The distinction this module exists for. A client outside the peer's
+    /// `--allow` fails with the same `deadline exceeded` as a peer that is off,
+    /// so a single timeout probe cannot tell them apart. Here `Blocked` and
+    /// `Offline` come from inputs that are identical at transport level and differ
+    /// only one probe deeper.
+    #[test]
+    fn a_blocked_peer_is_not_an_offline_peer() {
+        let off = evaluate(Failed, NotRun, NotRun);
+        let blocked = evaluate(Reached, Failed, NotRun);
+
+        assert_eq!(off, PeerState::Offline);
+        assert_eq!(blocked, PeerState::Blocked);
+        assert_ne!(
+            off, blocked,
+            "a refused key and a switched-off machine must not classify the same"
+        );
+        assert!(
+            !off.is_reachable() && blocked.is_reachable(),
+            "the blocked peer answered; treating it as missing is what sends an operator looking in the wrong place"
+        );
+    }
+
+    /// Separating the states is only useful if the operator is told different
+    /// things. If every failure shared one hint, the distinction would be a label.
+    #[test]
+    fn each_failure_tells_the_operator_something_different() {
+        let failures = [PeerState::Offline, PeerState::Blocked, PeerState::Unpaired];
+        for (index, left) in failures.iter().enumerate() {
+            for right in &failures[index + 1..] {
+                assert_ne!(
+                    left.hint(),
+                    right.hint(),
+                    "{} and {} must not share an action",
+                    left.code(),
+                    right.code()
+                );
+            }
+        }
+    }
+
+    /// The full ladder: each probe reached moves the classification one rung.
+    #[test]
+    fn the_ladder_is_walked_one_probe_at_a_time() {
+        assert_eq!(evaluate(NotRun, NotRun, NotRun), PeerState::Unknown);
+        assert_eq!(evaluate(Reached, NotRun, NotRun), PeerState::Unknown);
+        assert_eq!(evaluate(Reached, Reached, NotRun), PeerState::Unknown);
+        assert_eq!(evaluate(Reached, Reached, Reached), PeerState::Ready);
+    }
+
+    /// Never measured is not the same as measured and fine. `Unknown` must not be
+    /// reported as `Ready`, and no default must drift towards it.
+    #[test]
+    fn an_unprobed_peer_is_never_ready() {
+        for transport in [NotRun, Failed, Reached] {
+            for port in [NotRun, Failed, Reached] {
+                for whoami in [NotRun, Failed] {
+                    let state = evaluate(transport, port, whoami);
+                    assert_ne!(
+                        state, PeerState::Ready,
+                        "no combination without a successful whoami may claim readiness"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Contradictory input reports the shallowest failure, because that is the
+    /// first thing to fix, and because the alternative — believing a deep probe
+    /// whose transport failed — is the direction that lies.
+    #[test]
+    fn the_shallowest_failure_wins_contradictory_input() {
+        assert_eq!(evaluate(Failed, Reached, Reached), PeerState::Offline);
+        assert_eq!(evaluate(Reached, Failed, Reached), PeerState::Blocked);
+    }
+
+    /// `NotRun` deeper than a reached probe is "not measured yet", not a failure:
+    /// the caller stopped, and naming a cause it never observed would be invention.
+    #[test]
+    fn a_stopped_probe_is_unknown_not_a_failure() {
+        assert_eq!(evaluate(Reached, NotRun, Failed), PeerState::Unknown);
+    }
+
+    /// Codes are what the UI and the wire carry, so they must stay stable and
+    /// distinct even if the enum is reordered.
+    #[test]
+    fn codes_are_stable_and_distinct() {
+        let all = [
+            PeerState::Unknown,
+            PeerState::Offline,
+            PeerState::Blocked,
+            PeerState::Unpaired,
+            PeerState::Ready,
+        ];
+        let mut codes: Vec<&str> = all.iter().map(|state| state.code()).collect();
+        let count = codes.len();
+        codes.sort_unstable();
+        codes.dedup();
+        assert_eq!(codes.len(), count, "two states share a code");
+
+        assert_eq!(PeerState::Blocked.code(), "blocked");
+        assert_eq!(PeerState::Unpaired.code(), "unpaired");
+    }
+
+    /// Every state names the probe that decided it, except `Unknown`, which by
+    /// definition was decided by no probe.
+    #[test]
+    fn every_classified_state_names_its_probe() {
+        assert_eq!(PeerState::Unknown.decided_by(), None);
+        assert_eq!(PeerState::Offline.decided_by(), Some("transport"));
+        assert_eq!(PeerState::Blocked.decided_by(), Some("port"));
+        assert_eq!(PeerState::Unpaired.decided_by(), Some("whoami"));
+        assert_eq!(PeerState::Ready.decided_by(), Some("whoami"));
+    }
+}
