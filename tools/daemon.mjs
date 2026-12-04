@@ -8,7 +8,7 @@
 // precedence of src/home.ts, without depending on TypeScript at runtime.
 
 import { spawn, execFile } from "node:child_process";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readlinkSync, statSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -163,18 +163,96 @@ async function stopDaemon(context) {
 // Actions. Each returns { ok, error?, ... } and the caller prints/exit-codes.
 // ---------------------------------------------------------------------------
 
+/**
+ * Identity of a live process, as the OS sees it - not as the daemon reports it.
+ *
+ * Everything in this file used to decide "is it up?" by asking the port. That
+ * answers "something is listening", never "is it the process we expect". A
+ * stale orphan holding the port answers 200 forever, and `restart` reported
+ * success because the probe came back.
+ *
+ * Returns null when the pid is not a live process.
+ */
+export function processIdentity(pid) {
+  if (!Number.isInteger(pid) || pid <= 1) return null;
+  if (IS_WIN) return { pid, exe: null, deleted: false, matchesBinary: null };
+  let exe;
+  try {
+    exe = readlinkSync(`/proc/${pid}/exe`);
+  } catch {
+    return null;
+  }
+  // A deleted binary reads as "<path> (deleted)": the code is no longer on disk.
+  const deleted = exe.endsWith(" (deleted)");
+  return { pid, exe: deleted ? exe.slice(0, -" (deleted)".length) : exe, deleted, matchesBinary: null };
+}
+
+/** How many supervisor processes are running. More than one means two units fight
+ * over the same ports, and the older one usually wins the bind - while the port
+ * still answers 200. Counting processes is the only thing that sees this. */
+async function supervisorCount() {
+  if (IS_WIN) return null;
+  try {
+    const { stdout } = await execFileAsync("pgrep", ["-af", "service/supervisor\\.mjs"], { timeout: 5_000 });
+    return stdout.split("\n").filter((line) => line.trim()).length;
+  } catch {
+    return 0; // pgrep exits 1 when nothing matches
+  }
+}
+
+/**
+ * Cross-check a live daemon against the binary we would run.
+ *
+ * Three layers, none of which the HTTP probe can cover:
+ *   1. is the process's binary still on disk (not `(deleted)`)?
+ *   2. is the binary it runs the one we resolved?
+ *   3. is there more than one supervisor fighting for the ports?
+ */
+async function verifyIdentity(context) {
+  const resolved = resolveDaemonBinary();
+  const identity = processIdentity(context?.pid);
+  const supervisors = await supervisorCount();
+  const problems = [];
+
+  if (!identity) {
+    problems.push(`pid ${context?.pid} is not a live process, yet something answers on the port`);
+  } else {
+    if (identity.deleted) {
+      problems.push(`pid ${identity.pid} runs a binary that no longer exists on disk (${identity.exe})`);
+    } else if (resolved && identity.exe && identity.exe !== resolved) {
+      problems.push(`pid ${identity.pid} runs ${identity.exe}, but the built binary is ${resolved}`);
+    }
+  }
+  if (supervisors !== null && supervisors > 1) {
+    problems.push(`${supervisors} supervisors are running; more than one means they fight over the same ports`);
+  }
+
+  return { resolved, identity, supervisors, problems, ok: problems.length === 0 };
+}
+
 async function actionStatus() {
   const context = await daemonContext();
   const running = Boolean(context);
   const binary = resolveDaemonBinary();
+  // Only meaningful when something answered: verifying a pid that no longer
+  // exists would report a scary failure for a healthy "not running" state.
+  const identityCheck = running ? await verifyIdentity(context) : null;
   return {
-    ok: running,
+    ok: running && (identityCheck?.ok ?? true),
     running,
     version: context?.version,
     pid: context?.pid,
     binary,
+    identity: identityCheck
+      ? { exe: identityCheck.identity?.exe ?? null,
+          deleted: identityCheck.identity?.deleted ?? null,
+          supervisors: identityCheck.supervisors,
+          problems: identityCheck.problems }
+      : null,
     url: adminHttpUrl().replace(/^http/, "ws"),
-    error: running ? null : "no daemon answered on " + adminHttpUrl()
+    error: running
+      ? (identityCheck?.ok ? null : identityCheck.problems.join("; "))
+      : "no daemon answered on " + adminHttpUrl()
   };
 }
 

@@ -1,0 +1,52 @@
+/* GENERATED from the gentle-shell theme catalogue — do not edit by hand.
+   Regenerate: node tools/theme-catalogue.mjs
+   Source: GENTLE_PI_THEMES (defaults to a sibling gentle-shell checkout). */
+
+[data-theme='dark'][data-catalogue='cute'] {
+  --bg: #060407;
+  --surface: #100A0F;
+  --border: #563040;
+  --text: #F6EFF3;
+  --text-2: #A78E9B;
+  --text-3: #76616B;
+  --accent: #F095C8;
+  --accent-hover: #FFB1DD;
+  --accent-ink: #28121E;
+  --deep-pink: #C96AA2;
+  --warning: #F2B86D;
+  --danger: #FF718F;
+  --selection: #28121E;
+  --tool-pending-bg: #100A0F;
+}
+
+[data-theme='dark'][data-catalogue='gentle'] {
+  /* not in this theme, Companion value kept: --accent-hover (activePink), --deep-pink (deepPink), --danger (error) */
+  --bg: #06080f;
+  --surface: #06080f;
+  --border: #313342;
+  --text: #F3F6F9;
+  --text-2: #5C6170;
+  --text-3: #5C6170;
+  --accent: #E0C15A;
+  --accent-ink: #232A40;
+  --warning: #DEBA87;
+  --selection: #232A40;
+  --tool-pending-bg: #0d0f14;
+}
+
+[data-theme='dark'][data-catalogue='sexy'] {
+  --bg: #060407;
+  --surface: #100A0F;
+  --border: #563040;
+  --text: #F6EFF3;
+  --text-2: #A78E9B;
+  --text-3: #76616B;
+  --accent: #F43888;
+  --accent-hover: #FF4F9A;
+  --accent-ink: #28121E;
+  --deep-pink: #BF0F50;
+  --warning: #F2B86D;
+  --danger: #FF718F;
+  --selection: #28121E;
+  --tool-pending-bg: #100A0F;
+}

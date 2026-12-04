@@ -287,6 +287,8 @@
     lastLength = length;
     if (follow) void tick().then(pin);
     else unseen += 1;
+    // Marks depend on layout, so they are measured after the new nodes exist.
+    void tick().then(measureUserMarks);
   });
 
   // Layout changes (an ask card appearing, the composer growing, rotation) shrink the
@@ -313,12 +315,94 @@
     pinnedTop = feedEl.scrollTop;
   }
 
+  // Reference marks for the reader's own messages, drawn on the scrollbar rail.
+  // Positions come from the real layout (offsetTop / scrollHeight), not from the
+  // index, so a long message occupies a proportional band - the mark shows where
+  // in the transcript it is, not just how many messages precede it.
+  type UserMark = { id: number; top: number; height: number; label: string };
+  let userMarks = $state<UserMark[]>([]);
+
+  function measureUserMarks() {
+    const container = feedEl;
+    if (!container) return;
+    const total = container.scrollHeight;
+    if (!total) {
+      userMarks = [];
+      return;
+    }
+    const base = container.getBoundingClientRect().top - container.scrollTop;
+    const marks: UserMark[] = [];
+    for (const li of container.querySelectorAll<HTMLElement>('li.line.user[data-feed-id]')) {
+      const rect = li.getBoundingClientRect();
+      const top = rect.top - base;
+      // A minimum band so a one-line message is still visible on a long session.
+      const height = Math.max(rect.height, total * 0.004);
+      marks.push({
+        id: Number(li.dataset.feedId),
+        top: Math.min(100, (top / total) * 100),
+        height: Math.min(100, (height / total) * 100),
+        label: li.querySelector('.speaker')?.textContent?.trim().slice(0, 60) ?? ''
+      });
+    }
+    userMarks = marks;
+  }
+
+  function scrollToEntry(entryId: number) {
+    const container = feedEl;
+    if (!container) return;
+    const target = container.querySelector<HTMLElement>(`li.line[data-feed-id="${entryId}"]`);
+    if (!target) return;
+    // Scrolling up off the bottom must release the follow lock, or the next
+    // incoming message pins the view back to the end.
+    follow = false;
+    target.scrollIntoView({ block: 'center' });
+  }
+
+  // First render of a session: the feed element exists but no length change has
+  // fired yet, so measure once it is mounted.
+  $effect(() => {
+    if (!feedEl) return;
+    void tick().then(measureUserMarks);
+  });
+
+  // Loading older activity, and the height to restore after prepending.
+  let loadingOlder = $state(false);
+  let olderError = $state(false);
+
   function onFeedScroll() {
     if (!feedEl) return;
     if (feedEl.scrollTop === pinnedTop) return;
     pinnedTop = -1;
     follow = feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight < 48;
     if (follow) unseen = 0;
+    // Near the top: ask for one older page. The guard inside the store means a
+    // flick cannot drain the log, and `loadingOlder` keeps the indicator honest
+    // without blocking a second request the store would reject anyway.
+    if (feedEl.scrollTop < 160) void loadOlder();
+  }
+
+  async function loadOlder() {
+    if (loadingOlder || !companion.hasOlderActivity(id)) return;
+    loadingOlder = true;
+    olderError = false;
+    // A prepend pushes everything down by the height of what was added. Measure
+    // before and after, then restore the reader's position - otherwise the text
+    // they were reading jumps out from under them. There is no anchor element to
+    // scrollIntoView: the feed re-renders as one list.
+    const container = feedEl;
+    const before = container ? container.scrollHeight : 0;
+    try {
+      const more = await companion.loadOlderActivity(id);
+      if (more === false && !companion.hasOlderActivity(id)) return;
+      await tick();
+      if (!container) return;
+      const after = container.scrollHeight;
+      if (after > before) container.scrollTop += after - before;
+    } catch {
+      olderError = true;
+    } finally {
+      loadingOlder = false;
+    }
   }
 
   function jumpToLatest() {
@@ -644,13 +728,20 @@ $effect(() => { $langStore; });
             <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
             <div class="feed scroll" bind:this={feedEl} use:previewLinks={{ sessionId: id, files, loadFiles: previewFileList, onpreview: showPreview, onerror: previewError }} onscroll={onFeedScroll} tabindex="0" aria-label={t('session.detail.activity.aria')}>
               <p class="line banner" aria-label={t('session.detail.sessiondir')}><span class="glyph">~</span><span title={session.cwd}>{prettyPath(session.cwd)}</span></p>
+              {#if loadingOlder}
+                <p class="line dim older-note" role="status"><span class="glyph">…</span><span>{t('session.detail.activity.loadingolder')}</span></p>
+              {:else if olderError}
+                <p class="line dim older-note" role="status"><span class="glyph">!</span><span>{t('session.detail.activity.olderfailed')}</span></p>
+              {:else if !companion.hasOlderActivity(id) && feed.length > 0}
+                <p class="line dim older-note" role="status"><span class="glyph">·</span><span>{t('session.detail.activity.oldest')}</span></p>
+              {/if}
               {#if feed.length === 0}
                 <p class="line dim"><span class="glyph">#</span><span>{t('session.detail.activity.empty')}</span></p>
               {:else}
                 <ol aria-live="polite" aria-relevant="additions">
                   {#each feed as entry, index (entry.id)}
                     {@const liveThought = entry.kind === 'thinking' && index === feed.length - 1 && session.status === 'active'}
-                    <li class="line {entry.kind} {entry.status ?? ''}" class:live-thought={liveThought}>
+                    <li class="line {entry.kind} {entry.status ?? ''}" class:live-thought={liveThought} id={'feed-' + entry.id} data-feed-id={entry.id}>
                       <span class="glyph" aria-hidden="true">{glyph[entry.kind]}</span>
                       <div class="line-main">
                         {#if entry.kind === 'tool'}
@@ -748,6 +839,21 @@ $effect(() => { $langStore; });
             </div>
             {#if unseen > 0 && !follow}
               <button class="btn btn-sm jump" onclick={jumpToLatest}>{t('session.detail.jump')}<Icon name="chevron" size={14} /></button>
+            {/if}
+            {#if userMarks.length > 0}
+              <!-- Reference marks for the reader's own messages, overlaid on the
+                   scrollbar rail. Not a second scrollbar: the native one stays. -->
+              <div class="feed-marks" aria-hidden="true">
+                {#each userMarks as mark (mark.id)}
+                  <button
+                    type="button"
+                    class="feed-mark"
+                    style="top: {mark.top}%; height: {mark.height}%"
+                    tabindex="-1"
+                    onclick={() => scrollToEntry(mark.id)}
+                    title={mark.label}></button>
+                {/each}
+              </div>
             {/if}
           </div>
         {:else if tab === 'files'}
@@ -1172,6 +1278,61 @@ $effect(() => { $langStore; });
   .dim,
   .lifecycle {
     color: var(--term-dim);
+  }
+
+  /* Reference marks for the reader's own messages, drawn over the scrollbar rail.
+     Positioned against .term (which owns the relative box), NOT inside the
+     scroller - inside, they would scroll away with the content. */
+  .term {
+    position: relative;
+  }
+
+  .feed-marks {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    right: 1px;
+    width: 6px;
+    pointer-events: none;
+    z-index: 2;
+  }
+
+  .feed-mark {
+    position: absolute;
+    left: 0;
+    width: 100%;
+    padding: 0;
+    border: 0;
+    border-radius: 2px;
+    background: var(--accent);
+    opacity: 0.55;
+    pointer-events: auto;
+    cursor: pointer;
+    transition: opacity 120ms var(--ease);
+  }
+
+  .feed-mark:hover,
+  .feed-mark:focus-visible {
+    opacity: 1;
+    outline: none;
+    box-shadow: 0 0 0 1px var(--surface);
+  }
+
+  /* Below 900px the rail is narrow and a 6px hit target would eat the scroll
+     gesture, so the marks stay but stop taking clicks. */
+  @media (max-width: 900px) {
+    .feed-mark {
+      pointer-events: none;
+      opacity: 0.7;
+    }
+  }
+
+  /* The older-activity note sits at the top of the feed. It must not look like
+     content: it is a boundary, so it is dim, small and non-interactive. */
+  .older-note {
+    font-size: 0.78rem;
+    opacity: 0.75;
+    justify-content: center;
   }
 
   .banner {
@@ -1896,12 +2057,22 @@ $effect(() => { $langStore; });
     min-height: 42px;
     max-height: min(180px, 24dvh);
     padding: 10px;
-    border: 0;
-    /* Ricardo: the field, not the panel. It was , so the field and
-       the white panel were one shape (1.00:1) and there was no box to see - the
-       reason "no se distingue el cuadro de entrada". The tinted field gives the
-       caret somewhere to live and marks where typing goes before you click. */
+    /* Ricardo: the field, not the panel. It used to be `transparent`, so the
+       field and the panel were one shape and there was no box to see - the
+       reason "no se distingue el cuadro de entrada".
+
+       The tinted surface now does the work in the light theme. In dark it could
+       not: measured dE against the panel is 11.7 for pure black, and going
+       darker is impossible, so no background change can separate them further -
+       contrast ratio (1.19:1) cannot express the difference and neither can a
+       darker fill.
+
+       So the dark field gets a border instead. #7d5874 measures 3.52:1 against
+       the #000000 field and 2.95:1 against the #20161e panel, which is the
+       WCAG 1.4.11 threshold for a non-text component boundary. The light theme
+       keeps borderless because its tint already separates (dE 15.2). */
     background: var(--field-bg);
+    border: 1px solid transparent;
     border-radius: 12px;
     color: var(--term-text);
     caret-color: var(--term-accent);
@@ -1909,6 +2080,10 @@ $effect(() => { $langStore; });
     resize: none;
     overflow-y: auto;
     outline: none;
+  }
+
+  :global([data-theme='dark']) .prompt-row textarea {
+    border-color: #7d5874;
   }
   .prompt-row textarea::placeholder { color: var(--term-dim); }
   .composer-bar { display: flex; align-items: center; gap: 8px; min-width: 0; }

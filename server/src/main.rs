@@ -1791,6 +1791,12 @@ async fn list_files(
 /// `before` and `since` are rejected together: they point in opposite directions and the
 /// response carries a single `hasMore`, which cannot mean both. Preferring one silently
 /// would leave the client believing it asked for the other.
+///
+/// `bounds` is checked only once the caller is known to be allowed to ask: after the session
+/// exists on the console route, and after the device is authorized on the remote one. A
+/// contradictory query must not answer for a session that does not exist (that would send the
+/// caller to fix a request that cannot succeed), and it must not tell an unauthenticated
+/// caller which rules the route enforces.
 #[derive(Deserialize, Default)]
 struct ActivityQuery {
     since: Option<u64>,
@@ -1815,10 +1821,11 @@ async fn session_activity(
     Path(session_id): Path<String>,
     Query(query): Query<ActivityQuery>,
 ) -> ApiResult<Json<Value>> {
-    let (since, before, limit) = query.bounds()?;
+    // Existence first: a 400 here would promise a retry that cannot work.
     if !state.sessions.read().await.contains_key(&session_id) {
         return Err((StatusCode::NOT_FOUND, "Session not found.".into()));
     }
+    let (since, before, limit) = query.bounds()?;
     Ok(Json(state.activity.read().await.page(&session_id, since, before, limit)))
 }
 
@@ -1828,8 +1835,9 @@ async fn session_activity_remote(
     Query(query): Query<ActivityQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    let (since, before, limit) = query.bounds()?;
+    // Authorization first: the query's own rules must not reach an unauthorized caller.
     authorize_device(&state, bearer_token(&headers)?).await?;
+    let (since, before, limit) = query.bounds()?;
     require_remote_session(&state, &session_id).await?;
     Ok(Json(state.activity.read().await.page(&session_id, since, before, limit)))
 }

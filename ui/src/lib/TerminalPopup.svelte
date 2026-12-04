@@ -64,7 +64,7 @@
     <header>
       <div class="heading">
         <span class="clay-well"><Icon name="sessions" size={22} /></span>
-        <div><h2 id="terminal-popup-title">Pi popup</h2><span class="connection"><i class:offline={!connected}></i>{connected ? 'Connected to your terminal' : 'Waiting for connection'}</span></div>
+        <div><h2 id="terminal-popup-title">{t('terminal.popup.title')}</h2><span class="connection"><i class:offline={!connected}></i>{connected ? t('terminal.popup.connected') : t('terminal.popup.waiting')}</span></div>
       </div>
       <button class="btn close" onclick={() => send('', true)} disabled={!connected} title={t('terminal.close.title')}><Icon name="close" /> Close</button>
     </header>

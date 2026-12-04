@@ -1,3 +1,8 @@
+/* Generated from the gentle-shell theme catalogue by tools/theme-catalogue.mjs.
+   Imported here, not in a component, so every page gets it and regenerating the
+   file needs no second edit. */
+@import './catalogue.css';
+
 /*
  * Gentle Companion design system.
  * Warm rose on plum (dark) or paper (light), matching gentle-shell.
@@ -5,15 +10,30 @@
  *   sidebar · page content · feeds/lists/code blocks inside panels.
  */
 
+/* Palettes from the gentle-shell catalogue. Generated - do not hand-edit.
+   Applied via [data-catalogue] on <html>; see lib/theme.svelte.ts.
+
+   `@import` must precede other rules, so this cannot move below :root. The
+   catalogue therefore wins on specificity instead of order: it targets
+   `[data-theme='dark'][data-catalogue='...']`, which is two attributes against
+   the theme block's one. With a single attribute they tied and the Companion
+   tokens won by document order - measured: the attribute was set and every
+   token still resolved to #1a1218. */
+@import './catalogue.css';
+
 :root,
 [data-theme='dark'] {
   color-scheme: dark;
   --bg: #1a1218;
-  /* The TEXT FIELD inside the composer (not the panel). Ricardo, choosing from
-     the captured variants: "C y C" - the field takes the tint, the panel stays
-     as it was. In dark the field sinks to near-black so there is a clear well
-     to type into: 1.41:1 against the #2a262a panel, up from 1.00:1 where the
-     field and panel were the same colour and the box was invisible. */
+  /* The TEXT FIELD inside the composer (not the panel). Ricardo chose "C y C"
+     from captured variants: the field takes the tint, the panel stays as it was.
+     In dark the field sinks to near-black so there is a clear well to type into.
+
+     Measured against the real panel token (--surface #20161e): 1.19:1.
+     An earlier version of this comment said 1.41:1 against #2a262a, a colour
+     that is not in this theme - the figure was measured against the variant I
+     had injected for comparison, not against the shipped panel. Corrected by
+     BONSAI's review; 1.19:1 is the honest number. */
   --field-bg: #000000;
   --bg-sunken: #000000;
   --surface: #20161e;
