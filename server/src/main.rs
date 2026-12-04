@@ -531,7 +531,7 @@ async fn main() {
     });
     print_banner(&state).await;
     let tailcat_state = state.clone();
-    tokio::spawn(async move { start_tailcat_if_enabled(&tailcat_state).await; });
+    tokio::spawn(async move { let _ = start_tailcat_if_enabled(&tailcat_state).await; });
     // `tailcat serve` forwards to 127.0.0.1, so when the primary bind is a LAN IP the
     // device surface must also be reachable on loopback at the same port.
     let tunnel_state = state.clone();
@@ -1125,24 +1125,31 @@ async fn broadcast_tailcat_update(state: &AppState) {
 }
 
 /// Start the tailcat tunnel if enabled. Called after the daemon is ready.
-async fn start_tailcat_if_enabled(state: &AppState) {
+///
+/// Returns the `start()` outcome instead of swallowing it: the callers below hand this to
+/// `tokio::spawn`, but a caller that awaits it (and the tests do) can tell a started tunnel
+/// from a task that only got issued.
+async fn start_tailcat_if_enabled(state: &AppState) -> Result<(), tailcat::TailcatError> {
     if !state.settings.read().await.tailcat_enabled {
-        return;
+        return Ok(());
     }
     let mut manager = state.tailcat.write().await;
-    match manager.start(tailcat_port(state).await).await {
+    let outcome = match manager.start(tailcat_port(state).await, &state.data_dir).await {
         Ok(addr) => {
             tracing::info!(tailcat_address = ?addr, "tailcat tunnel started");
             let mut settings = state.settings.write().await;
             settings.tailcat_address = addr;
+            Ok(())
         }
         Err(error) => {
             tracing::warn!(?error, "failed to start tailcat tunnel; user can enable manually");
+            Err(error)
         }
-    }
+    };
     drop(manager);
     persist(&state).await;
     broadcast_tailcat_update(state).await;
+    outcome
 }
 
 /// Stop the tailcat tunnel.
@@ -1489,7 +1496,7 @@ async fn put_settings(
         }
         if tailcat_changed {
             let tailcat_state = state.clone();
-            tokio::spawn(async move { start_tailcat_if_enabled(&tailcat_state).await; });
+            tokio::spawn(async move { let _ = start_tailcat_if_enabled(&tailcat_state).await; });
         }
     } else if !tailcat_stays_on && old_tailcat_on {
         // Turning tailcat off: stop the tunnel.

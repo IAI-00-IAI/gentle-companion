@@ -133,9 +133,16 @@ impl TailcatManager {
         }
     }
 
-    /// Start the tailcat server on the given port. Returns the tailcat address.
+    /// Start the tailcat server on the given port, keeping the tunnel's key material in
+    /// `data_dir`. Returns the tailcat address.
     /// On failure the spawned child is killed and the error is recorded in `self.error`.
-    pub async fn start(&mut self, port: u16) -> Result<String, TailcatError> {
+    ///
+    /// The data directory is an argument, never `crate::config::data_dir()`: the daemon
+    /// passes its own (`AppState::data_dir`), and a test that enables the tunnel must write
+    /// into the directory it chose, not into the one the process happens to resolve --
+    /// measured as a real tunnel started from `~/.gentle-shell/agent/pi-companion/tailcat`
+    /// during a test run.
+    pub async fn start(&mut self, port: u16, data_dir: &Path) -> Result<String, TailcatError> {
         if self.running {
             return Err(TailcatError::AlreadyRunning);
         }
@@ -152,7 +159,7 @@ impl TailcatManager {
 
         // The key lives in our data dir; tailcat writes it on first start and reuses it
         // afterwards, which is what keeps the tunnel address stable across restarts.
-        let key_dir = crate::config::data_dir().join("tailcat");
+        let key_dir = data_dir.join("tailcat");
         if let Err(error) = std::fs::create_dir_all(&key_dir) {
             let error = TailcatError::Spawn(format!("cannot create {}: {error}", key_dir.display()));
             self.error = error.to_string();
@@ -187,7 +194,7 @@ impl TailcatManager {
             }
         }
         let mut output = Command::new(&tailcat_bin)
-            .args(serve_args(port, &crate::config::data_dir()))
+            .args(serve_args(port, data_dir))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::inherit())
