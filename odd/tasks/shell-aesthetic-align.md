@@ -79,6 +79,22 @@ texto del logo". Read literally, the TEXT keeps the link home and the LOGO becom
 earlier message of mine stated the reverse and was wrong. He will confirm when his canvas review
 finishes, so the structure is not changed yet.
 
+### L10 — Branch slice and delivery record (2026-12-03)
+
+`feat/gentle-shell-aesthetic` stood at 33 commits / 149 files / +7196 −6077 against
+`origin/main` — far past the ~400-line reviewable slice — with 46 commits unpushed.
+Seven commits finished the working tree: `tools/promo-video/` and the stale walkthrough
+removed, the full-review artboards re-rendered self-contained, the catalogue test
+helpers typed, README screenshots refreshed, the odd boards and copy notes added, the
+accounting set completed, and an ignore rule for the generated health board. The
+extension suite passes 517/517.
+
+Delivery, decided by Ricardo: push to `forgejo` only (`192.168.2.11:3000`, now at
+`921a73b`). `origin` is GitHub and **public**; the branch was not pushed there, and
+note that `origin/main` already tracks most of `docs/accounting/`, so the financial
+pages are already public outside this branch — decide before adding more. Publishing
+still needs chained PRs, never one 7000-line PR.
+
 ## T10 — Border alignment (canvas comment 01-overview)
 
 **Spec**: S6 plus Ricardo's canvas comment: "el ancho del borde tiene que estar
