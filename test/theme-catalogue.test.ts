@@ -7,14 +7,15 @@ import { test } from 'node:test';
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+// @ts-expect-error - the generator is a .mjs tool with no type declarations
 import { renderCatalogue } from '../tools/theme-catalogue.mjs';
 
 /** A minimal catalogue theme shaped like gentle-shell's. */
-function theme(name, vars) {
+function theme(name: string, vars: Record<string, string>): string {
   return JSON.stringify({ name, vars, colors: {}, export: {} });
 }
 
-function catalogue(files) {
+function catalogue(files: Record<string, string>): string {
   const dir = mkdtempSync(join(tmpdir(), 'catalogue-'));
   for (const [name, body] of Object.entries(files)) writeFileSync(join(dir, `${name}.json`), body);
   return dir;
