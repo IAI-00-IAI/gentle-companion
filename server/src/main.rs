@@ -49,12 +49,32 @@ use uuid::Uuid;
 
 /// Loopback listen address, overridable for isolated runs (demo screenshots, a second
 /// build next to a running daemon). Only loopback addresses are accepted.
+/// A value that is set and refused is announced.
+///
+/// The loopback-only rule is deliberate and stays. What it must not do is keep quiet: the
+/// most natural spelling in the world, `ADMIN_ADDR=localhost:43721`, is set, is read, and
+/// is discarded, so the daemon binds the default and exits claiming another daemon owns
+/// the port. The operator then looks at the port, which is occupied for the usual reason,
+/// and never at the variable that was thrown away.
+///
+/// A variable nobody reads and a value silently refused look identical from outside, and
+/// neither leaves a trace to grep. This line is the only place either can be seen.
 fn listen_addr(var: &str, default: &'static str) -> &'static str {
-    std::env::var(var)
-        .ok()
-        .filter(|value| value.starts_with("127.0.0.1:") && value[10..].parse::<u16>().is_ok())
-        .map(|value| &*Box::leak(value.into_boxed_str()))
-        .unwrap_or(default)
+    let Ok(value) = std::env::var(var) else {
+        return default;
+    };
+    if value
+        .strip_prefix("127.0.0.1:")
+        .and_then(|port| port.parse::<u16>().ok())
+        .is_none()
+    {
+        eprintln!(
+            "gentle-companion-server: ignoring {var}={value:?} (not 127.0.0.1:PORT), using {default}"
+        );
+        return default;
+    }
+    // Leaked on purpose: read for the life of the process and held in `&'static str` cells.
+    &*Box::leak(value.into_boxed_str())
 }
 
 static LOCAL_ADDR_CELL: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
@@ -554,6 +574,11 @@ async fn main() {
         remote_addr(),
         federation_addr()
     );
+    // Where the state lives, because two inherited variables decide it
+    // (`GENTLE_PI_AGENT_HOME`, `PI_CODING_AGENT_DIR`). A daemon started from a shell that
+    // sets one for another purpose writes its sessions elsewhere, reports nothing, and the
+    // symptom is "I lost my sessions".
+    eprintln!("gentle-companion-server: state under {}", state.data_dir.display());
 
     // Small, latency-sensitive frames (questions, answers, deltas): disable Nagle.
     let (local_result, remote_result) = tokio::join!(
