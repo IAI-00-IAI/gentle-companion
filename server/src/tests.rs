@@ -1464,13 +1464,16 @@ async fn a_peer_that_does_not_answer_is_offline_and_stops_the_ladder() {
     assert_eq!(signals.evaluate(), federation_states::PeerState::Offline);
 }
 
-/// A peer that answers and refuses the port is `blocked`, which is the state the
-/// transport cannot distinguish from `offline` on its own.
+/// A TCP port with no listener reads as `blocked`: something answered (a reset) and the
+/// service did not.
 ///
-/// Both tests use a real socket and the same `evaluate`; only the socket's answer
-/// differs. That is the point: the distinction is measured, not asserted about an enum.
+/// **What this does not measure:** a tunnel refusing me by `--allow`. That refusal is
+/// not a closed port. Measured against tailcat, an unauthorised client fails `tailcat
+/// ping` with `context deadline exceeded`, so a refused key lands on the transport rung
+/// and reads as `offline`, while an authorised client with nothing listening gets a
+/// reset. Two different causes, and this test covers the second one only.
 #[tokio::test]
-async fn a_peer_that_refuses_the_port_is_blocked_and_not_offline() {
+async fn a_tcp_port_with_no_listener_reads_as_blocked() {
     let signals = probe(refused_address().await, Duration::from_secs(1)).await;
 
     assert_eq!(
