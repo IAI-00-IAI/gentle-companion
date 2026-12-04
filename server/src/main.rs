@@ -835,15 +835,17 @@ async fn federation_peers(
             _ => None,
         };
 
-        let (state_code, hint, reachable, version, reason) = match measured {
+        let (state_code, hint, reachable, version, seen, reason) = match measured {
             Some(measured) => (
                 Some(measured.state.code()),
                 Some(measured.state.hint()),
                 Some(measured.state.is_reachable()),
                 measured.version,
+                measured.seen,
                 None,
             ),
             None => (
+                None,
                 None,
                 None,
                 None,
@@ -861,6 +863,11 @@ async fn federation_peers(
             "hint": hint,
             "reachable": reachable,
             "version": version,
+            // `fingerprint` is the one we registered; `seen_fingerprint` is the one that
+            // answered. They differ only in `identity-mismatch`, and that state's remedy is
+            // "look at both" -- a screen that says "investigate" without the pair gives the
+            // operator nothing to investigate.
+            "seen_fingerprint": seen,
             "reason": reason,
         }));
     }
@@ -871,6 +878,12 @@ async fn federation_peers(
 struct Measured {
     state: federation_states::PeerState,
     version: Option<String>,
+    /// The fingerprint the peer actually answered with, when it answered at all.
+    ///
+    /// Reported beside the registered one because `IdentityMismatch` is the only state whose
+    /// remedy is "look at both". A screen that says "investigate" without showing the two
+    /// values gives the operator nothing to investigate; the pair is the evidence.
+    seen: Option<String>,
 }
 
 /// Runs the ladder for one peer. Synchronous: it is called inside `spawn_blocking`.
@@ -912,9 +925,16 @@ fn measure_peer(
         .and_then(|answer| answer.as_ref().ok())
         .map(|answer| answer.version.clone());
 
+    let seen = cached
+        .borrow()
+        .as_ref()
+        .and_then(|answer| answer.as_ref().ok())
+        .map(|answer| answer.fingerprint.clone());
+
     Measured {
         state: federation_states::evaluate(probes.transport, probes.port, probes.whoami, probes.identity),
         version,
+        seen,
     }
 }
 
