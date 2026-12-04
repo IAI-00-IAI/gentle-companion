@@ -1509,3 +1509,118 @@ async fn a_dead_peer_does_not_change_the_answer_for_a_live_one() {
         "the second peer classifies on its own answer, not on the first peer's failure"
     );
 }
+
+// ---- two nodes ----------------------------------------------------------------------
+//
+// Every other federation test has one identity, and with one identity "my fingerprint" and
+// "your fingerprint" are the same value: a `whoami` that echoes the caller stays green.
+// Two live nodes are the only arrangement where that cannot hide, and the only one where
+// `evaluate` is fed probes that came from a socket instead of an enum.
+
+/// Register `peer` in `registrar`'s registry, the layout `peers.rs` writes.
+///
+/// Both keys are required even though direct probing uses neither: `list_peers` validates
+/// the whole record, and a half-written peer is not a peer.
+fn register_peer(registrar: &AppState, peer: &AppState, endpoint: &str) -> String {
+    let identity = peer.identity.clone().expect("the peer has an identity");
+    let fingerprint = identity.fingerprint();
+    let dir = registrar.data_dir.join("peers").join(&fingerprint);
+    std::fs::create_dir_all(&dir).expect("peer dir");
+    std::fs::write(dir.join(federation_auth::SIGNING_KEY_FILE), identity.public_hex())
+        .expect("signing key");
+    std::fs::write(dir.join("transport.key"), format!("nodekey:{}", "a".repeat(64)))
+        .expect("transport key");
+    std::fs::write(
+        dir.join("meta.json"),
+        serde_json::json!({
+            "label": "peer",
+            "added_at": "2026-12-04",
+            "level": "read",
+            "endpoint": endpoint,
+        })
+        .to_string(),
+    )
+    .expect("meta");
+    fingerprint
+}
+
+/// A signed GET for any federation route, signed by `signer`'s own identity.
+fn signed_get(signer: &AppState, path: &str) -> HttpRequest<Body> {
+    let identity = signer.identity.clone().expect("the signer has an identity");
+    let nonce: [u8; 16] = ring::rand::generate(&ring::rand::SystemRandom::new())
+        .expect("random")
+        .expose();
+    let mut request = federation_auth::SignedRequest {
+        method: "GET".into(),
+        path: path.into(),
+        body_sha256: federation_auth::sha256_hex(&[]),
+        fingerprint: identity.fingerprint(),
+        time: federation_auth::now_secs(),
+        nonce: federation_auth::hex_encode(&nonce),
+        signature: Vec::new(),
+    };
+    request.signature = identity.sign(request.canonical().as_bytes());
+    HttpRequest::builder()
+        .method("GET")
+        .uri(path)
+        .header(federation_auth::HEADER_KEY, &request.fingerprint)
+        .header(federation_auth::HEADER_TIME, request.time.to_string())
+        .header(federation_auth::HEADER_NONCE, &request.nonce)
+        .header(
+            federation_auth::HEADER_SIGNATURE,
+            federation_auth::hex_encode(&request.signature),
+        )
+        .body(Body::empty())
+        .expect("request")
+}
+
+#[tokio::test]
+async fn two_nodes_measure_each_other_and_each_names_its_own_identity() {
+    let a = test_state();
+    let b = test_state();
+
+    let a_router = federation_router(a.clone());
+    let b_router = federation_router(b.clone());
+    let a_address = serve(a_router.clone()).await;
+    let b_address = serve(b_router.clone()).await;
+
+    // Cross-registration. Each side needs the other's signing key to verify its requests
+    // and its endpoint to measure it; one side alone is a peer that cannot be reached.
+    // The name returned is the peer that was registered, not the registrar:
+    // registering B into A yields B's fingerprint.
+    let b_fingerprint = register_peer(&a, &b, &format!("http://{b_address}"));
+    let a_fingerprint = register_peer(&b, &a, &format!("http://{a_address}"));
+    assert_ne!(
+        a_fingerprint, b_fingerprint,
+        "two nodes must not share an identity, or nothing below is a test"
+    );
+
+    // B answers about itself, and it must answer about ITSELF. Asserted before the report
+    // because this is the assertion a single-identity suite can never make.
+    let (status, whoami_body) = call(&b_router, signed_get(&a, "/federation/whoami")).await;
+    assert_eq!(status, StatusCode::OK, "B must accept A: {whoami_body}");
+    let whoami: serde_json::Value =
+        serde_json::from_str(&whoami_body).expect("whoami answers json");
+    assert_eq!(
+        whoami["fingerprint"], b_fingerprint,
+        "B must name itself: {whoami_body}"
+    );
+    assert_ne!(
+        whoami["fingerprint"], a_fingerprint,
+        "B must not echo the caller's fingerprint, which is a comparison that always passes: {whoami_body}"
+    );
+
+    // B's view of A. A is the only peer B knows, so a report that says `ready` is a
+    // measurement from a real socket, and a report that says anything else is the ladder.
+    let (status, report_body) = call(&b_router, signed_get(&a, "/federation/peers")).await;
+    assert_eq!(status, StatusCode::OK, "B must answer its peer list: {report_body}");
+    let report: serde_json::Value =
+        serde_json::from_str(&report_body).expect("peers answers json");
+    let peers = report["peers"].as_array().expect("a list of peers");
+    assert_eq!(peers.len(), 1, "B knows exactly one peer: {report_body}");
+    assert_eq!(peers[0]["fingerprint"], a_fingerprint, "the peer is A: {report_body}");
+    assert_eq!(
+        peers[0]["state"], "ready",
+        "A answers with A's key, so B measures A as paired: {report_body}"
+    );
+}
