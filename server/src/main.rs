@@ -543,6 +543,18 @@ async fn main() {
         }
     }
 
+    // The addresses this process actually bound, not the ones the environment suggests.
+    // An environment variable with a plausible name that nothing reads is indistinguishable
+    // from one that works: it is ignored, the default is used, and the resulting symptom
+    // names something else entirely. Printing the three resolved values is what makes a
+    // missed override visible, and it is read from the same cells the listeners use.
+    eprintln!(
+        "gentle-companion-server: listening on console {}, device {}, federation {}",
+        local_addr(),
+        remote_addr(),
+        federation_addr()
+    );
+
     // Small, latency-sensitive frames (questions, answers, deltas): disable Nagle.
     let (local_result, remote_result) = tokio::join!(
         axum::serve(local_listener.tap_io(|tcp| { let _ = tcp.set_nodelay(true); }), local)
