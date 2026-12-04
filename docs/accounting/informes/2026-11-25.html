@@ -1,0 +1,250 @@
+<!-- OKF-METADATA
+---
+type: Dashboard Page
+title: "CONTA — parte de cuota 2026-11-25"
+description: "Parte diario de cuota, consumo y proyección de la suscripción Mistral Vibe, generado desde lectura en vivo.
+  Versión estática publicable del parte que sirve el dashboard.
+  Fuente: usage.db, read_quota(), journalctl --user -u mistral-gateway.
+  Sin JavaScript, sin CDN."
+generated: { by: process:build_static_site, at: 2026-11-27T17:45:11+01:00 }
+status: generated
+stale_after: 2026-12-04
+language: es
+source: /home/ricardo/Trabajo/IAI/mistral-gateway/accounting/informes/2026-11-25.md
+tags: [contabilidad, cuota, suscripcion, informe-diario]
+---
+-->
+<!DOCTYPE html>
+<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CONTA · parte 2026-11-25</title><style>body{background:#0f172a;color:#e2e8f0;font:15px/1.65 system-ui,sans-serif;margin:0;padding:28px 20px}main{max-width:860px;margin:0 auto}h1{color:#7dd3fc;font-size:1.5em}h2{color:#7dd3fc;font-size:1.15em;border-bottom:1px solid #334155;padding-bottom:6px}table{border-collapse:collapse;width:100%;margin:12px 0}th,td{border:1px solid #334155;padding:7px 10px;text-align:left}th{background:#1e293b;color:#7dd3fc}code{background:#1e293b;padding:1px 5px;border-radius:4px}a{color:#7dd3fc}.back{font-size:.9em;color:#94a3b8}</style></head><body><main><a class="back" href="../index.html">&larr; panel</a><h1>Parte de cuota · 2026-11-25</h1><hr />
+<p>type: Daily Report
+title: "Parte diario de la suscripción — 2026-11-25"
+description: "Estado medido de la cuota Vibe: consumo, ritmo, agotamiento y tokens del día. Cifras leídas del proveedor, no estimadas."
+tags: [suscripción, cuota, parte-diario]
+status: verified
+generated: { by: process:daily_report, at: 2026-11-25T17:10:45+01:00 }
+source:
+  - "read_quota() sobre la API del plan (lectura viva)"
+  - "usage.db (tokens por día, registrado del proveedor)"
+  - "journalctl --user -u mistral-gateway (serie de allowance)"
+verified: 2026-11-25
+stale_after: 2026-11-26</p>
+<hr />
+<h1>Parte diario — 25 de noviembre de 2026</h1>
+<h2>Estado de la cuota</h2>
+<table>
+<thead>
+<tr>
+<th>Concepto</th>
+<th>Valor</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Cuota usada</td>
+<td><strong>39,47 %</strong></td>
+</tr>
+<tr>
+<td>Presupuesto consumido</td>
+<td>100,65 € de 255 €</td>
+</tr>
+<tr>
+<td>Presupuesto libre</td>
+<td>154,35 €</td>
+</tr>
+<tr>
+<td>Ciclo</td>
+<td>día 12 de 17 · quedan 6 días</td>
+</tr>
+<tr>
+<td>Reset</td>
+<td>2026-12-01</td>
+</tr>
+</tbody>
+</table>
+<p>Consumo de hoy: <strong>24,02 pp</strong> (4,36 € de suscripción).</p>
+<h2>Ritmo y proyección</h2>
+<table>
+<thead>
+<tr>
+<th>Concepto</th>
+<th>Valor</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Ritmo medio de la ventana medida</td>
+<td>4,00 pp/día = 0,73 € suscr./día</td>
+</tr>
+<tr>
+<td><strong>Día de trabajo pesado</strong></td>
+<td><strong>7,63 pp/día</strong> (el día de más consumo de la ventana)</td>
+</tr>
+<tr>
+<td>Ritmo requerido al reset</td>
+<td>10,09 pp/día</td>
+</tr>
+<tr>
+<td>Agotamiento al ritmo medio</td>
+<td>15 días · margen sobre el reset: <strong>9 días</strong></td>
+</tr>
+<tr>
+<td><strong>Agotamiento si todos los días fueran pesados</strong></td>
+<td><strong>8 días</strong> · margen: <strong>2 días</strong></td>
+</tr>
+<tr>
+<td>Escalas</td>
+<td>1 pp = 2,55 € de presupuesto = 0,1814 € de suscripción</td>
+</tr>
+</tbody>
+</table>
+<h2>Previsión hasta el reset</h2>
+<p>Tres escenarios sobre los mismos datos medidos de <strong>este</strong> ciclo. Ninguno usa lecturas de ciclos anteriores.</p>
+<table>
+<thead>
+<tr>
+<th>Escenario</th>
+<th>Día 17</th>
+<th>Cruza el techo</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>media de ventana (4,00 pp/día)</td>
+<td>59,47 %</td>
+<td>no</td>
+</tr>
+<tr>
+<td>día pesado todos los días (7,63 pp/día)</td>
+<td>77,62 %</td>
+<td>no</td>
+</tr>
+<tr>
+<td>calendario (4,88 pp/día laborable, 2,25 fin de semana)</td>
+<td>58,61 %</td>
+<td>no</td>
+</tr>
+</tbody>
+</table>
+<p>El eje del gráfico es <strong>día del ciclo</strong>, no fecha: con fechas, los días sin medir se pliegan en un solo tramo y la pendiente miente.</p>
+<p><img alt="Real frente a previsión: día del ciclo" src="../chart-1b.png" /></p>
+<h2>Serie medida</h2>
+<table>
+<thead>
+<tr>
+<th>Día</th>
+<th>Cuota acumulada</th>
+<th>Δ del día</th>
+<th>Presupuesto usado</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>2026-11-14</td>
+<td>0,00 %</td>
+<td>0,00 pp</td>
+<td>0,00 €</td>
+</tr>
+<tr>
+<td>2026-11-15</td>
+<td>1,00 %</td>
+<td>1,00 pp</td>
+<td>2,55 €</td>
+</tr>
+<tr>
+<td>2026-11-16</td>
+<td>5,00 %</td>
+<td>4,00 pp</td>
+<td>12,75 €</td>
+</tr>
+<tr>
+<td>2026-11-17</td>
+<td>9,00 %</td>
+<td>4,00 pp</td>
+<td>22,95 €</td>
+</tr>
+<tr>
+<td>2026-11-18</td>
+<td>13,98 %</td>
+<td>4,98 pp</td>
+<td>35,65 €</td>
+</tr>
+<tr>
+<td>2026-11-19</td>
+<td>15,45 %</td>
+<td>1,47 pp</td>
+<td>39,40 €</td>
+</tr>
+<tr>
+<td>2026-11-25</td>
+<td>39,47 %</td>
+<td>4,00 pp/día</td>
+<td>100,65 €</td>
+</tr>
+</tbody>
+</table>
+<p>Las filas con <code>pp/día</code> cubren un tramo de varios días: el gateway solo registra la cuota al arrancar, así que entre esos puntos hubo días sin medir. El consumo intermedio no se interpola.</p>
+<blockquote>
+<p><strong>La media de la ventana no es el ritmo de trabajo.</strong> Incluye los días de menos consumo (fin de semana). Un día de trabajo pesado cuesta lo que dice la fila «Día de trabajo pesado», y es esa cifra —no la media— la que hay que comparar con el ritmo requerido al reset.</p>
+</blockquote>
+<h2>Tokens</h2>
+<p>Hoy: <strong>245.094.365 tokens</strong> en 584 peticiones (217.945.216 en caché).</p>
+<table>
+<thead>
+<tr>
+<th>Día</th>
+<th>Tokens</th>
+<th>Peticiones</th>
+<th>Caché</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>2026-11-19</td>
+<td>544.688.600</td>
+<td>2.007</td>
+<td>510.277.504</td>
+</tr>
+<tr>
+<td>2026-11-20</td>
+<td>629.353.429</td>
+<td>2.083</td>
+<td>559.875.072</td>
+</tr>
+<tr>
+<td>2026-11-21</td>
+<td>286.535.797</td>
+<td>679</td>
+<td>276.691.712</td>
+</tr>
+<tr>
+<td>2026-11-22</td>
+<td>85.286.835</td>
+<td>149</td>
+<td>72.359.552</td>
+</tr>
+<tr>
+<td>2026-11-23</td>
+<td>360.013.089</td>
+<td>1.762</td>
+<td>347.072.384</td>
+</tr>
+<tr>
+<td>2026-11-24</td>
+<td>375.022.310</td>
+<td>1.378</td>
+<td>347.126.912</td>
+</tr>
+<tr>
+<td>2026-11-25</td>
+<td>245.094.365</td>
+<td>584</td>
+<td>217.945.216</td>
+</tr>
+</tbody>
+</table>
+<h2>Notas</h2>
+<ul>
+<li>Cifras leídas del proveedor; la cuota es la lectura viva del presupuesto, no una estimación.</li>
+<li>Presupuesto = 255 € incluidos por ciclo; suscripción = 18,14 €/mes. Las dos escalas se declaran por separado a propósito: mezclarlas produce un error de 14,06x (está documentado en <code>data.py</code>).</li>
+<li>El guard es el suelo, no la prueba: una persona verifica antes de decidir con una cifra.</li>
+</ul></main></body></html>

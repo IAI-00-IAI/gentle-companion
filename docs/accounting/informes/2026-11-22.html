@@ -1,0 +1,219 @@
+<!-- OKF-METADATA
+---
+type: Dashboard Page
+title: "CONTA — parte de cuota 2026-11-22"
+description: "Parte diario de cuota, consumo y proyección de la suscripción Mistral Vibe, generado desde lectura en vivo.
+  Versión estática publicable del parte que sirve el dashboard.
+  Fuente: usage.db, read_quota(), journalctl --user -u mistral-gateway.
+  Sin JavaScript, sin CDN."
+generated: { by: process:build_static_site, at: 2026-11-27T17:45:11+01:00 }
+status: generated
+stale_after: 2026-12-04
+language: es
+source: /home/ricardo/Trabajo/IAI/mistral-gateway/accounting/informes/2026-11-22.md
+tags: [contabilidad, cuota, suscripcion, informe-diario]
+---
+-->
+<!DOCTYPE html>
+<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CONTA · parte 2026-11-22</title><style>body{background:#0f172a;color:#e2e8f0;font:15px/1.65 system-ui,sans-serif;margin:0;padding:28px 20px}main{max-width:860px;margin:0 auto}h1{color:#7dd3fc;font-size:1.5em}h2{color:#7dd3fc;font-size:1.15em;border-bottom:1px solid #334155;padding-bottom:6px}table{border-collapse:collapse;width:100%;margin:12px 0}th,td{border:1px solid #334155;padding:7px 10px;text-align:left}th{background:#1e293b;color:#7dd3fc}code{background:#1e293b;padding:1px 5px;border-radius:4px}a{color:#7dd3fc}.back{font-size:.9em;color:#94a3b8}</style></head><body><main><a class="back" href="../index.html">&larr; panel</a><h1>Parte de cuota · 2026-11-22</h1><hr />
+<p>type: Daily Report
+title: "Parte diario de la suscripción — 2026-11-22"
+description: "Estado medido de la cuota Vibe: consumo, ritmo, agotamiento y tokens del día. Cifras leídas del proveedor, no estimadas."
+tags: [suscripción, cuota, parte-diario]
+status: verified
+generated: 2026-11-22T15:31:07+01:00
+author: unrecorded
+source:
+  - "read_quota() sobre la API del plan (lectura viva)"
+  - "usage.db (tokens por día, registrado del proveedor)"
+  - "journalctl --user -u mistral-gateway (serie de allowance)"
+verified: 2026-11-22
+stale_after: 2026-11-23</p>
+<hr />
+<h1>Parte diario — 22 de noviembre de 2026</h1>
+<h2>Estado de la cuota</h2>
+<table>
+<thead>
+<tr>
+<th>Concepto</th>
+<th>Valor</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Cuota usada</td>
+<td><strong>28,86 %</strong></td>
+</tr>
+<tr>
+<td>Presupuesto consumido</td>
+<td>73,59 € de 255 €</td>
+</tr>
+<tr>
+<td>Presupuesto libre</td>
+<td>181,41 €</td>
+</tr>
+<tr>
+<td>Ciclo</td>
+<td>día 9 de 17 · quedan 9 días</td>
+</tr>
+<tr>
+<td>Reset</td>
+<td>2026-12-01</td>
+</tr>
+</tbody>
+</table>
+<p>Consumo de hoy: <strong>13,41 pp</strong> (2,43 € de suscripción).</p>
+<h2>Ritmo y proyección</h2>
+<table>
+<thead>
+<tr>
+<th>Concepto</th>
+<th>Valor</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Ritmo reciente</td>
+<td>13,41 pp/día = 2,43 € suscr./día</td>
+</tr>
+<tr>
+<td>Ritmo requerido al reset</td>
+<td>7,90 pp/día</td>
+</tr>
+<tr>
+<td>Agotamiento al ritmo actual</td>
+<td>5 días (0,2 meses) · margen sobre el reset: <strong>se agota 4 días antes del reset</strong></td>
+</tr>
+<tr>
+<td>Escalas</td>
+<td>1 pp = 2,55 € de presupuesto = 0,1814 € de suscripción</td>
+</tr>
+</tbody>
+</table>
+<h2>Serie medida</h2>
+<table>
+<thead>
+<tr>
+<th>Día</th>
+<th>Cuota acumulada</th>
+<th>Δ del día</th>
+<th>Presupuesto usado</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>2026-11-14</td>
+<td>0,00 %</td>
+<td>0,00 pp</td>
+<td>0,00 €</td>
+</tr>
+<tr>
+<td>2026-11-15</td>
+<td>1,00 %</td>
+<td>1,00 pp</td>
+<td>2,55 €</td>
+</tr>
+<tr>
+<td>2026-11-16</td>
+<td>5,00 %</td>
+<td>4,00 pp</td>
+<td>12,75 €</td>
+</tr>
+<tr>
+<td>2026-11-17</td>
+<td>9,00 %</td>
+<td>4,00 pp</td>
+<td>22,95 €</td>
+</tr>
+<tr>
+<td>2026-11-18</td>
+<td>13,98 %</td>
+<td>4,98 pp</td>
+<td>35,65 €</td>
+</tr>
+<tr>
+<td>2026-11-19</td>
+<td>15,45 %</td>
+<td>1,47 pp</td>
+<td>39,40 €</td>
+</tr>
+<tr>
+<td>2026-11-22</td>
+<td>28,86 %</td>
+<td>13,41 pp</td>
+<td>73,59 €</td>
+</tr>
+</tbody>
+</table>
+<h2>Tokens</h2>
+<p>Hoy: <strong>23.890.252 tokens</strong> en 41 peticiones (20.160.256 en caché).</p>
+<table>
+<thead>
+<tr>
+<th>Día</th>
+<th>Tokens</th>
+<th>Peticiones</th>
+<th>Caché</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>2026-11-16</td>
+<td>318.607.673</td>
+<td>2.085</td>
+<td>263.587.968</td>
+</tr>
+<tr>
+<td>2026-11-17</td>
+<td>374.608.385</td>
+<td>2.037</td>
+<td>357.872.000</td>
+</tr>
+<tr>
+<td>2026-11-18</td>
+<td>345.607.493</td>
+<td>1.548</td>
+<td>332.311.424</td>
+</tr>
+<tr>
+<td>2026-11-19</td>
+<td>544.688.600</td>
+<td>2.007</td>
+<td>510.277.504</td>
+</tr>
+<tr>
+<td>2026-11-20</td>
+<td>629.353.429</td>
+<td>2.083</td>
+<td>559.875.072</td>
+</tr>
+<tr>
+<td>2026-11-21</td>
+<td>286.535.797</td>
+<td>679</td>
+<td>276.691.712</td>
+</tr>
+<tr>
+<td>2026-11-22</td>
+<td>23.890.252</td>
+<td>41</td>
+<td>20.160.256</td>
+</tr>
+</tbody>
+</table>
+<h2>Notas</h2>
+<ul>
+<li>Cifras leídas del proveedor; la cuota es la lectura viva del presupuesto, no una estimación.</li>
+<li>Presupuesto = 255 € incluidos por ciclo; suscripción = 18,14 €/mes. Las dos escalas se declaran por separado a propósito: mezclarlas produce un error de 14,06x (está documentado en <code>data.py</code>).</li>
+<li>El guard es el suelo, no la prueba: una persona verifica antes de decidir con una cifra.</li>
+</ul>
+<hr />
+<h2>Corrección posterior (23-nov)</h2>
+<p>La fila <strong>Ritmo reciente</strong> y la proyección de agotamiento de este parte están
+sobreestimadas. <code>load_plan()</code> dividía el último salto de la serie por un punto,
+no por los días que ese salto abarca. Como el gateway solo registra la cuota al
+arrancar y llevaba sin reiniciar desde el 17-nov, la serie tenía huecos de varios
+días y el ritmo salía multiplicado por el tamaño del hueco.</p>
+<p>Cifra correcta del ritmo de este parte: ver <code>informes/2026-11-23.md</code>, donde el
+cálculo ya divide por los días del tramo. El defecto está corregido en <code>data.py</code>
+y cubierto por dos pruebas en <code>test_units.py</code>.</p></main></body></html>
