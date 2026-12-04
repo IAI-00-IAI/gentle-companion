@@ -63,6 +63,14 @@ pub enum PeerState {
     Blocked,
     /// The tunnel let me in and the daemon did not recognise my key.
     Unpaired,
+    /// Something answered and its fingerprint is not the peer that was registered.
+    ///
+    /// Not `Unpaired`: that one means "their daemon does not know me", and the fix is
+    /// to pair. This one means "their daemon knows me and is not who I expected" — a
+    /// machine that moved, regenerated its key, or answered on a reused address. The
+    /// remedy is to investigate, not to pair, and pairing would be pairing with the
+    /// wrong machine.
+    IdentityMismatch,
     /// The daemon accepted my key. The level it grants comes from the registry.
     Ready,
 }
@@ -75,6 +83,7 @@ impl PeerState {
             PeerState::Offline => "offline",
             PeerState::Blocked => "blocked",
             PeerState::Unpaired => "unpaired",
+            PeerState::IdentityMismatch => "identity-mismatch",
             PeerState::Ready => "ready",
         }
     }
@@ -86,6 +95,7 @@ impl PeerState {
             PeerState::Offline => Some("transport"),
             PeerState::Blocked => Some("port"),
             PeerState::Unpaired => Some("whoami"),
+            PeerState::IdentityMismatch => Some("identity"),
             PeerState::Ready => Some("whoami"),
         }
     }
@@ -107,6 +117,9 @@ impl PeerState {
             PeerState::Unpaired => {
                 "the tunnel is open; their daemon does not know your key, so it must add you"
             }
+            PeerState::IdentityMismatch => {
+                "something answered with a different fingerprint: investigate before trusting this tunnel"
+            }
             PeerState::Ready => "paired",
         }
     }
@@ -116,7 +129,13 @@ impl PeerState {
     /// A `Blocked` peer is reachable. Treating it as missing is what makes an
     /// operator stop looking for the real cause.
     pub fn is_reachable(self) -> bool {
-        matches!(self, PeerState::Blocked | PeerState::Unpaired | PeerState::Ready)
+        matches!(
+            self,
+            PeerState::Blocked
+                | PeerState::Unpaired
+                | PeerState::IdentityMismatch
+                | PeerState::Ready
+        )
     }
 }
 
@@ -130,17 +149,22 @@ impl PeerState {
 /// `Unknown` is returned whenever the probes stop before a failure or a success
 /// is established. It is a real answer — "not measured" — and not a placeholder
 /// for a guess.
-pub fn evaluate(transport: Probe, port: Probe, whoami: Probe) -> PeerState {
+pub fn evaluate(transport: Probe, port: Probe, whoami: Probe, identity: Probe) -> PeerState {
     use Probe::{Failed, NotRun, Reached};
 
-    match (transport, port, whoami) {
-        (NotRun, _, _) => PeerState::Unknown,
-        (Failed, _, _) => PeerState::Offline,
-        (Reached, NotRun, _) => PeerState::Unknown,
-        (Reached, Failed, _) => PeerState::Blocked,
-        (Reached, Reached, NotRun) => PeerState::Unknown,
-        (Reached, Reached, Failed) => PeerState::Unpaired,
-        (Reached, Reached, Reached) => PeerState::Ready,
+    // `identity` compares the fingerprint in the `whoami` reply against the one the
+    // registry holds. It is the last rung because it can only be read once the reply
+    // exists: a name that does not match cannot be compared to a name never received.
+    match (transport, port, whoami, identity) {
+        (NotRun, _, _, _) => PeerState::Unknown,
+        (Failed, _, _, _) => PeerState::Offline,
+        (Reached, NotRun, _, _) => PeerState::Unknown,
+        (Reached, Failed, _, _) => PeerState::Blocked,
+        (Reached, Reached, NotRun, _) => PeerState::Unknown,
+        (Reached, Reached, Failed, _) => PeerState::Unpaired,
+        (Reached, Reached, Reached, NotRun) => PeerState::Unknown,
+        (Reached, Reached, Reached, Failed) => PeerState::IdentityMismatch,
+        (Reached, Reached, Reached, Reached) => PeerState::Ready,
     }
 }
 
@@ -217,8 +241,8 @@ mod tests {
     /// only one probe deeper.
     #[test]
     fn a_blocked_peer_is_not_an_offline_peer() {
-        let off = evaluate(Failed, NotRun, NotRun);
-        let blocked = evaluate(Reached, Failed, NotRun);
+        let off = evaluate(Failed, NotRun, NotRun, NotRun);
+        let blocked = evaluate(Reached, Failed, NotRun, NotRun);
 
         assert_eq!(off, PeerState::Offline);
         assert_eq!(blocked, PeerState::Blocked);
@@ -253,10 +277,12 @@ mod tests {
     /// The full ladder: each probe reached moves the classification one rung.
     #[test]
     fn the_ladder_is_walked_one_probe_at_a_time() {
-        assert_eq!(evaluate(NotRun, NotRun, NotRun), PeerState::Unknown);
-        assert_eq!(evaluate(Reached, NotRun, NotRun), PeerState::Unknown);
-        assert_eq!(evaluate(Reached, Reached, NotRun), PeerState::Unknown);
-        assert_eq!(evaluate(Reached, Reached, Reached), PeerState::Ready);
+        assert_eq!(evaluate(NotRun, NotRun, NotRun, NotRun), PeerState::Unknown);
+        assert_eq!(evaluate(Reached, NotRun, NotRun, NotRun), PeerState::Unknown);
+        assert_eq!(evaluate(Reached, Reached, NotRun, NotRun), PeerState::Unknown);
+        assert_eq!(evaluate(Reached, Reached, Reached, NotRun), PeerState::Unknown);
+        assert_eq!(evaluate(Reached, Reached, Reached, Failed), PeerState::IdentityMismatch);
+        assert_eq!(evaluate(Reached, Reached, Reached, Reached), PeerState::Ready);
     }
 
     /// Never measured is not the same as measured and fine. `Unknown` must not be
@@ -266,7 +292,7 @@ mod tests {
         for transport in [NotRun, Failed, Reached] {
             for port in [NotRun, Failed, Reached] {
                 for whoami in [NotRun, Failed] {
-                    let state = evaluate(transport, port, whoami);
+                    let state = evaluate(transport, port, whoami, NotRun);
                     assert_ne!(
                         state, PeerState::Ready,
                         "no combination without a successful whoami may claim readiness"
@@ -281,15 +307,15 @@ mod tests {
     /// whose transport failed — is the direction that lies.
     #[test]
     fn the_shallowest_failure_wins_contradictory_input() {
-        assert_eq!(evaluate(Failed, Reached, Reached), PeerState::Offline);
-        assert_eq!(evaluate(Reached, Failed, Reached), PeerState::Blocked);
+        assert_eq!(evaluate(Failed, Reached, Reached, NotRun), PeerState::Offline);
+        assert_eq!(evaluate(Reached, Failed, Reached, NotRun), PeerState::Blocked);
     }
 
     /// `NotRun` deeper than a reached probe is "not measured yet", not a failure:
     /// the caller stopped, and naming a cause it never observed would be invention.
     #[test]
     fn a_stopped_probe_is_unknown_not_a_failure() {
-        assert_eq!(evaluate(Reached, NotRun, Failed), PeerState::Unknown);
+        assert_eq!(evaluate(Reached, NotRun, Failed, NotRun), PeerState::Unknown);
     }
 
     /// Codes are what the UI and the wire carry, so they must stay stable and
@@ -301,6 +327,7 @@ mod tests {
             PeerState::Offline,
             PeerState::Blocked,
             PeerState::Unpaired,
+            PeerState::IdentityMismatch,
             PeerState::Ready,
         ];
         let mut codes: Vec<&str> = all.iter().map(|state| state.code()).collect();
@@ -361,6 +388,45 @@ mod tests {
         );
     }
 
+    /// The sixth state, and why it is not a flavour of the fourth.
+    ///
+    /// `Unpaired` means their daemon does not know my key: pair, and it is fixed.
+    /// This means their daemon answered and is not the peer I registered: pairing
+    /// would pair me with the wrong machine. Reporting the first when the second is
+    /// true sends an operator to do the one thing that makes it worse.
+    #[test]
+    fn an_identity_mismatch_is_not_an_unpaired_peer() {
+        let unpaired = evaluate(Reached, Reached, Failed, NotRun);
+        let mismatch = evaluate(Reached, Reached, Reached, Failed);
+
+        assert_eq!(unpaired, PeerState::Unpaired);
+        assert_eq!(mismatch, PeerState::IdentityMismatch);
+        assert_ne!(unpaired, mismatch, "pairing and investigating are different fixes");
+        assert!(mismatch.is_reachable(), "something answered, so it is not missing");
+        assert_ne!(
+            unpaired.hint(),
+            mismatch.hint(),
+            "one says pair, the other says investigate"
+        );
+    }
+
+    /// A failed `whoami` is never an identity mismatch: there is no reply to compare.
+    /// The rung only exists when a reply exists.
+    #[test]
+    fn a_mismatch_requires_a_successful_whoami() {
+        for transport in [NotRun, Failed, Reached] {
+            for port in [NotRun, Failed, Reached] {
+                for whoami in [NotRun, Failed] {
+                    assert_ne!(
+                        evaluate(transport, port, whoami, Failed),
+                        PeerState::IdentityMismatch,
+                        "no reply means no identity to compare against"
+                    );
+                }
+            }
+        }
+    }
+
     /// Every state names the probe that decided it, except `Unknown`, which by
     /// definition was decided by no probe.
     #[test]
@@ -369,6 +435,7 @@ mod tests {
         assert_eq!(PeerState::Offline.decided_by(), Some("transport"));
         assert_eq!(PeerState::Blocked.decided_by(), Some("port"));
         assert_eq!(PeerState::Unpaired.decided_by(), Some("whoami"));
+        assert_eq!(PeerState::IdentityMismatch.decided_by(), Some("identity"));
         assert_eq!(PeerState::Ready.decided_by(), Some("whoami"));
     }
 }
