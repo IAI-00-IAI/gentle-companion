@@ -1238,3 +1238,33 @@ async fn remote_bind_addr_still_returns_the_lan_ip_for_an_ip_public_url() {
     );
     assert_eq!(remote_bind_addr(&state).await, "192.168.7.42:43722");
 }
+
+/// The direction rule belongs to the session, not to the route: a caller that asks for a
+/// session which does not exist gets 404 even when its own query contradicts itself, because
+/// a 400 would tell it to fix a request that cannot succeed. The rule is still enforced once
+/// the session is known, so both sides are pinned here.
+#[tokio::test]
+async fn activity_bounds_run_after_the_session_lookup() {
+    let state = test_state();
+    add_session(&state, "live", true).await;
+    let local = local_router(state.clone());
+    let (status, body) = call(&local, get("/api/sessions/missing/activity?since=5&before=9&limit=10", None, None)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "a contradictory query must not answer for a session that does not exist: {body}");
+    let (status, body) = call(&local, get("/api/sessions/live/activity?since=5&before=9&limit=10", None, None)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "the direction rule still applies once the session is known: {body}");
+    assert!(body.contains("not both"), "the message names the rule: {body}");
+    let _ = fs::remove_dir_all(&state.temp_root).await;
+}
+
+/// Authorization precedes the session's own rules: an unauthenticated caller must not be able
+/// to tell a rejected query from a missing one, and a 400 before the token check would confirm
+/// the route exists and name its rule to anyone who can reach the port.
+#[tokio::test]
+async fn activity_bounds_wait_for_device_authorization() {
+    let state = test_state();
+    add_session(&state, "live", true).await;
+    let remote = remote_router(state.clone());
+    let (status, body) = call(&remote, get("/api/sessions/live/activity?since=5&before=9&limit=10", Some(DEVICE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "an unauthenticated caller must not learn the route's rules: {body}");
+    let _ = fs::remove_dir_all(&state.temp_root).await;
+}
