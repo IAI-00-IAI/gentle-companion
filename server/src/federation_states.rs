@@ -152,6 +152,9 @@ impl PeerState {
 pub fn evaluate(transport: Probe, port: Probe, whoami: Probe, identity: Probe) -> PeerState {
     use Probe::{Failed, NotRun, Reached};
 
+    /// A well-formed public key for the reply shape: lowercase hex, 64 characters.
+    const KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
     // `identity` compares the fingerprint in the `whoami` reply against the one the
     // registry holds. It is the last rung because it can only be read once the reply
     // exists: a name that does not match cannot be compared to a name never received.
@@ -184,6 +187,13 @@ pub struct Whoami<'a> {
     pub version: &'a str,
     pub federation: bool,
     pub fingerprint: &'a str,
+    /// The answering machine's Ed25519 public key, hex.
+    ///
+    /// It is the preimage the fingerprint hashes, so it carries no secret -- and it is what
+    /// a peer needs to put this machine in its registry. Without it, registering a peer
+    /// means reading a file on the other machine's disk, which is a thing a federation
+    /// should never require: the answer travels over the wire, and so should the key.
+    pub public_key: &'a str,
 }
 
 /// Build the reply a peer can compare against the identity it registered.
@@ -195,7 +205,23 @@ pub struct Whoami<'a> {
 /// Shape matches [`crate::peers::fingerprint`]: lowercase hex, no prefix. Lowercase
 /// matters — a peer comparing `ABC…` against `abc…` would see a mismatch and
 /// conclude it is talking to a stranger.
-pub fn whoami<'a>(fingerprint: &'a str, version: &'a str) -> Result<Whoami<'a>, String> {
+pub fn whoami<'a>(
+    fingerprint: &'a str,
+    version: &'a str,
+    public_key: &'a str,
+) -> Result<Whoami<'a>, String> {
+    let public_key = public_key.trim();
+    // Validated exactly like the fingerprint, and for the same reason: a peer that accepts
+    // a malformed key cannot register it, and one that stores it unread would record an
+    // identity nobody can verify against.
+    if public_key.len() != 64 || !public_key.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!(
+            "a public key must be 64 hex characters, found {public_key:?}"
+        ));
+    }
+    if public_key != public_key.to_ascii_lowercase() {
+        return Err("a public key must be lowercase hex".into());
+    }
     let fingerprint = fingerprint.trim();
     if fingerprint.len() != 64 || !fingerprint.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(format!(
@@ -215,6 +241,7 @@ pub fn whoami<'a>(fingerprint: &'a str, version: &'a str) -> Result<Whoami<'a>, 
         version,
         federation: true,
         fingerprint,
+        public_key,
     })
 }
 
@@ -233,6 +260,9 @@ pub fn same_identity(expected_fingerprint: &str, reply: &Whoami<'_>) -> bool {
 mod tests {
     use super::*;
     use Probe::{Failed, NotRun, Reached};
+
+    /// A well-formed public key for the reply shape: lowercase hex, 64 characters.
+    const KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     /// The distinction this module exists for. A client outside the peer's
     /// `--allow` fails with the same `deadline exceeded` as a peer that is off,
@@ -345,7 +375,7 @@ mod tests {
     #[test]
     fn whoami_carries_the_fingerprint_and_no_label() {
         let fingerprint = "a".repeat(64);
-        let reply = whoami(&fingerprint, "0.7.1").expect("a well-formed reply");
+        let reply = whoami(&fingerprint, "0.7.1", &KEY).expect("a well-formed reply");
 
         assert_eq!(reply.fingerprint, fingerprint);
         assert_eq!(reply.service, "gentle-companion");
@@ -363,11 +393,20 @@ mod tests {
     /// verify is worse than no answer, because it looks like one.
     #[test]
     fn a_malformed_fingerprint_is_refused() {
-        assert!(whoami("", "0.7.1").is_err(), "empty");
-        assert!(whoami(&"a".repeat(63), "0.7.1").is_err(), "too short");
-        assert!(whoami(&"g".repeat(64), "0.7.1").is_err(), "not hex");
-        assert!(whoami(&"A".repeat(64), "0.7.1").is_err(), "uppercase");
-        assert!(whoami(&"a".repeat(64), "  ").is_err(), "empty version");
+        assert!(whoami("", "0.7.1", &KEY).is_err(), "empty");
+        assert!(whoami(&"a".repeat(63), "0.7.1", &KEY).is_err(), "too short");
+        assert!(whoami(&"g".repeat(64), "0.7.1", &KEY).is_err(), "not hex");
+        assert!(whoami(&"A".repeat(64), "0.7.1", &KEY).is_err(), "uppercase");
+        assert!(whoami(&"a".repeat(64), "  ", &KEY).is_err(), "empty version");
+
+        // The key is what a peer registers us by, so a malformed one is refused here rather
+        // than stored by whoever receives it and never verifies.
+        assert!(whoami(&"a".repeat(64), "0.7.1", "").is_err(), "empty key");
+        assert!(whoami(&"a".repeat(64), "0.7.1", &"a".repeat(63)).is_err(), "short key");
+        assert!(
+            whoami(&"a".repeat(64), "0.7.1", &"A".repeat(64)).is_err(),
+            "uppercase key: a peer comparing spellings would register a stranger"
+        );
     }
 
     /// The case that a successful third probe does not cover: something answered, and
@@ -378,10 +417,10 @@ mod tests {
         let registered = "a".repeat(64);
         let stranger = "b".repeat(64);
 
-        let expected = whoami(&registered, "0.7.1").expect("reply");
+        let expected = whoami(&registered, "0.7.1", &KEY).expect("reply");
         assert!(same_identity(&registered, &expected), "same key is the same peer");
 
-        let impostor = whoami(&stranger, "0.7.1").expect("reply");
+        let impostor = whoami(&stranger, "0.7.1", &KEY).expect("reply");
         assert!(
             !same_identity(&registered, &impostor),
             "a reply from another identity must not pass as the registered peer"

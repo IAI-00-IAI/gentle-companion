@@ -1316,11 +1316,9 @@ async fn a_signed_caller_is_answered_with_the_answering_machines_fingerprint() {
     // caller's passes every assertion -- which is exactly what this one did before.
     let state = test_state();
     let (caller, key) = federation_peer(&state);
-    let own = state
-        .identity
-        .as_ref()
-        .expect("the daemon has an identity")
-        .fingerprint();
+    let identity = state.identity.as_ref().expect("the daemon has an identity");
+    let own = identity.fingerprint();
+    let own_key = identity.public_hex();
     let router = federation_router(state);
     let (status, body) = call(&router, signed_whoami(&caller, &key, "00112233445566778899aabbccddeeff")).await;
     assert_eq!(status, StatusCode::OK, "signed caller: {body}");
@@ -1330,6 +1328,10 @@ async fn a_signed_caller_is_answered_with_the_answering_machines_fingerprint() {
         "the answer is the caller's own fingerprint, so the caller learns nothing: {body}"
     );
     assert_eq!(reply["fingerprint"], own.as_str(), "reply: {body}");
+    // The key travels with the answer, so registering this peer never needs its disk. Both
+    // are checked against the identity the daemon actually loaded: a reply that names one
+    // key and hashes another is the lie this pair of assertions exists to catch.
+    assert_eq!(reply["public_key"], own_key.as_str(), "reply: {body}");
 }
 
 #[tokio::test]

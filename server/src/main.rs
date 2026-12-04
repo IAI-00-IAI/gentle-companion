@@ -723,7 +723,11 @@ async fn federation_whoami(
         )
             .into_response();
     };
-    match federation_states::whoami(&own.fingerprint(), env!("CARGO_PKG_VERSION")) {
+    match federation_states::whoami(
+        &own.fingerprint(),
+        env!("CARGO_PKG_VERSION"),
+        &own.public_hex(),
+    ) {
         Ok(identity) => axum::Json(identity).into_response(),
         Err(_) => refused_federation_request(&federation_auth::AuthError::BadFingerprint),
     }

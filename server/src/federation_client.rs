@@ -239,13 +239,21 @@ pub fn whoami(endpoint: &str, identity: &Identity, timeout: Duration) -> Result<
         .as_str()
         .ok_or_else(|| CallFailure::Malformed("no fingerprint in the answer".into()))?;
     let version = parsed["version"].as_str().unwrap_or_default();
+    // Absent from an older peer, which is not an error: the key is only needed to register
+    // that peer, and a caller that already has it is unaffected.
+    let public_key = parsed["public_key"].as_str().unwrap_or_default();
     // Validated on the way in: a fingerprint accepted unread would be compared unread, and
     // a malformed one would never equal anything, which reads as "a different machine"
     // when the truth is "an unreadable answer".
     // Validated through the same constructor the daemon answers with, so an answer this
     // client would refuse is one it also cannot compare.
-    crate::federation_states::whoami(fingerprint, version).map_err(CallFailure::Malformed)?;
-    Ok(Answer { fingerprint: fingerprint.to_string(), version: version.to_string() })
+    crate::federation_states::whoami(fingerprint, version, public_key)
+        .map_err(CallFailure::Malformed)?;
+    Ok(Answer {
+        fingerprint: fingerprint.to_string(),
+        version: version.to_string(),
+        public_key: public_key.to_string(),
+    })
 }
 
 /// A peer's answer, owned, so it outlives the parse it came from.
@@ -253,6 +261,7 @@ pub fn whoami(endpoint: &str, identity: &Identity, timeout: Duration) -> Result<
 pub struct Answer {
     pub fingerprint: String,
     pub version: String,
+    pub public_key: String,
 }
 
 /// A nonce: 16 random bytes, hex. Collisions would look like a replay to the peer.
