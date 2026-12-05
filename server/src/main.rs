@@ -273,6 +273,12 @@ struct AppState {
     /// this is who we are. It is what `whoami` reports, and the one value a caller can
     /// compare to tell which machine answered.
     identity: Option<Arc<federation_identity::Identity>>,
+    /// Whether the federation listener is bound in this process.
+    ///
+    /// Set by the successful bind and never cleared: the daemon does not bind or unbind at
+    /// runtime, so a switch turned off while this is true is a restart away from taking
+    /// effect, and the console reports that disagreement instead of guessing.
+    federation_listening: Arc<std::sync::atomic::AtomicBool>,
     /// What has been measured about each peer, by fingerprint, for the console to read.
     ///
     /// In memory and empty on start, deliberately. A state is a fact about a moment, and one
@@ -327,6 +333,7 @@ impl AppState {
             data_dir,
             replay: Arc::new(federation_auth::ReplayCache::new()),
             identity,
+            federation_listening: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             measurements: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -561,6 +568,10 @@ async fn main() {
     let mut federation_shutdown = state.shutdown_tx.subscribe();
     match tokio::net::TcpListener::bind(federation_addr()).await {
         Ok(listener) => {
+            // The observable truth the console reports as `listening`. Written here, by the bind
+            // that worked, and never cleared: this daemon does not unbind at runtime, so a
+            // switch turned off later is a restart away from taking effect, not already in it.
+            state.federation_listening.store(true, std::sync::atomic::Ordering::Relaxed);
             tokio::spawn(async move {
                 let _ = axum::serve(listener.tap_io(|tcp| { let _ = tcp.set_nodelay(true); }), federation)
                     .with_graceful_shutdown(async move { let _ = federation_shutdown.recv().await; })
@@ -769,7 +780,7 @@ async fn federation_whoami(
     let Some(own) = state.identity.as_ref() else {
         return (
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            axum::Json(serde_json::json!({ "error": "this daemon has no federation identity" })),
+            axum::Json(serde_json::json!({ "error": NO_IDENTITY_REASON })),
         )
             .into_response();
     };
@@ -796,6 +807,12 @@ const FEDERATION_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_
 /// state. `offline` would name a cause nobody observed, because nothing was asked.
 const NO_ENDPOINT_REASON: &str =
     "no endpoint recorded for this peer, or this daemon has no identity";
+
+/// Why there is no identity to report, on the console route and the federation surface alike.
+///
+/// One spelling for one state: a daemon that could not load or create its key cannot federate,
+/// and the two surfaces must not describe that in two different sentences.
+const NO_IDENTITY_REASON: &str = "this daemon has no federation identity";
 
 /// Why a peer has no state yet: nobody asked. It is not `offline`.
 const NOT_MEASURED_REASON: &str = "not measured yet";
@@ -1068,6 +1085,43 @@ async fn api_federation_peers(
     axum::Json(serde_json::json!({ "peers": reports })).into_response()
 }
 
+/// This daemon's own identity, for the settings panel.
+///
+/// The console cannot sign a federated request, and what the panel needs is who this machine
+/// is, not who it trusts. Both halves are reported together because a key and a fingerprint
+/// that do not hash to each other are two claims, and only one of them can be true.
+///
+/// A daemon without an identity is a real state, not a broken screen: the fields are present
+/// and `null` with a `reason`. A client that defaults cannot tell an absent key from a value,
+/// so an omitted key would draw an empty card instead of saying why.
+async fn api_federation_identity(
+    axum::extract::State(state): axum::extract::State<AppState>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    let listening = state.federation_listening.load(std::sync::atomic::Ordering::Relaxed);
+    let enabled = state.settings.read().await.federation_enabled;
+    let (fingerprint, public_key, reason) = match state.identity.as_ref() {
+        Some(identity) => (
+            Value::String(identity.fingerprint()),
+            Value::String(identity.public_hex()),
+            Value::Null,
+        ),
+        None => (Value::Null, Value::Null, Value::String(NO_IDENTITY_REASON.to_string())),
+    };
+    axum::Json(serde_json::json!({
+        "fingerprint": fingerprint,
+        "publicKey": public_key,
+        "address": federation_addr(),
+        "listening": listening,
+        // Off while the listener still answers: one restart makes the setting and the state
+        // agree. Not carried out here, because runtime bind/unbind is not implemented.
+        "restartRequired": !enabled && listening,
+        "reason": reason,
+    }))
+    .into_response()
+}
+
 /// Measure one peer, on request, and keep the answer.
 ///
 /// The only console route that touches the network, and it names one peer: the operator asked
@@ -1195,6 +1249,7 @@ fn local_router(state: AppState) -> Router {
         // measures one peer on request. The signed `/federation/peers` on the federation
         // listener stays the way peers are introduced; this is the way an operator looks.
         .route("/api/federation/peers", get(api_federation_peers))
+        .route("/api/federation/identity", get(api_federation_identity))
         // The tail is taken whole, not as one segment, because `../../etc` is a traversal
         // spelling the router would otherwise refuse at match time with a 405 that names
         // nothing. Taken whole it reaches the handler and is refused by its shape.
@@ -1661,6 +1716,8 @@ fn merge_settings(mut current: Settings, patch: &Value) -> Result<Settings, Stri
             "deviceBind" => current.device_bind = string_field(key, value)?,
             "pairingHttps" => current.pairing_https = bool_field(key, value)?,
             "tlsSelfSigned" => current.tls_self_signed = bool_field(key, value)?,
+            "federationEnabled" => current.federation_enabled = bool_field(key, value)?,
+            "federationDefaultLevel" => current.federation_default_level = string_field(key, value)?,
             other => return Err(format!("Unknown setting: {other}")),
         }
     }

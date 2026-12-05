@@ -1531,6 +1531,12 @@ fn register_peer(registrar: &AppState, peer: &AppState, endpoint: &str) -> Strin
 /// different thing from a peer that was asked and did not answer: one has no state because
 /// nobody asked, the other has one because something was measured.
 fn register_peer_maybe(registrar: &AppState, peer: &AppState, endpoint: Option<&str>) -> String {
+    register_peer_at_level(registrar, peer, "read", endpoint)
+}
+
+/// The same registration at a named level, so a test can start from a peer that was granted
+/// more than the default.
+fn register_peer_at_level(registrar: &AppState, peer: &AppState, level: &str, endpoint: Option<&str>) -> String {
     let identity = peer.identity.clone().expect("the peer has an identity");
     let fingerprint = identity.fingerprint();
     let dir = registrar.data_dir.join("peers").join(&fingerprint);
@@ -1544,7 +1550,7 @@ fn register_peer_maybe(registrar: &AppState, peer: &AppState, endpoint: Option<&
         serde_json::json!({
             "label": "peer",
             "added_at": "2026-12-04",
-            "level": "read",
+            "level": level,
             "endpoint": endpoint,
         })
         .to_string(),
@@ -2135,4 +2141,208 @@ fn seed_peers_for_the_console() {
     )
     .expect("meta");
     println!("  registered nodo-antiguo (closed port) in {}", a.display());
+}
+
+// ---- federation settings: the backend the settings panel reads ----------------------
+//
+// Two things the panel cannot get anywhere else. The console cannot sign a federated
+// request, so who this machine is comes from a console route; and a switch whose absence a
+// client reads as `false` is a claim nobody made, so both new settings are always in the
+// payload and both identity fields are present even when they hold nothing.
+
+/// The console's own view of this daemon's federation identity.
+async fn console_identity(state: &AppState) -> (StatusCode, String) {
+    call(&local_router(state.clone()), get("/api/federation/identity", Some(CONSOLE_ORIGIN), None)).await
+}
+
+#[tokio::test]
+async fn the_console_reports_this_daemons_identity() {
+    let state = test_state();
+    state.federation_listening.store(true, std::sync::atomic::Ordering::Relaxed);
+    let identity = state.identity.clone().expect("the daemon has an identity");
+
+    let (status, body) = console_identity(&state).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let report: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(report["fingerprint"], identity.fingerprint().as_str(), "{body}");
+    // The key must hash to the fingerprint shown beside it: a pair that does not hash is
+    // two claims, and only one of them can be true.
+    let public = report["publicKey"].as_str().expect("a public key");
+    assert_eq!(public.len(), 64, "64 hex characters, the registry's shape: {body}");
+    let bytes: Vec<u8> = (0..32)
+        .map(|index| u8::from_str_radix(&public[index * 2..index * 2 + 2], 16).expect("hex"))
+        .collect();
+    assert_eq!(
+        federation_auth::sha256_hex(&bytes),
+        identity.fingerprint(),
+        "the advertised key does not hash to the advertised fingerprint: {body}"
+    );
+    assert_eq!(report["address"], federation_addr(), "{body}");
+    assert_eq!(report["listening"], true, "the listener is bound: {body}");
+    assert_eq!(report["restartRequired"], false, "{body}");
+    assert_eq!(report["reason"], Value::Null, "there is nothing to explain: {body}");
+}
+
+#[tokio::test]
+async fn a_daemon_without_identity_says_so() {
+    // A daemon without an identity is a real state, not a broken screen: it cannot federate
+    // and it must say why instead of drawing an empty card.
+    let mut state = test_state();
+    state.identity = None;
+
+    let (status, body) = console_identity(&state).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let report: Value = serde_json::from_str(&body).expect("json");
+    // Present and null, never absent: a client that defaults cannot tell a missing key from
+    // a value, and `fingerprint: null` is the claim "there is none".
+    assert!(report.get("fingerprint").is_some(), "the key is present and null, not absent: {body}");
+    assert_eq!(report["fingerprint"], Value::Null, "{body}");
+    assert!(report.get("publicKey").is_some(), "the key is present and null, not absent: {body}");
+    assert_eq!(report["publicKey"], Value::Null, "{body}");
+    assert_eq!(report["reason"], "this daemon has no federation identity", "{body}");
+    // A missing identity is not a missing listener, and the two must not be conflated.
+    assert_eq!(report["address"], federation_addr(), "{body}");
+}
+
+#[tokio::test]
+async fn a_disabled_federation_reports_restart_required() {
+    // Runtime bind/unbind is not implemented, so turning the switch off while the listener
+    // runs is a disagreement the daemon reports instead of pretending the switch took.
+    let state = test_state();
+    state.federation_listening.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (status, _) = call(
+        &local_router(state.clone()),
+        put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({ "federationEnabled": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = console_identity(&state).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let report: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(report["listening"], true, "the listener is still bound: {body}");
+    assert_eq!(
+        report["restartRequired"], true,
+        "a switch that is off while the listener runs needs a restart: {body}"
+    );
+
+    // Nothing bound: the same setting is already in effect, so `restartRequired` is about
+    // the disagreement and not about the setting existing.
+    state.federation_listening.store(false, std::sync::atomic::Ordering::Relaxed);
+    let (_, body) = console_identity(&state).await;
+    let report: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(report["listening"], false, "{body}");
+    assert_eq!(report["restartRequired"], false, "{body}");
+}
+
+#[tokio::test]
+async fn the_default_level_refuses_anything_but_read_or_write() {
+    let state = test_state();
+    let router = local_router(state.clone());
+    for refused in ["admin", "", "wRite"] {
+        let (status, body) = call(
+            &router,
+            put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({ "federationDefaultLevel": refused })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused:?} must be refused: {body}");
+        assert!(
+            body.contains("\"read\"") && body.contains("\"write\""),
+            "the refusal names both accepted values: {body}"
+        );
+        // A refused write leaves the stored value alone: a 400 that half-applied would be a
+        // level nobody chose.
+        assert_eq!(
+            state.settings.read().await.federation_default_level,
+            "read",
+            "a refused value must not be stored: {body}"
+        );
+    }
+    for accepted in ["read", "write"] {
+        let (status, body) = call(
+            &router,
+            put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({ "federationDefaultLevel": accepted })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{accepted} must be accepted: {body}");
+        let reply: Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(
+            reply["settings"]["federationDefaultLevel"], accepted,
+            "the value is stored exactly as typed: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn changing_the_default_level_does_not_touch_a_registered_peer() {
+    // A default that rewrites existing rows is a silent permission change: a peer granted
+    // `write` would lose it the moment an operator said what new peers get.
+    let console = test_state();
+    let peer = test_state();
+    let fingerprint = register_peer_at_level(&console, &peer, "write", None);
+    let router = local_router(console.clone());
+
+    let (status, _) = call(
+        &router,
+        put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({ "federationDefaultLevel": "read" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        console.settings.read().await.federation_default_level, "read",
+        "the default itself must change"
+    );
+
+    let (status, body) = call(&router, get("/api/federation/peers", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let report: Value = serde_json::from_str(&body).expect("json");
+    let row = &report["peers"][0];
+    assert_eq!(row["fingerprint"], fingerprint.as_str(), "{body}");
+    assert_eq!(row["level"], "write", "the default rewrote a registered peer's grant: {body}");
+}
+
+#[test]
+fn settings_always_serialise_both_federation_fields() {
+    // An omitted key and a default value are indistinguishable to a client that defaults, so
+    // omitting one paints a switch "off" that nobody turned off.
+    let settings = serde_json::to_value(Settings::default()).expect("json");
+    assert!(
+        settings.get("federationEnabled").is_some(),
+        "the key must be present, not merely defaulted: {settings}"
+    );
+    assert_eq!(settings["federationEnabled"], json!(true), "{settings}");
+    assert!(
+        settings.get("federationDefaultLevel").is_some(),
+        "the key must be present, not merely defaulted: {settings}"
+    );
+    assert_eq!(settings["federationDefaultLevel"], json!("read"), "{settings}");
+}
+
+#[test]
+fn a_state_file_written_before_these_settings_still_loads() {
+    // Every daemon in the field has a state.json without the federation keys. They are
+    // defaulted, not required: a hard failure here drops the whole file on the floor,
+    // `load` falls back to `Persisted::default()`, and every setting the operator chose is
+    // gone with one warning in a log nobody is reading.
+    let legacy = json!({
+        "settings": {
+            "publicUrl": "https://casa.example",
+            "pairingTtlMinutes": 12,
+            "maxUploadMb": 42,
+            "allowedUploadTypes": ["image/*"],
+            "bridgeEnabled": false,
+            "tailcatEnabled": false,
+            "tailcatAddress": "",
+            "tailcatPort": 0,
+            "deviceBind": "",
+            "pairingHttps": false,
+            "tlsSelfSigned": false
+        },
+        "devices": []
+    });
+    let persisted: config::Persisted = serde_json::from_value(legacy).expect("an older state file must still parse");
+    assert_eq!(persisted.settings.max_upload_mb, 42, "the stored value must survive");
+    assert!(!persisted.settings.bridge_enabled, "the stored value must survive");
+    assert!(persisted.settings.federation_enabled, "absent means the default, which is on");
+    assert_eq!(persisted.settings.federation_default_level, "read", "absent means the narrow default");
 }
