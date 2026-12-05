@@ -273,6 +273,12 @@ struct AppState {
     /// this is who we are. It is what `whoami` reports, and the one value a caller can
     /// compare to tell which machine answered.
     identity: Option<Arc<federation_identity::Identity>>,
+    /// What has been measured about each peer, by fingerprint, for the console to read.
+    ///
+    /// In memory and empty on start, deliberately. A state is a fact about a moment, and one
+    /// from yesterday read as today is the whole failure this design avoids; a daemon that
+    /// just started has measured nothing, and saying so is the honest answer.
+    measurements: Arc<Mutex<HashMap<String, Measurement>>>,
 }
 
 impl AppState {
@@ -321,6 +327,7 @@ impl AppState {
             data_dir,
             replay: Arc::new(federation_auth::ReplayCache::new()),
             identity,
+            measurements: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -783,6 +790,45 @@ async fn federation_whoami(
 /// that a list of unreachable peers does not hold the response open.
 const FEDERATION_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// Why a peer cannot be measured at all, on either surface.
+///
+/// A fact about the registry, not a failed measurement: it is reported with a reason and no
+/// state. `offline` would name a cause nobody observed, because nothing was asked.
+const NO_ENDPOINT_REASON: &str =
+    "no endpoint recorded for this peer, or this daemon has no identity";
+
+/// Why a peer has no state yet: nobody asked. It is not `offline`.
+const NOT_MEASURED_REASON: &str = "not measured yet";
+
+/// One measurement of one peer, kept so a list can be drawn without asking again.
+#[derive(Clone, Debug)]
+struct Measurement {
+    state: federation_states::PeerState,
+    version: Option<String>,
+    /// The fingerprint the peer actually answered with, beside the one that was registered.
+    ///
+    /// One name in Rust and the same name in JSON, and the same one the signed
+    /// `/federation/peers` reports. Two spellings for one value is a second writer: the day
+    /// somebody compares the wrong one, the pair that `identity-mismatch` exists to show
+    /// reads as agreement.
+    seen_fingerprint: Option<String>,
+    /// ISO-8601 UTC, when it was measured. Stamped here and never persisted.
+    measured_at: String,
+}
+
+/// A registry that cannot be read is not an empty one.
+///
+/// Reporting zero peers would say "nobody is registered", which is a different and
+/// reassuring claim about a machine that may well have peers it cannot list.
+fn peer_registry_unreadable(error: &str) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    (
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+        axum::Json(serde_json::json!({ "error": format!("peer registry unreadable: {error}") })),
+    )
+        .into_response()
+}
+
 /// The state of every peer in the registry, measured now.
 ///
 /// Nothing here is cached and nothing is inferred from `last_seen`: a state is a
@@ -804,15 +850,7 @@ async fn federation_peers(
 
     let peers = match peers::list_peers(&state.data_dir.join("peers")) {
         Ok(peers) => peers,
-        // A registry that cannot be read is not an empty one. Reporting zero peers would
-        // say "nobody is registered", which is a different and reassuring claim.
-        Err(error) => {
-            return (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                axum::Json(serde_json::json!({ "error": format!("peer registry unreadable: {error}") })),
-            )
-                .into_response()
-        }
+        Err(error) => return peer_registry_unreadable(&error),
     };
 
     let identity = state.identity.clone();
@@ -850,7 +888,7 @@ async fn federation_peers(
                 None,
                 None,
                 None,
-                Some("no endpoint recorded for this peer, or this daemon has no identity"),
+                Some(NO_ENDPOINT_REASON),
             ),
         };
 
@@ -938,6 +976,175 @@ fn measure_peer(
     }
 }
 
+/// One peer as the console reads it.
+///
+/// The measurement is handed in rather than looked up, so the caller decides which one
+/// applies: the list joins the cache by fingerprint, and a measure answers with the one it
+/// just took.
+fn peer_report(
+    peer: &peers::Peer,
+    measurement: Option<&Measurement>,
+    unmeasured_reason: &str,
+) -> serde_json::Value {
+    let (state, hint, reachable, version, seen_fingerprint, measured_at, reason) = match measurement
+    {
+        Some(measurement) => (
+            Some(measurement.state.code()),
+            Some(measurement.state.hint()),
+            Some(measurement.state.is_reachable()),
+            measurement.version.clone(),
+            measurement.seen_fingerprint.clone(),
+            Some(measurement.measured_at.as_str()),
+            None,
+        ),
+        // `null` and not `unknown`: nobody asked, so there is no state, and a code would read
+        // as an answer to a question that was never put. The reason says which question is
+        // open -- "not measured yet" or "there is nowhere to ask".
+        None => (None, None, None, None, None, None, Some(unmeasured_reason)),
+    };
+
+    serde_json::json!({
+        "fingerprint": peer.fingerprint,
+        "label": peer.meta.label,
+        "level": peer.meta.level,
+        "last_seen": peer.meta.last_seen,
+        "state": state,
+        "hint": hint,
+        "reachable": reachable,
+        "version": version,
+        "seen_fingerprint": seen_fingerprint,
+        "measured_at": measured_at,
+        "reason": reason,
+    })
+}
+
+/// ISO-8601 UTC, to the second.
+///
+/// Seconds and not nanoseconds: the value exists to say how old a measurement is, and
+/// sub-second precision on a probe whose deadline is three seconds is noise.
+fn measured_at_now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// The fingerprint out of the measure route's tail, or `None` when it is not one.
+///
+/// Validated as a whole tail and not as a router path segment, because that is what arrives:
+/// `../../etc` is a traversal spelling, and a segment extractor would only ever see it
+/// already chopped up or normalised. Refusing it by shape -- before the registry is read and
+/// before any path is built -- means it never becomes one.
+fn measured_fingerprint(tail: &str) -> Option<&str> {
+    let fingerprint = tail.strip_suffix("/measure")?;
+    let is_lowercase_hex = fingerprint
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    (fingerprint.len() == 64 && is_lowercase_hex).then_some(fingerprint)
+}
+
+/// Every peer in the registry, beside whatever was last measured -- and no network.
+///
+/// The split from the signed `/federation/peers` is the point of this route. That one
+/// measures while it lists, so one slow or offline peer holds the whole answer open for
+/// `FEDERATION_PROBE_TIMEOUT`, and it asks the caller to sign a federated request to draw a
+/// console screen. This one reads the cache and asks nobody anything.
+///
+/// A peer that was never measured is reported with `state: null` and `reason: "not measured
+/// yet"`, never as `offline`: nobody asked, and `offline` is a measurement that says the peer
+/// did not answer.
+async fn api_federation_peers(
+    axum::extract::State(state): axum::extract::State<AppState>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    let registry = match peers::list_peers(&state.data_dir.join("peers")) {
+        Ok(registry) => registry,
+        Err(error) => return peer_registry_unreadable(&error),
+    };
+
+    let measurements = state.measurements.lock().await;
+    let reports: Vec<serde_json::Value> = registry
+        .iter()
+        .map(|peer| peer_report(peer, measurements.get(&peer.fingerprint), NOT_MEASURED_REASON))
+        .collect();
+    axum::Json(serde_json::json!({ "peers": reports })).into_response()
+}
+
+/// Measure one peer, on request, and keep the answer.
+///
+/// The only console route that touches the network, and it names one peer: the operator asked
+/// for that one, so a slow peer costs one request rather than every list. It answers with
+/// that peer alone, in the same shape as one element of the list: the console updates one
+/// row, and answering with the whole registry would make it diff a list to find which row
+/// changed.
+async fn api_federation_measure(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    axum::extract::Path(tail): axum::extract::Path<String>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    let Some(fingerprint) = measured_fingerprint(&tail) else {
+        // Before any lookup: a 404 would tell a caller the request was well formed and the
+        // peer is missing, and it would make the registry answer a question about a path
+        // nobody validated.
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({
+                "error": "a fingerprint is 64 lowercase hex characters, followed by /measure"
+            })),
+        )
+            .into_response();
+    };
+
+    let registry = match peers::list_peers(&state.data_dir.join("peers")) {
+        Ok(registry) => registry,
+        Err(error) => return peer_registry_unreadable(&error),
+    };
+    let Some(peer) = registry.into_iter().find(|peer| peer.fingerprint == fingerprint) else {
+        return (
+            axum::http::StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({ "error": "no peer with that fingerprint is registered" })),
+        )
+            .into_response();
+    };
+
+    let measurement = match (state.identity.clone(), peer.meta.endpoint.clone()) {
+        (Some(identity), Some(endpoint)) => {
+            let expected = peer.fingerprint.clone();
+            match tokio::task::spawn_blocking(move || measure_peer(&endpoint, &expected, &identity))
+                .await
+            {
+                Ok(measured) => Some(Measurement {
+                    state: measured.state,
+                    version: measured.version,
+                    // `measure_peer` names its own return; the stored fact keeps the name
+                    // both surfaces report, so nothing has to be re-read as it is written.
+                    seen_fingerprint: measured.seen,
+                    measured_at: measured_at_now(),
+                }),
+                // A measurement that did not complete is not a state: reporting one would
+                // invent the answer this whole route exists to keep honest.
+                Err(error) => {
+                    eprintln!("gentle-companion-server: measuring a peer did not finish ({error})");
+                    return (
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        axum::Json(serde_json::json!({ "error": "the measurement did not complete" })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+        // Nothing was asked, so nothing is stored and no state is invented. This is a fact
+        // about the registry, answered with the same reason the federation route gives.
+        _ => None,
+    };
+
+    let Some(measurement) = measurement else {
+        return axum::Json(peer_report(&peer, None, NO_ENDPOINT_REASON)).into_response();
+    };
+
+    state.measurements.lock().await.insert(peer.fingerprint.clone(), measurement.clone());
+    axum::Json(peer_report(&peer, Some(&measurement), NOT_MEASURED_REASON)).into_response()
+}
+
 /// One refusal shape for every cause. The cause is logged, never returned: a caller who
 /// is not a peer learns that it was refused, not which field it got wrong.
 fn refused_federation_request(error: &federation_auth::AuthError) -> axum::response::Response {
@@ -984,6 +1191,14 @@ fn local_router(state: AppState) -> Router {
         .route("/api/devices/{device_id}", delete(revoke_device))
         .route("/api/devices/{device_id}/disconnect", post(disconnect_device))
         .route("/api/settings", get(get_settings).put(put_settings))
+        // The console's own view of the federation registry: it lists without measuring and
+        // measures one peer on request. The signed `/federation/peers` on the federation
+        // listener stays the way peers are introduced; this is the way an operator looks.
+        .route("/api/federation/peers", get(api_federation_peers))
+        // The tail is taken whole, not as one segment, because `../../etc` is a traversal
+        // spelling the router would otherwise refuse at match time with a 405 that names
+        // nothing. Taken whole it reaches the handler and is refused by its shape.
+        .route("/api/federation/peers/{*tail}", post(api_federation_measure))
         .route("/api/shutdown", post(shutdown_daemon))
         .route("/ws/browser", get(browser_ws))
         .route("/ws/bridge/{session_id}", get(bridge_ws))

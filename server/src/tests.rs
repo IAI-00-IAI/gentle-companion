@@ -1522,6 +1522,15 @@ async fn a_dead_peer_does_not_change_the_answer_for_a_live_one() {
 /// Both keys are required even though direct probing uses neither: `list_peers` validates
 /// the whole record, and a half-written peer is not a peer.
 fn register_peer(registrar: &AppState, peer: &AppState, endpoint: &str) -> String {
+    register_peer_maybe(registrar, peer, Some(endpoint))
+}
+
+/// The same registration, or one with no endpoint at all.
+///
+/// A peer with no endpoint is in the registry and cannot be asked anything, which is a
+/// different thing from a peer that was asked and did not answer: one has no state because
+/// nobody asked, the other has one because something was measured.
+fn register_peer_maybe(registrar: &AppState, peer: &AppState, endpoint: Option<&str>) -> String {
     let identity = peer.identity.clone().expect("the peer has an identity");
     let fingerprint = identity.fingerprint();
     let dir = registrar.data_dir.join("peers").join(&fingerprint);
@@ -1623,6 +1632,253 @@ async fn two_nodes_measure_each_other_and_each_names_its_own_identity() {
         peers[0]["state"], "ready",
         "A answers with A's key, so B measures A as paired: {report_body}"
     );
+}
+
+// ---- console federation: listing is not measuring -----------------------------------
+//
+// The console cannot sign a federated request, and it must not wait three seconds per peer
+// to draw a screen. So the list reads a cache and never touches the network, and the one
+// route that measures names the peer it measures. The pair only works if the two are kept
+// apart: a "list" that measured would make the cache pointless, and a cache nobody filled
+// would leave every peer looking unknown.
+
+/// A router on an ephemeral port that the test can close again.
+///
+/// `serve` above is fire-and-forget, which is right for a listener that lives as long as the
+/// test. Here the moment it stops answering is the measurement: aborting the task drops the
+/// listener, so the port refuses connections from then on.
+struct Live {
+    address: SocketAddr,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Live {
+    async fn start(router: Router) -> Self {
+        let listener = loop {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("ephemeral port");
+            if !is_companion_port(listener.local_addr().expect("bound").port()) {
+                break listener;
+            }
+        };
+        let address = listener.local_addr().expect("bound address");
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        Self { address, task }
+    }
+
+    /// Runs when this returns, not merely when it is scheduled.
+    ///
+    /// Awaiting the handle is what makes it deterministic: an abort that is only requested
+    /// leaves a window where the port still accepts, and a test that passes or fails by that
+    /// window measures the scheduler instead of the route.
+    async fn stop(self) {
+        self.task.abort();
+        let _ = self.task.await;
+    }
+}
+
+/// The list must not measure.
+///
+/// The peer is registered with an endpoint that refuses connections, which the ladder reads as
+/// `offline`. A list that measured would say exactly that word. The deadline is asserted too:
+/// a refused port fails fast, so speed alone could not catch a list that measured, but a slow
+/// or black-holed peer would hold the screen at `FEDERATION_PROBE_TIMEOUT` per peer and this
+/// is where that budget is written down.
+#[tokio::test]
+async fn the_console_lists_peers_without_measuring_them() {
+    use std::time::Instant;
+
+    let console = test_state();
+    let peer = test_state();
+    // Bound a moment ago and released: connecting to it is refused, so nothing waits on a
+    // three-second deadline and the only thing the assertions can catch is the state.
+    let dead = refused_address().await;
+    let fingerprint = register_peer(&console, &peer, &format!("http://{dead}"));
+    let router = local_router(console.clone());
+
+    let started = Instant::now();
+    let (status, body) = call(&router, get("/api/federation/peers", Some(CONSOLE_ORIGIN), None)).await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "listing took {elapsed:?}: it measured instead of reading the cache"
+    );
+    let report: Value = serde_json::from_str(&body).expect("json");
+    let peers = report["peers"].as_array().expect("a list of peers");
+    assert_eq!(peers.len(), 1, "{body}");
+    assert_eq!(peers[0]["fingerprint"], fingerprint.as_str(), "{body}");
+    assert_eq!(peers[0]["label"], "peer", "{body}");
+    assert_eq!(peers[0]["level"], "read", "{body}");
+    assert_eq!(
+        peers[0]["state"],
+        Value::Null,
+        "nothing was measured, so there is no state to report: {body}"
+    );
+    assert_ne!(
+        peers[0]["state"], "offline",
+        "nothing was asked, so nothing may be called offline: {body}"
+    );
+    assert_eq!(peers[0]["measured_at"], Value::Null, "{body}");
+    assert_eq!(peers[0]["reason"], "not measured yet", "{body}");
+    let _ = fs::remove_dir_all(&console.temp_root).await;
+}
+
+/// Measuring names one peer and keeps the answer; the list then reads it.
+///
+/// The second half is proved by closing the listener between the two calls. If the list
+/// measured, the peer that just answered would read as unreachable and the state would
+/// change; a list that reports the same state is reading a stored fact.
+#[tokio::test]
+async fn measuring_one_peer_stores_its_state() {
+    let console = test_state();
+    let peer = test_state();
+    let live = Live::start(federation_router(peer.clone())).await;
+    let endpoint = format!("http://{}", live.address);
+    let fingerprint = register_peer(&console, &peer, &endpoint);
+    // Cross-registered, as two nodes are in practice: the peer has to know the console's key
+    // to verify the signature, and a peer that does not know us measures as `unpaired`.
+    register_peer(&peer, &console, &endpoint);
+    let router = local_router(console.clone());
+
+    let measure = format!("/api/federation/peers/{fingerprint}/measure");
+    let (status, body) = call(&router, post_json(&measure, Some(CONSOLE_ORIGIN), json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "the measurement failed: {body}");
+    let measured: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(measured["fingerprint"], fingerprint.as_str(), "{body}");
+    assert_eq!(
+        measured["state"], "ready",
+        "the peer answered, accepted us and named itself: {body}"
+    );
+    assert_eq!(measured["reachable"], true, "{body}");
+    assert_eq!(measured["seen_fingerprint"], fingerprint.as_str(), "{body}");
+    assert!(
+        measured["version"].as_str().is_some_and(|version| !version.is_empty()),
+        "a peer that answered reports its version: {body}"
+    );
+    let measured_at = measured["measured_at"].as_str().expect("a measurement is stamped");
+    assert!(
+        measured_at.ends_with('Z') && measured_at.contains('T') && measured_at.len() == 20,
+        "measured_at must be ISO-8601 UTC: {measured_at}"
+    );
+    assert_eq!(measured["reason"], Value::Null, "{body}");
+
+    live.stop().await;
+
+    let (status, body) = call(&router, get("/api/federation/peers", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let report: Value = serde_json::from_str(&body).expect("json");
+    let row = &report["peers"][0];
+    assert_eq!(
+        row["state"], "ready",
+        "the list re-measured a peer whose listener is gone instead of reading the cache: {body}"
+    );
+    assert_eq!(
+        row["measured_at"],
+        measured_at,
+        "the list must report the stamp of the measurement it read: {body}"
+    );
+    assert_eq!(row["seen_fingerprint"], fingerprint.as_str(), "{body}");
+    let _ = fs::remove_dir_all(&console.temp_root).await;
+}
+
+/// A tail that is not a fingerprint is refused by its shape, before anything is looked up.
+///
+/// `../../etc` is what a traversal looks like in a path segment, and a short or uppercased
+/// string is what a typo or a copy-paste looks like. Both must be a 400: a 404 would say the
+/// request was well formed and the peer is missing, which is a different and misleading
+/// claim, and looking it up first would make the registry answer a question about a path
+/// nobody validated.
+#[tokio::test]
+async fn a_fingerprint_that_is_not_hex_is_refused() {
+    let console = test_state();
+    let peer = test_state();
+    let live = Live::start(federation_router(peer.clone())).await;
+    let fingerprint = register_peer(&console, &peer, &format!("http://{}", live.address));
+    let router = local_router(console.clone());
+
+    let uppercase = fingerprint.to_ascii_uppercase();
+    let malformed = [
+        "/api/federation/peers/../../etc/measure".to_string(),
+        "/api/federation/peers/abc/measure".to_string(),
+        format!("/api/federation/peers/{uppercase}/measure"),
+    ];
+    for path in &malformed {
+        let (status, body) = call(&router, post_json(path, Some(CONSOLE_ORIGIN), json!({}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path} is not a fingerprint: {body}");
+        // A refusal by shape never consults the registry, so it cannot report that nobody
+        // registered it: that answer is reserved for a fingerprint that really is one.
+        assert!(
+            !body.contains("registered"),
+            "{path} was looked up instead of refused by its shape: {body}"
+        );
+    }
+
+    // The same shape of request, well formed and naming nobody: that one is a 404, and the
+    // pair is what shows the check is the shape and not "whatever is absent is a 400".
+    let absent = "a".repeat(64);
+    let (status, body) = call(
+        &router,
+        post_json(&format!("/api/federation/peers/{absent}/measure"), Some(CONSOLE_ORIGIN), json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "a fingerprint nobody registered: {body}");
+
+    // Nothing above measured the registered peer, so the list still knows nothing about it.
+    let (_, body) = call(&router, get("/api/federation/peers", Some(CONSOLE_ORIGIN), None)).await;
+    let report: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(
+        report["peers"][0]["state"],
+        Value::Null,
+        "a refused request measured a peer anyway: {body}"
+    );
+    let _ = fs::remove_dir_all(&console.temp_root).await;
+}
+
+/// A peer nobody asked about has no state, and no cause either.
+///
+/// This is the distinction the whole design rests on: `unknown` is "nobody asked", and it
+/// must not be spelled `offline`, which is a measurement that says the peer did not answer.
+/// Asking is a fact about the registry too -- a peer with no endpoint cannot be measured, and
+/// that is reported as why, not as a failure.
+#[tokio::test]
+async fn an_unmeasured_peer_is_unknown_not_offline() {
+    let console = test_state();
+    let peer = test_state();
+    let fingerprint = register_peer_maybe(&console, &peer, None);
+    let router = local_router(console.clone());
+
+    let (status, body) = call(&router, get("/api/federation/peers", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let report: Value = serde_json::from_str(&body).expect("json");
+    let row = &report["peers"][0];
+    assert_eq!(row["fingerprint"], fingerprint.as_str(), "{body}");
+    for field in ["state", "hint", "reachable", "version", "seen_fingerprint", "measured_at"] {
+        assert_eq!(row[field], Value::Null, "{field} must be absent, not guessed: {body}");
+    }
+    assert_eq!(row["reason"], "not measured yet", "{body}");
+    assert_ne!(
+        row["state"], "offline",
+        "nobody asked, so nothing may be reported offline: {body}"
+    );
+
+    // Asking anyway is not an error. There is no address to ask, which is why there is no
+    // state, and naming `offline` would give the operator a cause nobody measured.
+    let (status, body) = call(
+        &router,
+        post_json(&format!("/api/federation/peers/{fingerprint}/measure"), Some(CONSOLE_ORIGIN), json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "a peer that cannot be asked is not a failure: {body}");
+    let measured: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(measured["state"], Value::Null, "{body}");
+    assert_eq!(
+        measured["reason"], "no endpoint recorded for this peer, or this daemon has no identity",
+        "the reason is the same one the federation route gives: {body}"
+    );
+    let _ = fs::remove_dir_all(&console.temp_root).await;
 }
 
 // ---- two real processes ------------------------------------------------------------
