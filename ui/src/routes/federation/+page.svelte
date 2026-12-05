@@ -3,6 +3,7 @@
   import PageHero from '#lib/PageHero.svelte';
   import Icon from '#lib/Icon.svelte';
   import FederationPanel from '#lib/FederationPanel.svelte';
+  import FederationPeerForm from '#lib/FederationPeerForm.svelte';
   import clayIcon from '../../assets/clay/chat-bubble.webp';
   import { ApiError, companion } from '#lib/companion.svelte.ts';
   import { relativeTime } from '#lib/format.ts';
@@ -43,15 +44,32 @@
   // machine's own identity has to be one press away from the peer that needs it.
   let panelOpen = $state(false);
 
+  // The enrolment form. Same convention as the settings panel: this page owns the open
+  // flag, the form owns its own dialog, and the trigger gets focus back when it closes.
+  let formOpen = $state(false);
+
   // One entry per peer being measured right now, keyed by fingerprint. Per row and not a
   // single flag: measuring one peer must leave every other row usable, since each
   // measurement is its own request and its own outcome (spec S12).
   let measuring = $state<Record<string, boolean>>({});
 
+  // The same shape for the other per-row request: a removal in flight disables that row and
+  // no other, exactly like measuring.
+  let removing = $state<Record<string, boolean>>({});
+
+  // Rows asking "really remove this one?". Removal is destructive and irreversible -- the
+  // peer can only come back by being registered again -- so it is confirmed, and the
+  // confirmation names the peer by label instead of asking about "this row" (spec S28).
+  let confirming = $state<Record<string, boolean>>({});
+
   // The backend's refusal for one row, keyed the same way. Kept apart from the page-level
-  // `error` above on purpose: a refused measurement says nothing about the list, which is
-  // still loaded and still useful.
-  let refusals = $state<Record<string, { status: number; message: string }>>({});
+  // `error` above on purpose: a refused request says nothing about the list, which is
+  // still loaded and still useful. `action` says which request was refused, because the
+  // same row can carry a refusal about measuring or about removing and the reader has to
+  // know which one the sentence answers.
+  let refusals = $state<
+    Record<string, { status: number; message: string; action: 'measure' | 'remove' }>
+  >({});
 
   // All the grouping rules live in `federation-peers.ts` and are covered by its tests.
   // The page reads them; it never re-derives a group or a state word on its own.
@@ -70,6 +88,8 @@
       // Per-row state belongs to the rows that were just replaced: a 404 kept across a
       // reload would point at a peer the registry has already dropped.
       measuring = {};
+      removing = {};
+      confirming = {};
       refusals = {};
     } catch (cause) {
       error = errorMessage(cause);
@@ -88,8 +108,20 @@
     return measuring[fingerprint] === true;
   }
 
-  /** This row's refusal, or `null` when its last measurement was not refused. */
-  function refusalOf(fingerprint: string): { status: number; message: string } | null {
+  /** True while this row's removal request is in flight; every other row stays usable. */
+  function isRemoving(fingerprint: string): boolean {
+    return removing[fingerprint] === true;
+  }
+
+  /** True while this row is asking for confirmation before deleting anything. */
+  function isConfirming(fingerprint: string): boolean {
+    return confirming[fingerprint] === true;
+  }
+
+  /** This row's refusal, or `null` when its last request was not refused. */
+  function refusalOf(
+    fingerprint: string
+  ): { status: number; message: string; action: 'measure' | 'remove' } | null {
     return refusals[fingerprint] ?? null;
   }
 
@@ -137,10 +169,66 @@
       // the backend told us about it, and the refusal is added beside it, per row.
       refusals[fingerprint] = {
         status: cause instanceof ApiError ? cause.status : 0,
-        message: backendText(errorMessage(cause))
+        message: backendText(errorMessage(cause)),
+        action: 'measure'
       };
     } finally {
       delete measuring[fingerprint];
+    }
+  }
+
+  /**
+   * A peer the form just registered.
+   *
+   * The 201 body is the peer in the same shape as one row of the list, so it is appended
+   * instead of re-reading the registry: the counters and the active filter are `$derived`
+   * from `peers`, so both follow this one assignment on their own (spec S28). Nothing else
+   * has to be told the list changed.
+   */
+  function addPeer(peer: Peer) {
+    peers = [...peers, peer];
+  }
+
+  /** Ask before deleting anything: the confirmation names the peer (spec S28). */
+  function askRemoval(peer: Peer) {
+    confirming[peer.fingerprint] = true;
+  }
+
+  /** Dismiss the confirmation. Nothing was sent, so nothing about the peer changed. */
+  function cancelRemoval(fingerprint: string) {
+    delete confirming[fingerprint];
+  }
+
+  /**
+   * Remove one peer, after the confirmation that named it.
+   *
+   * A 204 means the registry no longer has it, so the row is dropped from `peers` and the
+   * counters and filter follow from the list (spec S28). A refusal is added beside the row
+   * and never replaces it: a 404 says the registry does not have this peer at all, which is
+   * not something a retry can fix, so that notice offers the reload that will drop the row.
+   */
+  async function remove(peer: Peer) {
+    const fingerprint = peer.fingerprint;
+    if (isRemoving(fingerprint)) return;
+    removing[fingerprint] = true;
+    delete refusals[fingerprint];
+    try {
+      await companion.request<void>(
+        '/api/federation/peers/' + encodeURIComponent(fingerprint),
+        { method: 'DELETE' }
+      );
+      peers = peers.filter((current) => current.fingerprint !== fingerprint);
+    } catch (cause) {
+      refusals[fingerprint] = {
+        status: cause instanceof ApiError ? cause.status : 0,
+        message: backendText(errorMessage(cause)),
+        action: 'remove'
+      };
+    } finally {
+      // The confirmation goes when the answer arrives, whichever answer it is: it asked a
+      // question that has now been answered, and after a 204 the row it named is gone.
+      delete removing[fingerprint];
+      delete confirming[fingerprint];
     }
   }
 
@@ -161,17 +249,30 @@
 
 <div class="page">
   <PageHero icon={clayIcon} eyebrow={t('federation.eyebrow')} title={t('federation.title')} subtitle={t('federation.subtitle')}>
-    <button
-      class="btn-bento primary settings-trigger"
-      type="button"
-      aria-haspopup="dialog"
-      onclick={() => (panelOpen = true)}
-    ><Icon name="settings" />{t('federation.panel.open')}</button>
+    <div class="hero-actions">
+      <button
+        class="btn-bento peer-add"
+        type="button"
+        aria-haspopup="dialog"
+        onclick={() => (formOpen = true)}
+      ><Icon name="plus" />{t('federation.peer.add')}</button>
+      <button
+        class="btn-bento primary settings-trigger"
+        type="button"
+        aria-haspopup="dialog"
+        onclick={() => (panelOpen = true)}
+      ><Icon name="settings" />{t('federation.panel.open')}</button>
+    </div>
   </PageHero>
 
   <!-- Mounted by this page and nowhere else: the panel is part of the Federation tab. It
        opens its own modal dialog and returns focus to the button above when it closes. -->
   <FederationPanel bind:open={panelOpen} />
+
+  <!-- Same rule for the enrolment form: its dialog is modal, Escape closes it, and focus
+       comes back to the "Add peer" button that opened it. On 201 the page only has to
+       append the peer it returns. -->
+  <FederationPeerForm bind:open={formOpen} onadded={addPeer} />
 
   {#if error}
     <div class="card empty" role="alert">
@@ -256,6 +357,8 @@
             {@const stateKey = stateLabelKey(peer)}
             {@const measured = measuredAtMs(peer)}
             {@const pending = isMeasuring(peer.fingerprint)}
+            {@const removalPending = isRemoving(peer.fingerprint)}
+            {@const confirmingRemoval = isConfirming(peer.fingerprint)}
             {@const refusal = refusalOf(peer.fingerprint)}
             <li class="peer">
               <div class="peer-head">
@@ -288,14 +391,16 @@
                 </p>
               </div>
 
-              <!-- Every row carries the same control, not only the broken-looking ones:
-                   a `ready` peer goes stale, and a `blocked` one is worth re-checking after
-                   the other side changes something. One place, everywhere, so nobody has
-                   to guess where the action lives. -->
+              <!-- Every row carries the same controls, not only the broken-looking ones:
+                   a `ready` peer goes stale, a `blocked` one is worth re-checking after
+                   the other side changes something, and a peer that is no longer wanted
+                   has to be removable from here rather than by editing the data
+                   directory (spec S28). One place, everywhere, so nobody has to guess
+                   where an action lives. -->
               <div class="peer-actions">
                 <button
                   class="btn measure"
-                  disabled={pending}
+                  disabled={pending || removalPending}
                   aria-busy={pending}
                   onclick={() => void measure(peer)}
                 >
@@ -304,15 +409,59 @@
                        whole list for one row's news. -->
                   {pending ? t('federation.measure.pending') : t('federation.measure')}
                 </button>
+                <!-- Destructive action, deliberately NOT coloured like a state: this page
+                     reserves colour for the level (spec S5), and a peer that can be
+                     removed is not a peer in trouble. The colour arrives only on the
+                     button that actually deletes. -->
+                <button
+                  class="btn remove"
+                  disabled={pending || removalPending}
+                  onclick={() => askRemoval(peer)}
+                ><Icon name="trash" size={14} />{t('federation.remove')}</button>
               </div>
+
+              {#if confirmingRemoval}
+                <!-- The confirmation names the peer by label. Native `confirm()` is not used:
+                     it cannot be styled, cannot be translated, and blocks the whole tab.
+                     It appears BELOW the row's actions instead of replacing them, so the
+                     button that has focus is never removed from the page under the
+                     keyboard. -->
+                <div
+                  class="confirm"
+                  role="group"
+                  aria-label={t('federation.remove.confirm.aria', { label: peer.label })}
+                >
+                  <span class="confirm-word">{t('federation.remove.confirm', { label: peer.label })}</span>
+                  <button
+                    class="btn btn-danger solid remove-confirm"
+                    disabled={removalPending}
+                    aria-busy={removalPending}
+                    onclick={() => void remove(peer)}
+                  >{removalPending ? t('federation.remove.pending') : t('federation.remove.confirm.yes')}</button>
+                  <button
+                    class="btn"
+                    disabled={removalPending}
+                    onclick={() => cancelRemoval(peer.fingerprint)}
+                  >{t('federation.remove.cancel')}</button>
+                </div>
+              {/if}
 
               {#if refusal !== null}
                 <!-- The backend's sentence, verbatim and scoped to this row: translated or
                      paraphrased it would drift from the text in the daemon's logs (spec
                      S8), and a generic "something went wrong" would throw away the one
-                     thing the reader can act on. -->
+                     thing the reader can act on. The word before it says WHICH request was
+                     refused and how to read the sentence; it never restates it. -->
                 <div class="note refusal" role="alert">
-                  {#if refusal.status === 400}
+                  {#if refusal.action === 'remove'}
+                    {#if refusal.status === 404}
+                      <span class="refusal-word">{t('federation.remove.missing')}</span>
+                    {:else if refusal.status === 400}
+                      <span class="refusal-word">{t('federation.remove.invalid')}</span>
+                    {:else}
+                      <span class="refusal-word">{t('federation.remove.refused')}</span>
+                    {/if}
+                  {:else if refusal.status === 400}
                     <span class="refusal-word">{t('federation.measure.invalid')}</span>
                   {:else if refusal.status === 404}
                     <!-- 404 is not a malformed row: the registry does not have this peer,
@@ -322,6 +471,12 @@
                     <span class="refusal-word">{t('federation.measure.missing')}</span>
                   {/if}
                   <code class="mono">{refusal.message}</code>
+                  {#if refusal.action === 'remove' && refusal.status === 404}
+                    <!-- The row the daemon says it does not have is still on screen, because
+                         the sentence has to be shown somewhere. Reloading is the one action
+                         that makes the list agree with the registry again. -->
+                    <button class="btn btn-sm" onclick={() => void load().catch(() => {})}>{t('federation.remove.missing.reload')}</button>
+                  {/if}
                 </div>
               {/if}
 
@@ -380,10 +535,11 @@
 </div>
 
 <style>
-  /* The trigger is the header's only control, so it has to be reachable with a thumb and
-     impossible to lose with the keyboard. 52px comes from .btn-bento, the focus ring is
-     explicit because the hero's background is not the page background. */
-  .settings-trigger:focus-visible {
+  /* The header's controls, so they have to be reachable with a thumb and impossible to lose
+     with the keyboard. 52px comes from .btn-bento, the focus ring is explicit because the
+     hero's background is not the page background. */
+  .settings-trigger:focus-visible,
+  .peer-add:focus-visible {
     outline: 3px solid var(--accent);
     outline-offset: 3px;
   }
@@ -564,23 +720,55 @@
     flex-wrap: wrap;
   }
 
-  /* A real button with a 44px hit area: the action has to be pressable on a phone with
-     a thumb, and it is the only control on the row. */
-  .measure {
+  /* Both row actions are real buttons with a 44px hit area: they have to be pressable on a
+     phone with a thumb, and measuring and removing are the two things a row offers. */
+  .measure,
+  .remove {
     min-height: 44px;
     min-width: 44px;
     padding: 0 16px;
   }
 
-  .measure:focus-visible {
+  .measure:focus-visible,
+  .remove:focus-visible,
+  .remove-confirm:focus-visible {
     outline: 3px solid var(--accent);
     outline-offset: 2px;
   }
 
   /* Busy, not inert for the rest of the page: the cursor says the wait belongs to this
      request while the button stays disabled for the duration. */
-  .measure[aria-busy='true'] {
+  .measure[aria-busy='true'],
+  .remove-confirm[aria-busy='true'] {
     cursor: progress;
+  }
+
+  /* The confirmation is inline, in the row it deletes, so the peer it names and the peer
+     whose data goes away are visibly the same row. */
+  .confirm {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 8px 10px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+  }
+
+  .confirm-word {
+    font-size: 0.82rem;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+  }
+
+  /* The header's two controls are one group, so they stay together instead of being spread
+     to opposite ends of the hero. */
+  .hero-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
   }
 
   /* A refusal is added beside the row and never replaces it. It keeps the note shape so

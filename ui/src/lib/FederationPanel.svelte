@@ -63,6 +63,15 @@
   /** The daemon's own refusal text, exactly as it arrived (spec S23). */
   let saveError = $state('');
 
+  /** The default level for peers registered from now on; `null` = not known (spec S21). */
+  let defaultLevel = $state<string | null>(null);
+  /** What the select shows. Only differs from `defaultLevel` while saving or after a refusal. */
+  let draftLevel = $state('read');
+  let savingLevel = $state(false);
+  let savedLevel = $state(false);
+  /** The daemon's own refusal text for the level, exactly as it arrived (spec S23). */
+  let levelError = $state('');
+
   /** Copy outcome, shown next to the values. Deliberately not a live region. */
   let copyNote = $state('');
   let fingerprintEl = $state<HTMLElement | null>(null);
@@ -106,6 +115,8 @@
     copyNote = '';
     saved = false;
     saveError = '';
+    savedLevel = false;
+    levelError = '';
     await Promise.all([loadIdentity(), loadSettings()]);
   }
 
@@ -138,16 +149,22 @@
   /** Take the daemon's answer as the truth, including "the field is not there". */
   function applySettings(next: Settings | null) {
     settings = next;
-    const value = (next as FederationSettings | null)?.federationEnabled;
+    const raw = next as FederationSettings | null;
+    const value = raw?.federationEnabled;
     enabled = typeof value === 'boolean' ? value : null;
     draftEnabled = enabled === true;
+    const level = raw?.federationDefaultLevel;
+    defaultLevel = typeof level === 'string' ? level : null;
+    draftLevel = defaultLevel === 'write' ? 'write' : 'read';
   }
 
   /**
-   * `federationDefaultLevel` is NOT rendered here: spec S19 keeps it off this panel because
-   * it has no consumer until peer registration exists, so a preference for it would be a
-   * question with no possible answer. It is echoed back unchanged on save so this panel
-   * cannot reset it, and it belongs on the registration screen when that screen exists.
+   * Save the switch.
+   *
+   * `federationDefaultLevel` travels unchanged on this path even though this panel now
+   * renders it: a save is about one control, and omitting the other field would let the
+   * daemon's default rewrite a stored choice from a screen that was not asked about it
+   * (spec S29).
    */
   async function saveEnabled() {
     if (settings === null || saving) return;
@@ -159,8 +176,8 @@
       const payload: FederationSettings = { ...settings };
       payload.federationEnabled = next;
       const level = (settings as FederationSettings).federationDefaultLevel;
-      // Carried through, never shown: omitting it would let the daemon's default rewrite a
-      // stored choice from a panel that does not even display it (spec S19).
+      // Carried through, never invented: this save is about the switch, so the level keeps
+      // whatever the daemon last confirmed (spec S29).
       if (typeof level === 'string') payload.federationDefaultLevel = level;
       // The project's own settings path, not a hand-rolled fetch: same route, same client,
       // same error shape as the settings page.
@@ -178,6 +195,42 @@
       draftEnabled = enabled === true;
     } finally {
       saving = false;
+    }
+  }
+
+  /**
+   * Save the default level for peers registered from now on.
+   *
+   * Rendered again because the setting finally has a consumer: the enrolment form offers
+   * "use the default", so this control answers a question that screen can actually ask.
+   * Spec S29 reverts the S19 omission, which existed only because nothing applied the value
+   * to a new peer. What it grants is narrow on purpose: peers registered after the save,
+   * never a peer that already exists. A default that rewrites rows is a silent permission
+   * change, so it is not offered as one.
+   */
+  async function saveLevel() {
+    if (settings === null || savingLevel) return;
+    const next = draftLevel;
+    savingLevel = true;
+    savedLevel = false;
+    levelError = '';
+    try {
+      const payload: FederationSettings = { ...settings };
+      payload.federationDefaultLevel = next;
+      // The same echo in the other direction: this save is about the level, so the switch
+      // travels as the daemon last confirmed it instead of being reset by a payload that
+      // omitted it.
+      if (enabled !== null) payload.federationEnabled = enabled;
+      const response = await companion.saveSettings(payload);
+      applySettings(response.settings ?? null);
+      savedLevel = true;
+    } catch (cause) {
+      // Plain text, verbatim (spec S23). Nothing was stored, so the select goes back to the
+      // value the daemon last confirmed.
+      levelError = errorMessage(cause);
+      draftLevel = defaultLevel === 'write' ? 'write' : 'read';
+    } finally {
+      savingLevel = false;
     }
   }
 
@@ -345,7 +398,7 @@
           <input
             type="checkbox"
             bind:checked={draftEnabled}
-            disabled={saving}
+            disabled={saving || savingLevel}
             aria-describedby={describedBy}
             onchange={() => void saveEnabled()}
           />
@@ -374,6 +427,51 @@
             <!-- Plain text, verbatim (spec S23). No JSON.parse: this body is not JSON, and a
                  parse would replace the sentence that says what to fix. -->
             <code class="mono backend">{saveError}</code>
+          </div>
+        {/if}
+
+        <!-- The default level is rendered again because it finally has a consumer: the
+             enrolment form's empty level means "use this", so this control changes an
+             answer some other screen is waiting for (spec S29 reverts S19). Both controls
+             are disabled while either save is in flight, so two writes cannot race and
+             leave one of the two fields describing a value nobody chose. -->
+        <h4 class="sub">{t('federation.panel.level.title')}</h4>
+        {#if defaultLevel === null}
+          <!-- An absent field is not `read`: nobody chose that value, and a select showing
+               `read` would state a default this console never read (spec S21). -->
+          <div class="blocked" role="alert">
+            <strong>{t('federation.panel.settings.error.title')}</strong>
+            <p>{t('federation.panel.level.absent.body')}</p>
+          </div>
+        {:else}
+          <div class="field">
+            <label for="federation-default-level">{t('federation.panel.level.label')}</label>
+            <select
+              id="federation-default-level"
+              class="input"
+              bind:value={draftLevel}
+              disabled={savingLevel || saving}
+              aria-describedby="federation-default-level-hint"
+              onchange={() => void saveLevel()}
+            >
+              <option value="read">{t('federation.level.read')}</option>
+              <option value="write">{t('federation.level.write')}</option>
+            </select>
+            <!-- What this does NOT do is as important as what it does: it applies to peers
+                 registered from now on and never rewrites the level of one that exists. -->
+            <p class="hint" id="federation-default-level-hint">{t('federation.panel.level.hint')}</p>
+            {#if savingLevel}
+              <p class="hint">{t('federation.panel.saving')}</p>
+            {:else if savedLevel}
+              <p class="hint">{t('federation.panel.saved')}</p>
+            {/if}
+            {#if levelError !== ''}
+              <div class="blocked" role="alert">
+                <strong>{t('federation.panel.level.error.title')}</strong>
+                <!-- Plain text, verbatim (spec S23): the same rule as the switch above. -->
+                <code class="mono backend">{levelError}</code>
+              </div>
+            {/if}
           </div>
         {/if}
       {/if}
@@ -414,6 +512,16 @@
   .block h3 {
     margin: 0;
     font-size: 0.95rem;
+  }
+
+  /* A second control inside the same block: the default level is part of "federation on
+     this daemon" but is not the same decision, so it is separated without pretending to be
+     its own card. */
+  .sub {
+    margin: 4px 0 0;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+    font-size: 0.88rem;
   }
 
   .value {
