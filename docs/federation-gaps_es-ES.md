@@ -65,13 +65,20 @@ Meter las dos cosas en una misma pantalla hace que confiar parezca una preferenc
 que ninguna de las dos es un interruptor que falte: cada una necesita su pantalla o su
 comando propios, y por eso el hueco 1 de abajo sigue siendo un hueco y no una casilla.
 
-**Y el interruptor `federationEnabled` de la v1 no apaga el listener.** Medido: la
-superficie de federación se enlaza incondicionalmente al arrancar (`main.rs:558-562`,
-sin ninguna condición alrededor de `TcpListener::bind`), y no existe `federation_enabled`
-en ningún sitio del árbol. Desenlazar en caliente no está implementado, así que el panel
-dirá «requiere reinicio» en vez de dar a entender que el interruptor cierra un puerto.
-Eso es una decisión de v1, no un defecto que se arregle luego con un flag: un interruptor
-que parece apagar un socket y no lo apaga es peor que no tener interruptor.
+**Y el interruptor `federationEnabled` no apaga el listener.** La superficie se enlaza
+incondicionalmente al arrancar (`main.rs:558-562`, sin condición alrededor de
+`TcpListener::bind`), y la propia configuración lo dice en el comentario del campo:
+apagarlo no desenlaza un listener ya enlazado (`config.rs:90-94`).
+
+La consola informa la discrepancia en vez de esconderla: `restartRequired` es
+`!enabled && listening` (`main.rs:1232`), así que un interruptor apagado mientras el
+puerto sigue contestando dice «requiere reinicio» y está diciendo la verdad. Un reinicio
+hace que el ajuste y el estado coincidan.
+
+*Corrección, registrada porque la afirmación anterior ya es falsa:* esta sección decía
+que `federation_enabled` no aparecía en ningún sitio del árbol. Eso estaba medido y era
+cierto cuando se escribió, y dejó de serlo cuando el interruptor llegó. El comportamiento
+del listener no cambió; el reporte sí.
 
 ---
 
@@ -173,6 +180,34 @@ tiene sitio previsto. El coste está escrito arriba: un peer que regenera su cla
 **Por qué va último.** El remedio del estado actual es el hueco 1 hecho dos veces:
 quitar la entrada vieja, añadir la nueva. La rotación es una comodidad encima de una
 herramienta que todavía no existe.
+
+---
+
+## Un hueco que no es de federación, y está aquí porque la escondió
+
+**Medido en el árbol:**
+
+```
+server/src/assets.rs:19-20   #[derive(RustEmbed)] #[folder = "web-dist/"]
+server/build.rs              no existe
+rerun-if-changed             sin coincidencias en server/ fuera de target/
+```
+
+`RustEmbed` embebe los assets al compilar y nada le dice a Cargo que reconstruya cuando
+cambia `web-dist/`. Así que `npm run ui:build` escribe un bundle nuevo y `cargo build` no
+hace nada: informa `Finished` sin recompilar, y el daemon sigue sirviendo los bytes que
+embebió la última vez que se reconstruyó el crate.
+
+**Lo que costó:** seis días de un daemon sirviendo una UI anterior al trabajo de
+federación, con la página cargando y sin ningún error en ningún sitio. Un 200 con una
+single-page app es indistinguible de un 200 con la página que acabás de construir.
+
+**Remedio provisional, medido:** `touch server/src/assets.rs && cargo build` fuerza la
+reconstrucción del crate y vuelve a embeber la carpeta.
+
+**El arreglo no está escrito:** un `build.rs` que emita
+`cargo:rerun-if-changed=web-dist` lo cerraría. Mientras tanto el remedio es algo que una
+persona tiene que recordar, que es la forma de todos los demás huecos de este documento.
 
 ---
 

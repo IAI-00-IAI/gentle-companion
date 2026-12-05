@@ -64,13 +64,20 @@ in one screen makes trusting look like a preference. So neither is a missing tog
 each needs its own screen or command, which is why gap 1 below is still a gap and not
 a checkbox.
 
-**And the `federationEnabled` switch in v1 does not stop the listener.** Measured: the
-federation surface binds unconditionally at startup (`main.rs:558-562`, no condition
-around `TcpListener::bind`), and there is no `federation_enabled` anywhere in the tree.
-Hot unbinding is not implemented, so the panel will say "requires restart" rather than
-imply the switch closes a port. That is a v1 decision, not a defect to be patched with
-a flag later — a switch that appears to turn off a listening socket and does not is
-worse than no switch.
+**And the `federationEnabled` switch does not stop the listener.** The surface binds
+unconditionally at startup (`main.rs:558-562`, no condition around `TcpListener::bind`),
+and the config says so in the field's own comment: turning it off does not unbind a
+listener that is already bound (`config.rs:90-94`).
+
+The console reports the disagreement instead of hiding it: `restartRequired` is
+`!enabled && listening` (`main.rs:1232`), so a switch turned off while the port still
+answers says "requires restart" and is telling the truth. One restart makes the setting
+and the state agree.
+
+*Correction, recorded because the earlier claim is now false:* this section used to say
+`federation_enabled` appeared nowhere in the tree. That was measured and true when it
+was written, and it stopped being true when the switch landed. The listener behaviour
+did not change; the reporting did.
 
 ---
 
@@ -174,6 +181,34 @@ becomes `identity-mismatch` until a human re-registers it.
 **Why it is last.** The remedy for the current state is gap 1 done twice: remove the old
 entry, add the new one. Rotation is a convenience on top of a tool that does not exist
 yet.
+
+---
+
+## A gap that is not federation, and is here because it hid it
+
+**Measured in the tree:**
+
+```
+server/src/assets.rs:19-20   #[derive(RustEmbed)] #[folder = "web-dist/"]
+server/build.rs              does not exist
+rerun-if-changed             no match in server/ outside target/
+```
+
+`RustEmbed` embeds the assets at compile time and nothing tells Cargo to rebuild when
+`web-dist/` changes. So `npm run ui:build` writes a new bundle and `cargo build` does
+nothing: it reports `Finished` without recompiling, and the daemon keeps serving the
+bytes it embedded the last time the crate was rebuilt.
+
+**What it cost:** six days of a daemon serving a UI from before the federation work,
+with the page loading and no error anywhere. A 200 carrying a single-page app is
+indistinguishable from a 200 carrying the page you just built.
+
+**Workaround, measured:** `touch server/src/assets.rs && cargo build` forces the crate
+to rebuild and re-embeds the folder.
+
+**The fix is not written:** a `build.rs` emitting `cargo:rerun-if-changed=web-dist`
+would close it. Until then the workaround is a thing a person has to remember, which is
+the shape of every other gap in this document.
 
 ---
 
