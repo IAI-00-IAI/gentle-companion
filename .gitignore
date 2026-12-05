@@ -57,3 +57,8 @@ odd/assets/descartados/*
 # Operations data is private: volume inventories, team roster, deployment specifics.
 # Kept locally, never committed. See the note in knowledge/operations/README.local.md
 knowledge/operations/
+
+# Generated accounting site: written by the generator, never source. Tracked once by
+# accident and then forever, because a rule in this file does not remove what the index
+# already holds -- that needs `git rm --cached`, which is why this comment exists.
+docs/accounting/

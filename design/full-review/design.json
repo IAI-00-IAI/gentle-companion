@@ -1,83 +1,104 @@
 {
   "title": "Revisión completa — todas las páginas",
-  "brief": "Once capturas reales del build 0.Dvw9KP2f.css, ventana 1440x1000. Medido: 28px de espaciado superior y 1180px de ancho en las once. Incluye tema oscuro y panel replegado. NO capturadas por falta de datos: automation/[id] real, runs/[runId], session/[id] con historial, estados desconectado y error — el daemon de pruebas esta vacio.",
+  "brief": "Capturas reales de las rutas de la app, build 0.RLCforkX.css, commit 84002c3. Sesiones sembradas por el bridge WebSocket (/tmp/seed.py): el estado vacio del composer no se puede capturar sin una sesion registrada, y esa limitacion queda declarada aqui. Sin conversaciones reales de Ricardo.",
   "artboards": [
     {
       "file": "01-overview.html",
       "title": "Portada",
-      "tradeoff": "Ruta /. 28px arriba, 1180px ancho. Tema light.",
+      "tradeoff": "Ruta /. 28px arriba, 1180px. Tema light. build 0.RLCforkX.css",
       "width": 1440,
-      "height": 1000
+      "height": 1200
     },
     {
       "file": "02-sessions.html",
       "title": "Sesiones",
-      "tradeoff": "Ruta /sessions. 28px arriba, 1180px ancho. Tema light.",
+      "tradeoff": "Ruta /sessions. Lista con sesiones vivas. build 0.RLCforkX.css",
       "width": 1440,
-      "height": 1000
+      "height": 1100
     },
     {
       "file": "03-automations.html",
       "title": "Automatizaciones",
-      "tradeoff": "Ruta /automations. 28px arriba, 1180px ancho. Tema light.",
+      "tradeoff": "Ruta /automations. build 0.RLCforkX.css",
       "width": 1440,
-      "height": 1000
+      "height": 1100
     },
     {
       "file": "04-devices.html",
       "title": "Dispositivos",
-      "tradeoff": "Ruta /devices. 28px arriba, 1180px ancho. Tema light.",
+      "tradeoff": "Ruta /devices. build 0.RLCforkX.css",
       "width": 1440,
-      "height": 1000
+      "height": 1100
     },
     {
       "file": "05-settings.html",
       "title": "Ajustes",
-      "tradeoff": "Ruta /settings. 28px arriba, 1180px ancho. Tema light.",
+      "tradeoff": "Ruta /settings. Mismo ancho que el resto. build 0.RLCforkX.css",
       "width": 1440,
-      "height": 1000
+      "height": 1100
     },
     {
       "file": "06-help.html",
       "title": "Ayuda",
-      "tradeoff": "Ruta /help. 28px arriba, 1180px ancho. Tema light.",
+      "tradeoff": "Ruta /help. build 0.RLCforkX.css",
       "width": 1440,
-      "height": 1000
+      "height": 1100
     },
     {
       "file": "07-privacy.html",
       "title": "Privacidad",
-      "tradeoff": "Ruta /privacy. 28px arriba, 1180px ancho. Tema light.",
+      "tradeoff": "Ruta /privacy. build 0.RLCforkX.css",
       "width": 1440,
-      "height": 1000
+      "height": 1100
     },
     {
       "file": "08-terms.html",
-      "title": "Términos",
-      "tradeoff": "Ruta /terms. 28px arriba, 1180px ancho. Tema light.",
+      "title": "Terminos",
+      "tradeoff": "Ruta /terms. build 0.RLCforkX.css",
       "width": 1440,
-      "height": 1000
+      "height": 1100
     },
     {
       "file": "09-pair.html",
       "title": "Emparejamiento",
-      "tradeoff": "Ruta /pair. 28px arriba, 1180px ancho. Tema light.",
+      "tradeoff": "Ruta /pair. build 0.RLCforkX.css",
       "width": 1440,
-      "height": 1000
+      "height": 1100
     },
     {
       "file": "10-settings-dark.html",
-      "title": "Ajustes — tema oscuro",
-      "tradeoff": "Ruta /settings. 28px arriba, 1180px ancho. Tema dark.",
+      "title": "Ajustes - tema oscuro",
+      "tradeoff": "Ruta /settings, tema dark. build 0.RLCforkX.css",
+      "width": 1440,
+      "height": 1100
+    },
+    {
+      "file": "11-sidebar-collapsed.html",
+      "title": "Ajustes - panel replegado",
+      "tradeoff": "Ruta /settings, sidebar 58px medidos (token 68px, caja visible 58px). build 0.RLCforkX.css",
+      "width": 1440,
+      "height": 1100
+    },
+    {
+      "file": "11-session-composer.html",
+      "title": "Sesion - el campo de escritura",
+      "tradeoff": "Ruta /sessions/{id}. Campo con --field-bg. build 0.RLCforkX.css",
       "width": 1440,
       "height": 1000
     },
     {
-      "file": "11-sidebar-collapsed.html",
-      "title": "Ajustes — panel replegado",
-      "tradeoff": "Ruta /settings. 28px arriba, 1180px ancho. Tema dark, panel replegado.",
+      "file": "12-automation-detail.html",
+      "title": "Automatizacion concreta",
+      "tradeoff": "Ruta /automations/{id}. build 0.RLCforkX.css",
       "width": 1440,
-      "height": 1000
+      "height": 1100
+    },
+    {
+      "file": "13-automation-run.html",
+      "title": "Ejecucion de una automatizacion",
+      "tradeoff": "Ruta /automations/{id}/runs/{runId}. build 0.RLCforkX.css",
+      "width": 1440,
+      "height": 1100
     }
   ],
   "feature": "odd/tasks/shell-aesthetic-align.md"

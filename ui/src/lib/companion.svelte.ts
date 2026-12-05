@@ -106,6 +106,19 @@ class Companion {
   private activitySeq = new Map<string, number>();
   /** Live frames that arrived while a session's activity log was being fetched. */
   private activityBuffer = new Map<string, any[]>();
+  /**
+   * Whether the daemon still holds older activity for a session, and the seq of
+   * the oldest entry we have. Ricardo approved: one page ahead, 50 events a page,
+   * driven by scroll, end marked by the server.
+   *
+   * `older` means "the store has more below what I hold", never "history is
+   * complete". The log keeps the last 800 entries in RAM, so anything older than
+   * that is gone - the page bound is a payload limit, not an archive.
+   */
+  private activityOlder = new Map<string, boolean>();
+  /** In-flight guard so a scroll gesture cannot fire two pages at once. */
+  private activityLoadingOlder = new Set<string>();
+  static readonly ACTIVITY_PAGE = 50;
   private connectionEpoch = 0;
   private retryMs = 1000;
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -319,8 +332,14 @@ class Companion {
     this.activityBuffer.set(sessionId, []);
     if (!this.activitySeq.has(sessionId)) this.activitySeq.set(sessionId, 0);
     try {
-      const log = await this.request<{ seq: number; messages: unknown[] }>('/api/sessions/' + encodeURIComponent(sessionId) + '/activity');
+      // Ask for one page rather than the whole log: measured at 640 KB and 800
+      // messages on a long session. The daemon answers a request without `limit`
+      // exactly as before, so an older daemon still works.
+      const log = await this.request<{
+        seq: number; messages: unknown[]; hasMore?: boolean; oldestSeq?: number | null;
+      }>('/api/sessions/' + encodeURIComponent(sessionId) + '/activity?limit=' + Companion.ACTIVITY_PAGE);
       if (!log || !Array.isArray(log.messages)) return;
+      this.activityOlder.set(sessionId, log.hasMore === true);
       let entries = replayActivity(log.messages);
       let seq = Number(log.seq) || 0;
       for (const message of this.activityBuffer.get(sessionId) ?? []) {
@@ -333,6 +352,58 @@ class Companion {
     } finally {
       this.activityBuffer.delete(sessionId);
     }
+  }
+
+  /**
+   * Prepend one page of older activity. Called when the feed is scrolled toward
+   * the top; one page only, so a flick cannot drain the log.
+   *
+   * Returns false when there is nothing more, so the caller can stop asking.
+   * "Nothing more" means the daemon's store is exhausted, not that the session
+   * began - see the note on activityOlder.
+   */
+  async loadOlderActivity(sessionId: string): Promise<boolean> {
+    if (this.activityLoadingOlder.has(sessionId)) return true;
+    if (this.activityOlder.get(sessionId) !== true) return false;
+    const current = this.activity[sessionId];
+    if (!current || current.length === 0) return false;
+    // Oldest seq we hold: the cursor for "give me what is before this".
+    // ActivityEntry carries the sequence as `id`, not `seq` (activity.ts:4).
+    const oldest = current.reduce<number | null>(
+      (low, entry) => (typeof entry.id === 'number' && (low === null || entry.id < low) ? entry.id : low),
+      null
+    );
+    if (oldest === null || oldest <= 1) {
+      this.activityOlder.set(sessionId, false);
+      return false;
+    }
+    this.activityLoadingOlder.add(sessionId);
+    try {
+      // `before`, not `since`: this walks into the past. `since` would be wrong
+      // here for two reasons - it would return newer entries, and seq is not
+      // stable (activity.rs:65 reassigns a merged delta's seq), so a message
+      // already delivered can move. INFRA caught that.
+      const page = await this.request<{
+        seq: number; messages: unknown[]; hasMore?: boolean;
+      }>('/api/sessions/' + encodeURIComponent(sessionId) + '/activity?before=' + oldest + '&limit=' + Companion.ACTIVITY_PAGE);
+      if (!page || !Array.isArray(page.messages) || page.messages.length === 0) {
+        this.activityOlder.set(sessionId, false);
+        return false;
+      }
+      const older = replayActivity(page.messages);
+      // Prepend: older entries go before what we already render.
+      const merged = [...older, ...current];
+      this.activity = { ...this.activity, [sessionId]: merged };
+      this.activityOlder.set(sessionId, page.hasMore === true);
+      return page.hasMore === true;
+    } finally {
+      this.activityLoadingOlder.delete(sessionId);
+    }
+  }
+
+  /** Whether more older activity can still be requested for a session. */
+  hasOlderActivity(sessionId: string): boolean {
+    return this.activityOlder.get(sessionId) === true;
   }
 
   async refreshSessions() {

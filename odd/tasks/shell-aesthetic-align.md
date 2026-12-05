@@ -79,6 +79,22 @@ texto del logo". Read literally, the TEXT keeps the link home and the LOGO becom
 earlier message of mine stated the reverse and was wrong. He will confirm when his canvas review
 finishes, so the structure is not changed yet.
 
+### L10 — Branch slice and delivery record (2026-12-03)
+
+`feat/gentle-shell-aesthetic` stood at 33 commits / 149 files / +7196 −6077 against
+`origin/main` — far past the ~400-line reviewable slice — with 46 commits unpushed.
+Seven commits finished the working tree: `tools/promo-video/` and the stale walkthrough
+removed, the full-review artboards re-rendered self-contained, the catalogue test
+helpers typed, README screenshots refreshed, the odd boards and copy notes added, the
+accounting set completed, and an ignore rule for the generated health board. The
+extension suite passes 517/517.
+
+Delivery, decided by Ricardo: push to `forgejo` only (`192.168.2.11:3000`, now at
+`921a73b`). `origin` is GitHub and **public**; the branch was not pushed there, and
+note that `origin/main` already tracks most of `docs/accounting/`, so the financial
+pages are already public outside this branch — decide before adding more. Publishing
+still needs chained PRs, never one 7000-line PR.
+
 ## T10 — Border alignment (canvas comment 01-overview)
 
 **Spec**: S6 plus Ricardo's canvas comment: "el ancho del borde tiene que estar
@@ -105,4 +121,101 @@ sat between `@media (max-width: 900px) {` and `.shell`. Moved to its own query.
 
 **Commit**: d2a8e1b. **Tests**: `test/page-gutter.test.ts` (RED observed without
 the fix, GREEN with it); 401 pass; svelte-check 0/0.
+
+## T11 — The message field was invisible (canvas follow-up)
+
+**Spec**: Ricardo, verbatim: "ahora no se distingue el cuadro de entrada y el
+cursor solo se hace visible al pulsar, por lo menos que se vea el cuadro y el
+cursor parpadee al tener foco". Then, correcting the target after seeing
+variants: "No decia todo el panel, el panel esta bien, no es posible que solo
+sea el cuadro donde se introduce el texto". Chosen from captured variants:
+"C y C" - rose field in light, near-black in dark, panel untouched.
+
+**Cause**: the PANEL was fine. The `<textarea>` had `background: transparent`,
+so the field and the panel were one continuous shape at 1.00:1 in both themes.
+There was no box to see and no surface for the caret to appear on. Both
+reported symptoms come from that one fact: what looked like a hidden cursor was
+an absent field.
+
+**Fix**: `--field-bg` (#f2dbe9 light, #000000 dark). Measured against the panel:
+1.00 -> 1.10:1 light, 1.00 -> 1.41:1 dark.
+
+**Regression I caused and caught**: dropping the abandoned panel tint with
+`git checkout ui/src/app.css` also removed `--composer-bg`, while `.composer`
+still referenced it. **An undefined var() raises no error** - it resolves to
+nothing, and in `background` that paints black, which looks like an intentional
+colour. The panel would have shipped black in both themes. Caught only by
+measuring the panel after compiling and expecting #ffffff.
+
+**Test**: `test/composer-field.test.ts` - field is not transparent, `--field-bg`
+defined in both themes, caret never transparent, and every `var()` the composer
+references is actually defined. Took three attempts to make it catch the real
+bug: filtering to `--composer*` saw nothing; unfiltered gave a false positive on
+`--term-bg` (declared locally); anchoring on the layout rule worked. RED message
+names the token.
+
+**Commit**: 84002c3. 405 tests, svelte-check 0/0.
+
+## T12 — The review canvas (14 artboards)
+
+**Spec**: ORQ relayed Ricardo's request: prepare the canvas with the 11 routes,
+light theme, collapsed sidebar, `runs/[runId]` and a real `automation/[id]`,
+each declaring its build hash.
+
+**Boards**: 01-09 the public routes, 10 settings in dark, 11 collapsed sidebar,
+11b the composer field, 12 a real automation detail, 13 a real automation run.
+Every board declares `build 0.RLCforkX.css` and `commit 84002c3`.
+
+**Two defect classes found while building it, both worth remembering:**
+
+1. **Six boards showed another route's screenshot** in the first pass (Help
+   rendered Settings). Caught by checking each board's `src` against its route,
+   not by looking at the page. A canvas where `/help` shows Settings is worse
+   than no canvas: the reviewer cannot tell whether the defect is the app or the
+   artefact.
+
+2. **The collapsed sidebar declares 68px but measures 58px.** The token
+   `--sidebar-collapsed: 68px` sets the grid column; the sidebar box inside it
+   is 58px wide. Measured in the DOM before annotating:
+
+       expandido  sidebar 234px
+       replegado  sidebar  58px   (token --sidebar-collapsed: 68px)
+
+   The board now states the measured value and names the token, so the next
+   reader is not misled by a declaration the browser never honoured. This is the
+   same trap as the metrics script: a declared value is not a measured one.
+
+**Declared gaps** (in `design.json` brief, so a canvas reader sees them):
+- the empty composer state cannot be captured, since without a registered
+  session the composer is not in the DOM at all;
+- sessions are seeded through the bridge WebSocket (`/tmp/seed.py`), never from
+  Ricardo's real conversations.
+
+**Known debt, not fixed here** — one script still defaults to the *package* name
+instead of the *binary* name:
+
+    server/Cargo.toml  [package] name = "pi-companion-server"     <- package
+                       [[bin]]   name = "gentle-companion-server" <- binary
+                                                       ^ this one is on disk
+
+It reads `join(root, 'server/target/release/pi-companion-server')`, a path that
+has never existed since the rename. It needs `COMPANION_BINARY` set to work at
+all, which is why regenerating the canvas needed an env var nobody documents.
+Note this is NOT an S5 violation: S5 in `gentle-shell-rebrand.md` pins the
+package and state directory, not the binary name.
+
+- `tools/screenshots-fresh.mjs:22`
+
+It also resolves Playwright from another repository
+(`/home/ricardo/Trabajo/docusaurus/node_modules/playwright`), because this repo
+does not carry it. It will bite the next person who regenerates the canvas.
+
+**Resolved 2026-12-03 — `tools/promo-video/` and the published walkthrough were
+removed, not repaired.** The second broken default (`record.mjs:30`) was in
+`tools/promo-video/capture/record.mjs`, and the whole tool plus
+`docs/pi-companion-promo.{mp4,webp}` referenced a build that no longer exists:
+the artboards point at `0.RLCforkX.css`, disk carries `0.C3Jy7o5H.css` and the
+screenshot metadata records `0.Dvw9KP2f.css`. Ricardo's decision: suppress it
+rather than re-record, because re-recording is out of scope for now. Recover
+any of it from git history if a future re-record needs the old cues and assets.
 

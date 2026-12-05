@@ -18,6 +18,28 @@ pub const DEFAULT_PUBLIC_URL: &str = "http://127.0.0.1:43722";
 pub const MAX_UPLOAD_MB_LIMIT: u64 = 100;
 const MAX_UPLOAD_TYPES: usize = 50;
 
+/// The level a newly registered peer gets when the operator has not chosen one.
+///
+/// The narrower grant is the default: a peer that cannot write is a peer whose default was
+/// not thought about, and thinking about it is the thing being asked for when a level is set.
+pub const DEFAULT_FEDERATION_LEVEL: &str = "read";
+/// The levels a peer can be granted, narrowest first.
+///
+/// Compared exactly and untrimmed. `"wRite"` or `" read"` accepted by a looser comparison
+/// would be stored as a value other than the one the caller typed, and the panel would show
+/// a level nobody chose.
+pub const FEDERATION_LEVELS: [&str; 2] = [DEFAULT_FEDERATION_LEVEL, "write"];
+
+/// Correspondence is on by default: a daemon nobody configured must not look like one that was
+/// deliberately cut off.
+fn federation_enabled_default() -> bool {
+    true
+}
+
+fn federation_default_level_default() -> String {
+    DEFAULT_FEDERATION_LEVEL.to_string()
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
@@ -65,11 +87,24 @@ pub struct Settings {
     /// port with it. Same reasoning as `device_bind`.
     #[serde(default)]
     pub tls_self_signed: bool,
+    /// Offer the federation surface on its own listener.
+    ///
+    /// Turning it off does not unbind a listener that is already bound: this daemon never
+    /// binds or unbinds at runtime, so the console reports the disagreement as
+    /// `restartRequired` instead of pretending the switch took effect.
+    #[serde(default = "federation_enabled_default")]
+    pub federation_enabled: bool,
+    /// The level granted to a peer registered from now on: `read` or `write`.
+    ///
+    /// New peers only. An existing peer's level is its own record, and a default that
+    /// rewrote it would turn "what new peers get" into a silent permission change.
+    #[serde(default = "federation_default_level_default")]
+    pub federation_default_level: String,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { public_url: String::new(), pairing_ttl_minutes: 5, max_upload_mb: 25, allowed_upload_types: Vec::new(), bridge_enabled: true, tailcat_enabled: false, tailcat_address: String::new(), tailcat_port: 0, device_bind: String::new(), pairing_https: false, tls_self_signed: false }
+        Self { public_url: String::new(), pairing_ttl_minutes: 5, max_upload_mb: 25, allowed_upload_types: Vec::new(), bridge_enabled: true, tailcat_enabled: false, tailcat_address: String::new(), tailcat_port: 0, device_bind: String::new(), pairing_https: false, tls_self_signed: false, federation_enabled: federation_enabled_default(), federation_default_level: federation_default_level_default() }
     }
 }
 
@@ -111,6 +146,16 @@ impl Settings {
         }
         if allowed_upload_types.len() > MAX_UPLOAD_TYPES {
             return Err(format!("Allow at most {MAX_UPLOAD_TYPES} upload types."));
+        }
+        // Compared exactly, both for case and for surrounding space: a value accepted by a
+        // looser comparison is a value stored different from how it was typed, and the panel
+        // would then show a level nobody chose. The message names both accepted values
+        // because a refusal that only says "invalid" makes the caller guess.
+        if !FEDERATION_LEVELS.contains(&self.federation_default_level.as_str()) {
+            return Err(format!(
+                "Federation default level must be \"read\" or \"write\", found {:?}.",
+                self.federation_default_level
+            ));
         }
         // `tailcat_port` is a u16 (0..=65535); 0 means "use the daemon device port".
         // Every in-range value is a valid TCP port, so no extra range check is needed.

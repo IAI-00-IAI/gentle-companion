@@ -1238,3 +1238,1111 @@ async fn remote_bind_addr_still_returns_the_lan_ip_for_an_ip_public_url() {
     );
     assert_eq!(remote_bind_addr(&state).await, "192.168.7.42:43722");
 }
+
+// ---- federation surface ------------------------------------------------------------
+//
+// The surface that will carry peer identity. Two things are worth pinning here and not
+// in the module's own tests: that it refuses anyone who cannot sign, and that its replay
+// cache lives as long as the daemon rather than as long as a request.
+
+use ring::signature::{Ed25519KeyPair, KeyPair};
+
+/// A peer on disk under `data_dir/peers`, the layout `peers.rs` writes and
+/// `federation_auth` reads. Returns its fingerprint and the key that signs for it.
+fn federation_peer(state: &AppState) -> (String, Ed25519KeyPair) {
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).expect("generate");
+    let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("parse");
+    let public = key.public_key().as_ref().to_vec();
+    let fingerprint = federation_auth::sha256_hex(&public);
+    let dir = state.data_dir.join("peers").join(&fingerprint);
+    std::fs::create_dir_all(&dir).expect("peer dir");
+    std::fs::write(dir.join(federation_auth::SIGNING_KEY_FILE), federation_auth::hex_encode(&public))
+        .expect("signing key");
+    (fingerprint, key)
+}
+
+/// A signed GET for the identity endpoint, with the headers a real peer would send.
+fn signed_whoami(fingerprint: &str, key: &Ed25519KeyPair, nonce: &str) -> HttpRequest<Body> {
+    let request = federation_auth::SignedRequest {
+        method: "GET".into(),
+        path: "/federation/whoami".into(),
+        body_sha256: federation_auth::sha256_hex(&[]),
+        fingerprint: fingerprint.into(),
+        time: federation_auth::now_secs(),
+        nonce: nonce.into(),
+        signature: Vec::new(),
+    };
+    let mut request = request;
+    request.signature = key.sign(request.canonical().as_bytes()).as_ref().to_vec();
+    HttpRequest::builder()
+        .method("GET")
+        .uri("/federation/whoami")
+        .header(federation_auth::HEADER_KEY, &request.fingerprint)
+        .header(federation_auth::HEADER_TIME, request.time.to_string())
+        .header(federation_auth::HEADER_NONCE, &request.nonce)
+        .header(
+            federation_auth::HEADER_SIGNATURE,
+            federation_auth::hex_encode(&request.signature),
+        )
+        .body(Body::empty())
+        .expect("request")
+}
+
+#[tokio::test]
+async fn the_identity_endpoint_refuses_an_unsigned_caller() {
+    // It answered anyone once, and a healthcheck anyone can read also tells anyone
+    // whether a peer is here. Reachability belongs to `tailcat ping`, which never
+    // reaches the daemon.
+    let state = test_state();
+    let router = federation_router(state);
+    let (status, body) = call(
+        &router,
+        HttpRequest::builder()
+            .uri("/federation/whoami")
+            .body(Body::empty())
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "unsigned caller: {body}");
+    // The refusal names no field: a caller who is not a peer learns that it was
+    // refused, not what it got wrong.
+    assert!(!body.contains("x-peer"), "refusal leaks a header name: {body}");
+}
+
+#[tokio::test]
+async fn a_signed_caller_is_answered_with_the_answering_machines_fingerprint() {
+    // Two identities, and they must differ. With one identity, "my fingerprint" and "your
+    // fingerprint" are the same value, so an endpoint that answers "my identity" with the
+    // caller's passes every assertion -- which is exactly what this one did before.
+    let state = test_state();
+    let (caller, key) = federation_peer(&state);
+    let identity = state.identity.as_ref().expect("the daemon has an identity");
+    let own = identity.fingerprint();
+    let own_key = identity.public_hex();
+    let router = federation_router(state);
+    let (status, body) = call(&router, signed_whoami(&caller, &key, "00112233445566778899aabbccddeeff")).await;
+    assert_eq!(status, StatusCode::OK, "signed caller: {body}");
+    let reply: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_ne!(
+        reply["fingerprint"], caller.as_str(),
+        "the answer is the caller's own fingerprint, so the caller learns nothing: {body}"
+    );
+    assert_eq!(reply["fingerprint"], own.as_str(), "reply: {body}");
+    // The key travels with the answer, so registering this peer never needs its disk. Both
+    // are checked against the identity the daemon actually loaded: a reply that names one
+    // key and hashes another is the lie this pair of assertions exists to catch.
+    assert_eq!(reply["public_key"], own_key.as_str(), "reply: {body}");
+}
+
+#[tokio::test]
+async fn the_replay_cache_survives_a_request_boundary() {
+    // The one failure that leaves everything working: a cache built per request accepts
+    // every replay, because each nonce is new to it. Only a cache that outlives the
+    // request refuses the second one, and this is the test that can tell.
+    let state = test_state();
+    let (fingerprint, key) = federation_peer(&state);
+    let router = federation_router(state);
+    let nonce = "ffeeddccbbaa99887766554433221100";
+
+    let (first, body) = call(&router, signed_whoami(&fingerprint, &key, nonce)).await;
+    assert_eq!(first, StatusCode::OK, "first use of the nonce: {body}");
+
+    let (second, body) = call(&router, signed_whoami(&fingerprint, &key, nonce)).await;
+    assert_eq!(
+        second,
+        StatusCode::UNAUTHORIZED,
+        "the same nonce was accepted twice, so the cache did not outlive the request: {body}"
+    );
+}
+
+// A test for "a key that does not hash to its directory is not a peer" was written here
+// and removed. It passed for the wrong reason: rewriting the key on disk also makes the
+// signature fail, and the endpoint answers 401 for both causes on purpose, since a
+// caller who is not a peer learns that it was refused and not which field it got wrong.
+// A test that cannot tell two causes apart does not prove the one it names.
+//
+// The guarantee itself is not lost: `federation_auth::verify` refuses a directory whose
+// key does not hash to its own name, and its own tests assert that by cause, where the
+// distinction is visible.
+
+// --- Federation: what the four probes must report, measured against real sockets ---
+//
+// `federation_states` classifies from probes, and its tests fabricate them by hand.
+// That proves the classification and nothing about the world: a wrong probe would
+// make every one of them pass. These tests derive the probes from real sockets, which
+// is also the executable specification of what the production probe has to report —
+// including the difference between `NotRun` and `Failed` on the rungs it never reached.
+
+/// The four signals, as a socket can produce them today.
+///
+/// `transport` answers "did anything on that address reply at all", which is what a
+/// reset tells us and a timeout does not. `whoami` needs a request this test does not
+/// speak yet, so it stays `NotRun` rather than being assumed either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Signals {
+    transport: federation_states::Probe,
+    port: federation_states::Probe,
+    whoami: federation_states::Probe,
+    identity: federation_states::Probe,
+}
+
+impl Signals {
+    fn evaluate(self) -> federation_states::PeerState {
+        federation_states::evaluate(self.transport, self.port, self.whoami, self.identity)
+    }
+}
+
+/// An address that no host answers: TEST-NET-1 is reserved for documentation and is
+/// not routed, so a connect either times out or comes back unreachable.
+async fn unreachable_address() -> SocketAddr {
+    "192.0.2.1:9".parse().expect("valid socket address")
+}
+
+/// A port on loopback that was listening a moment ago and is not any more, so the host
+/// answers with a reset. This is "the peer is up and refused me", not "the peer is off".
+async fn refused_address() -> SocketAddr {
+    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("ephemeral port");
+    let address = probe.local_addr().expect("bound address");
+    drop(probe);
+    address
+}
+
+async fn probe(address: SocketAddr, timeout: Duration) -> Signals {
+    use federation_states::Probe::{Failed, NotRun, Reached};
+    use std::io::ErrorKind;
+
+    match tokio::time::timeout(timeout, TcpStream::connect(address)).await {
+        // A reset means something answered. The host is up and the port is closed, which
+        // is the peer refusing the door, not the peer being absent.
+        Ok(Err(error)) if error.kind() == ErrorKind::ConnectionRefused => Signals {
+            transport: Reached,
+            port: Failed,
+            whoami: NotRun,
+            identity: NotRun,
+        },
+        // Nothing answered: no route, no listener, or the host is off. Deeper probes were
+        // never run, so they must not be reported as failures.
+        Ok(Err(_)) | Err(_) => Signals {
+            transport: Failed,
+            port: NotRun,
+            whoami: NotRun,
+            identity: NotRun,
+        },
+        Ok(Ok(_stream)) => Signals {
+            transport: Reached,
+            port: Reached,
+            whoami: NotRun,
+            identity: NotRun,
+        },
+    }
+}
+
+/// A peer that does not answer is `offline`, and the ladder stops there.
+///
+/// The assertion that matters is the second one: the three deeper probes are `NotRun`,
+/// not `Failed`. A probe that reported `Failed` for a question it never asked would
+/// name a cause it did not observe, and a test that only checked the final state could
+/// not tell the two apart.
+#[tokio::test]
+async fn a_peer_that_does_not_answer_is_offline_and_stops_the_ladder() {
+    let signals = probe(unreachable_address().await, Duration::from_millis(250)).await;
+
+    assert_eq!(
+        signals.transport,
+        federation_states::Probe::Failed,
+        "nothing answered, so transport failed"
+    );
+    assert_eq!(
+        (signals.port, signals.whoami, signals.identity),
+        (
+            federation_states::Probe::NotRun,
+            federation_states::Probe::NotRun,
+            federation_states::Probe::NotRun
+        ),
+        "unasked probes must be NotRun, never Failed"
+    );
+    assert_eq!(signals.evaluate(), federation_states::PeerState::Offline);
+}
+
+/// A TCP port with no listener reads as `blocked`: something answered (a reset) and the
+/// service did not.
+///
+/// **What this does not measure:** a tunnel refusing me by `--allow`. That refusal is
+/// not a closed port. Measured against tailcat, an unauthorised client fails `tailcat
+/// ping` with `context deadline exceeded`, so a refused key lands on the transport rung
+/// and reads as `offline`, while an authorised client with nothing listening gets a
+/// reset. Two different causes, and this test covers the second one only.
+#[tokio::test]
+async fn a_tcp_port_with_no_listener_reads_as_blocked() {
+    let signals = probe(refused_address().await, Duration::from_secs(1)).await;
+
+    assert_eq!(
+        signals.transport,
+        federation_states::Probe::Reached,
+        "a reset proves something answered"
+    );
+    assert_eq!(signals.port, federation_states::Probe::Failed);
+    assert_eq!(signals.whoami, federation_states::Probe::NotRun);
+
+    let state = signals.evaluate();
+    assert_eq!(state, federation_states::PeerState::Blocked);
+    assert_ne!(
+        state,
+        federation_states::PeerState::Offline,
+        "a refused key and a switched-off machine must not classify the same"
+    );
+}
+
+/// One unreachable peer must not decide anything about another one.
+///
+/// Probing them in sequence and checking both results is what catches a shared failure
+/// flag: the first probe failing must leave no trace on the second.
+#[tokio::test]
+async fn a_dead_peer_does_not_change_the_answer_for_a_live_one() {
+    let dead = probe(unreachable_address().await, Duration::from_millis(250)).await;
+    let refused = probe(refused_address().await, Duration::from_secs(1)).await;
+
+    assert_eq!(dead.evaluate(), federation_states::PeerState::Offline);
+    assert_eq!(
+        refused.evaluate(),
+        federation_states::PeerState::Blocked,
+        "the second peer classifies on its own answer, not on the first peer's failure"
+    );
+}
+
+// ---- two nodes ----------------------------------------------------------------------
+//
+// Every other federation test has one identity, and with one identity "my fingerprint" and
+// "your fingerprint" are the same value: a `whoami` that echoes the caller stays green.
+// Two live nodes are the only arrangement where that cannot hide, and the only one where
+// `evaluate` is fed probes that came from a socket instead of an enum.
+
+/// Register `peer` in `registrar`'s registry, the layout `peers.rs` writes.
+///
+/// Both keys are required even though direct probing uses neither: `list_peers` validates
+/// the whole record, and a half-written peer is not a peer.
+fn register_peer(registrar: &AppState, peer: &AppState, endpoint: &str) -> String {
+    register_peer_maybe(registrar, peer, Some(endpoint))
+}
+
+/// The same registration, or one with no endpoint at all.
+///
+/// A peer with no endpoint is in the registry and cannot be asked anything, which is a
+/// different thing from a peer that was asked and did not answer: one has no state because
+/// nobody asked, the other has one because something was measured.
+fn register_peer_maybe(registrar: &AppState, peer: &AppState, endpoint: Option<&str>) -> String {
+    register_peer_at_level(registrar, peer, "read", endpoint)
+}
+
+/// The same registration at a named level, so a test can start from a peer that was granted
+/// more than the default.
+fn register_peer_at_level(registrar: &AppState, peer: &AppState, level: &str, endpoint: Option<&str>) -> String {
+    let identity = peer.identity.clone().expect("the peer has an identity");
+    let fingerprint = identity.fingerprint();
+    let dir = registrar.data_dir.join("peers").join(&fingerprint);
+    std::fs::create_dir_all(&dir).expect("peer dir");
+    std::fs::write(dir.join(federation_auth::SIGNING_KEY_FILE), identity.public_hex())
+        .expect("signing key");
+    std::fs::write(dir.join("transport.key"), format!("nodekey:{}", "a".repeat(64)))
+        .expect("transport key");
+    std::fs::write(
+        dir.join("meta.json"),
+        serde_json::json!({
+            "label": "peer",
+            "added_at": "2026-12-04",
+            "level": level,
+            "endpoint": endpoint,
+        })
+        .to_string(),
+    )
+    .expect("meta");
+    fingerprint
+}
+
+/// A signed GET for any federation route, signed by `signer`'s own identity.
+fn signed_get(signer: &AppState, path: &str) -> HttpRequest<Body> {
+    let identity = signer.identity.clone().expect("the signer has an identity");
+    let nonce: [u8; 16] = ring::rand::generate(&ring::rand::SystemRandom::new())
+        .expect("random")
+        .expose();
+    let mut request = federation_auth::SignedRequest {
+        method: "GET".into(),
+        path: path.into(),
+        body_sha256: federation_auth::sha256_hex(&[]),
+        fingerprint: identity.fingerprint(),
+        time: federation_auth::now_secs(),
+        nonce: federation_auth::hex_encode(&nonce),
+        signature: Vec::new(),
+    };
+    request.signature = identity.sign(request.canonical().as_bytes());
+    HttpRequest::builder()
+        .method("GET")
+        .uri(path)
+        .header(federation_auth::HEADER_KEY, &request.fingerprint)
+        .header(federation_auth::HEADER_TIME, request.time.to_string())
+        .header(federation_auth::HEADER_NONCE, &request.nonce)
+        .header(
+            federation_auth::HEADER_SIGNATURE,
+            federation_auth::hex_encode(&request.signature),
+        )
+        .body(Body::empty())
+        .expect("request")
+}
+
+#[tokio::test]
+async fn two_nodes_measure_each_other_and_each_names_its_own_identity() {
+    let a = test_state();
+    let b = test_state();
+
+    let a_router = federation_router(a.clone());
+    let b_router = federation_router(b.clone());
+    let a_address = serve(a_router.clone()).await;
+    let b_address = serve(b_router.clone()).await;
+
+    // Cross-registration. Each side needs the other's signing key to verify its requests
+    // and its endpoint to measure it; one side alone is a peer that cannot be reached.
+    // The name returned is the peer that was registered, not the registrar:
+    // registering B into A yields B's fingerprint.
+    let b_fingerprint = register_peer(&a, &b, &format!("http://{b_address}"));
+    let a_fingerprint = register_peer(&b, &a, &format!("http://{a_address}"));
+    assert_ne!(
+        a_fingerprint, b_fingerprint,
+        "two nodes must not share an identity, or nothing below is a test"
+    );
+
+    // B answers about itself, and it must answer about ITSELF. Asserted before the report
+    // because this is the assertion a single-identity suite can never make.
+    let (status, whoami_body) = call(&b_router, signed_get(&a, "/federation/whoami")).await;
+    assert_eq!(status, StatusCode::OK, "B must accept A: {whoami_body}");
+    let whoami: serde_json::Value =
+        serde_json::from_str(&whoami_body).expect("whoami answers json");
+    assert_eq!(
+        whoami["fingerprint"], b_fingerprint,
+        "B must name itself: {whoami_body}"
+    );
+    assert_ne!(
+        whoami["fingerprint"], a_fingerprint,
+        "B must not echo the caller's fingerprint, which is a comparison that always passes: {whoami_body}"
+    );
+
+    // B's view of A. A is the only peer B knows, so a report that says `ready` is a
+    // measurement from a real socket, and a report that says anything else is the ladder.
+    let (status, report_body) = call(&b_router, signed_get(&a, "/federation/peers")).await;
+    assert_eq!(status, StatusCode::OK, "B must answer its peer list: {report_body}");
+    let report: serde_json::Value =
+        serde_json::from_str(&report_body).expect("peers answers json");
+    let peers = report["peers"].as_array().expect("a list of peers");
+    assert_eq!(peers.len(), 1, "B knows exactly one peer: {report_body}");
+    assert_eq!(peers[0]["fingerprint"], a_fingerprint, "the peer is A: {report_body}");
+    assert_eq!(
+        peers[0]["state"], "ready",
+        "A answers with A's key, so B measures A as paired: {report_body}"
+    );
+}
+
+// ---- console federation: listing is not measuring -----------------------------------
+//
+// The console cannot sign a federated request, and it must not wait three seconds per peer
+// to draw a screen. So the list reads a cache and never touches the network, and the one
+// route that measures names the peer it measures. The pair only works if the two are kept
+// apart: a "list" that measured would make the cache pointless, and a cache nobody filled
+// would leave every peer looking unknown.
+
+/// A router on an ephemeral port that the test can close again.
+///
+/// `serve` above is fire-and-forget, which is right for a listener that lives as long as the
+/// test. Here the moment it stops answering is the measurement: aborting the task drops the
+/// listener, so the port refuses connections from then on.
+struct Live {
+    address: SocketAddr,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Live {
+    async fn start(router: Router) -> Self {
+        let listener = loop {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("ephemeral port");
+            if !is_companion_port(listener.local_addr().expect("bound").port()) {
+                break listener;
+            }
+        };
+        let address = listener.local_addr().expect("bound address");
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        Self { address, task }
+    }
+
+    /// Runs when this returns, not merely when it is scheduled.
+    ///
+    /// Awaiting the handle is what makes it deterministic: an abort that is only requested
+    /// leaves a window where the port still accepts, and a test that passes or fails by that
+    /// window measures the scheduler instead of the route.
+    async fn stop(self) {
+        self.task.abort();
+        let _ = self.task.await;
+    }
+}
+
+/// The list must not measure.
+///
+/// The peer is registered with an endpoint that refuses connections, which the ladder reads as
+/// `offline`. A list that measured would say exactly that word. The deadline is asserted too:
+/// a refused port fails fast, so speed alone could not catch a list that measured, but a slow
+/// or black-holed peer would hold the screen at `FEDERATION_PROBE_TIMEOUT` per peer and this
+/// is where that budget is written down.
+#[tokio::test]
+async fn the_console_lists_peers_without_measuring_them() {
+    use std::time::Instant;
+
+    let console = test_state();
+    let peer = test_state();
+    // Bound a moment ago and released: connecting to it is refused, so nothing waits on a
+    // three-second deadline and the only thing the assertions can catch is the state.
+    let dead = refused_address().await;
+    let fingerprint = register_peer(&console, &peer, &format!("http://{dead}"));
+    let router = local_router(console.clone());
+
+    let started = Instant::now();
+    let (status, body) = call(&router, get("/api/federation/peers", Some(CONSOLE_ORIGIN), None)).await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "listing took {elapsed:?}: it measured instead of reading the cache"
+    );
+    let report: Value = serde_json::from_str(&body).expect("json");
+    let peers = report["peers"].as_array().expect("a list of peers");
+    assert_eq!(peers.len(), 1, "{body}");
+    assert_eq!(peers[0]["fingerprint"], fingerprint.as_str(), "{body}");
+    assert_eq!(peers[0]["label"], "peer", "{body}");
+    assert_eq!(peers[0]["level"], "read", "{body}");
+    assert_eq!(
+        peers[0]["state"],
+        Value::Null,
+        "nothing was measured, so there is no state to report: {body}"
+    );
+    assert_ne!(
+        peers[0]["state"], "offline",
+        "nothing was asked, so nothing may be called offline: {body}"
+    );
+    assert_eq!(peers[0]["measured_at"], Value::Null, "{body}");
+    assert_eq!(peers[0]["reason"], "not measured yet", "{body}");
+    let _ = fs::remove_dir_all(&console.temp_root).await;
+}
+
+/// Measuring names one peer and keeps the answer; the list then reads it.
+///
+/// The second half is proved by closing the listener between the two calls. If the list
+/// measured, the peer that just answered would read as unreachable and the state would
+/// change; a list that reports the same state is reading a stored fact.
+#[tokio::test]
+async fn measuring_one_peer_stores_its_state() {
+    let console = test_state();
+    let peer = test_state();
+    let live = Live::start(federation_router(peer.clone())).await;
+    let endpoint = format!("http://{}", live.address);
+    let fingerprint = register_peer(&console, &peer, &endpoint);
+    // Cross-registered, as two nodes are in practice: the peer has to know the console's key
+    // to verify the signature, and a peer that does not know us measures as `unpaired`.
+    register_peer(&peer, &console, &endpoint);
+    let router = local_router(console.clone());
+
+    let measure = format!("/api/federation/peers/{fingerprint}/measure");
+    let (status, body) = call(&router, post_json(&measure, Some(CONSOLE_ORIGIN), json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "the measurement failed: {body}");
+    let measured: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(measured["fingerprint"], fingerprint.as_str(), "{body}");
+    assert_eq!(
+        measured["state"], "ready",
+        "the peer answered, accepted us and named itself: {body}"
+    );
+    assert_eq!(measured["reachable"], true, "{body}");
+    assert_eq!(measured["seen_fingerprint"], fingerprint.as_str(), "{body}");
+    assert!(
+        measured["version"].as_str().is_some_and(|version| !version.is_empty()),
+        "a peer that answered reports its version: {body}"
+    );
+    let measured_at = measured["measured_at"].as_str().expect("a measurement is stamped");
+    assert!(
+        measured_at.ends_with('Z') && measured_at.contains('T') && measured_at.len() == 20,
+        "measured_at must be ISO-8601 UTC: {measured_at}"
+    );
+    assert_eq!(measured["reason"], Value::Null, "{body}");
+
+    live.stop().await;
+
+    let (status, body) = call(&router, get("/api/federation/peers", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let report: Value = serde_json::from_str(&body).expect("json");
+    let row = &report["peers"][0];
+    assert_eq!(
+        row["state"], "ready",
+        "the list re-measured a peer whose listener is gone instead of reading the cache: {body}"
+    );
+    assert_eq!(
+        row["measured_at"],
+        measured_at,
+        "the list must report the stamp of the measurement it read: {body}"
+    );
+    assert_eq!(row["seen_fingerprint"], fingerprint.as_str(), "{body}");
+    let _ = fs::remove_dir_all(&console.temp_root).await;
+}
+
+/// A tail that is not a fingerprint is refused by its shape, before anything is looked up.
+///
+/// `../../etc` is what a traversal looks like in a path segment, and a short or uppercased
+/// string is what a typo or a copy-paste looks like. Both must be a 400: a 404 would say the
+/// request was well formed and the peer is missing, which is a different and misleading
+/// claim, and looking it up first would make the registry answer a question about a path
+/// nobody validated.
+#[tokio::test]
+async fn a_fingerprint_that_is_not_hex_is_refused() {
+    let console = test_state();
+    let peer = test_state();
+    let live = Live::start(federation_router(peer.clone())).await;
+    let fingerprint = register_peer(&console, &peer, &format!("http://{}", live.address));
+    let router = local_router(console.clone());
+
+    let uppercase = fingerprint.to_ascii_uppercase();
+    let malformed = [
+        "/api/federation/peers/../../etc/measure".to_string(),
+        "/api/federation/peers/abc/measure".to_string(),
+        format!("/api/federation/peers/{uppercase}/measure"),
+    ];
+    for path in &malformed {
+        let (status, body) = call(&router, post_json(path, Some(CONSOLE_ORIGIN), json!({}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path} is not a fingerprint: {body}");
+        // A refusal by shape never consults the registry, so it cannot report that nobody
+        // registered it: that answer is reserved for a fingerprint that really is one.
+        assert!(
+            !body.contains("registered"),
+            "{path} was looked up instead of refused by its shape: {body}"
+        );
+    }
+
+    // The same shape of request, well formed and naming nobody: that one is a 404, and the
+    // pair is what shows the check is the shape and not "whatever is absent is a 400".
+    let absent = "a".repeat(64);
+    let (status, body) = call(
+        &router,
+        post_json(&format!("/api/federation/peers/{absent}/measure"), Some(CONSOLE_ORIGIN), json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "a fingerprint nobody registered: {body}");
+
+    // Nothing above measured the registered peer, so the list still knows nothing about it.
+    let (_, body) = call(&router, get("/api/federation/peers", Some(CONSOLE_ORIGIN), None)).await;
+    let report: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(
+        report["peers"][0]["state"],
+        Value::Null,
+        "a refused request measured a peer anyway: {body}"
+    );
+    let _ = fs::remove_dir_all(&console.temp_root).await;
+}
+
+/// A peer nobody asked about has no state, and no cause either.
+///
+/// This is the distinction the whole design rests on: `unknown` is "nobody asked", and it
+/// must not be spelled `offline`, which is a measurement that says the peer did not answer.
+/// Asking is a fact about the registry too -- a peer with no endpoint cannot be measured, and
+/// that is reported as why, not as a failure.
+#[tokio::test]
+async fn an_unmeasured_peer_is_unknown_not_offline() {
+    let console = test_state();
+    let peer = test_state();
+    let fingerprint = register_peer_maybe(&console, &peer, None);
+    let router = local_router(console.clone());
+
+    let (status, body) = call(&router, get("/api/federation/peers", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let report: Value = serde_json::from_str(&body).expect("json");
+    let row = &report["peers"][0];
+    assert_eq!(row["fingerprint"], fingerprint.as_str(), "{body}");
+    for field in ["state", "hint", "reachable", "version", "seen_fingerprint", "measured_at"] {
+        assert_eq!(row[field], Value::Null, "{field} must be absent, not guessed: {body}");
+    }
+    assert_eq!(row["reason"], "not measured yet", "{body}");
+    assert_ne!(
+        row["state"], "offline",
+        "nobody asked, so nothing may be reported offline: {body}"
+    );
+
+    // Asking anyway is not an error. There is no address to ask, which is why there is no
+    // state, and naming `offline` would give the operator a cause nobody measured.
+    let (status, body) = call(
+        &router,
+        post_json(&format!("/api/federation/peers/{fingerprint}/measure"), Some(CONSOLE_ORIGIN), json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "a peer that cannot be asked is not a failure: {body}");
+    let measured: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(measured["state"], Value::Null, "{body}");
+    assert_eq!(
+        measured["reason"], "no endpoint recorded for this peer, or this daemon has no identity",
+        "the reason is the same one the federation route gives: {body}"
+    );
+    let _ = fs::remove_dir_all(&console.temp_root).await;
+}
+
+// ---- two real processes ------------------------------------------------------------
+//
+// Everything above runs two routers in one process. That proves the protocol, not the
+// deployment: two daemons are two `AppState`s, two identities loaded from two directories,
+// and two listeners that a real client reaches over a socket. This one starts the actual
+// binary twice and talks to it.
+//
+// Ignored by default: it spawns processes, binds ports and takes seconds. Run it with
+//   cargo test --manifest-path server/Cargo.toml two_daemons -- --ignored --nocapture
+
+/// The daemon binary next to the test binary, which is `target/debug/deps/<test>`.
+fn daemon_binary() -> std::path::PathBuf {
+    let mut path = std::env::current_exe().expect("test binary path");
+    path.pop(); // deps
+    path.pop(); // debug
+    path.push("gentle-companion-server");
+    path
+}
+
+/// A daemon in its own home on its own ports, killed when this struct is dropped.
+struct Daemon {
+    child: std::process::Child,
+    home: std::path::PathBuf,
+    federation: String,
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Daemon {
+    fn start(home: &std::path::Path, admin: u16, device: u16, federation: u16) -> Self {
+        std::fs::create_dir_all(home).expect("home");
+        let child = std::process::Command::new(daemon_binary())
+            .envs([
+                ("PI_COMPANION_HOME", home.as_os_str().to_owned()),
+                ("PI_COMPANION_ADMIN_ADDR", format!("127.0.0.1:{admin}").into()),
+                ("PI_COMPANION_DEVICE_ADDR", format!("127.0.0.1:{device}").into()),
+                ("PI_COMPANION_FEDERATION_ADDR", format!("127.0.0.1:{federation}").into()),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::fs::File::create(home.join("daemon.log")).expect("log"))
+            .spawn()
+            .expect("spawn daemon");
+        Self { child, home: home.to_path_buf(), federation: format!("127.0.0.1:{federation}") }
+    }
+
+    fn identity(&self) -> federation_identity::Identity {
+        federation_identity::Identity::load_or_create(&self.home).expect("identity")
+    }
+
+    /// Waits until the federation surface answers at all. It answers 401 to a stranger, and
+    /// that is the signal: the process is listening.
+    fn wait_until_listening(&self) {
+        for _ in 0..100 {
+            if std::net::TcpStream::connect(&self.federation).is_ok() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let log = std::fs::read_to_string(self.home.join("daemon.log")).unwrap_or_default();
+        panic!("{} never listened. daemon said:
+{log}", self.federation);
+    }
+}
+
+/// Puts `peer` in `mine`'s registry.
+///
+/// The key comes from `peer`'s own identity, read through the API rather than its file.
+/// That is not a shortcut -- it is what the protocol forces: `whoami` verifies the caller,
+/// so it cannot be used to introduce a caller the answering side has never heard of. Trust
+/// has to start somewhere, and it starts out of band: an operator copies the key, or reads
+/// it over a channel that does not require being known first.
+///
+/// Both daemons run on this machine, so the read is local. Across machines it is the same
+/// operation and the same bootstrap, which is exactly what makes it worth naming here.
+fn register(mine: &Daemon, peer: &Daemon) {
+    let peer_identity = peer.identity();
+    let public_key = peer_identity.public_hex();
+    let fingerprint = peer_identity.fingerprint();
+    let dir = mine.home.join("peers").join(&fingerprint);
+    std::fs::create_dir_all(&dir).expect("peer dir");
+    std::fs::write(dir.join(federation_auth::SIGNING_KEY_FILE), &public_key).expect("key");
+    std::fs::write(dir.join("transport.key"), format!("nodekey:{}", "ab".repeat(32)))
+        .expect("transport");
+    std::fs::write(
+        dir.join("meta.json"),
+        format!(
+            r#"{{"label":"peer","added_at":"2026-12-04","level":"read","endpoint":"http://{}"}}"#,
+            peer.federation
+        ),
+    )
+    .expect("meta");
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "spawns two daemons and binds ports; run with --ignored"]
+async fn two_daemons_measure_each_other_over_a_socket() {
+    let root = std::env::temp_dir().join(format!("fed-two-{}", Uuid::new_v4().simple()));
+    let a = Daemon::start(&root.join("a"), 46001, 46002, 46004);
+    let b = Daemon::start(&root.join("b"), 46101, 46102, 46104);
+
+    let a_identity = a.identity();
+    let b_identity = b.identity();
+    assert_ne!(a_identity.fingerprint(), b_identity.fingerprint(), "two daemons, two identities");
+    assert_ne!(a_identity.public_hex(), b_identity.public_hex(), "and two keys");
+
+    // Wait before registering: `register` needs the peer to answer, and a peer that has not
+    // bound its port yet answers with a refused connection, which reads as "no peer here".
+    a.wait_until_listening();
+    b.wait_until_listening();
+
+    // Registering needs each side to answer an unregistered caller first: identity is
+    // readable by anyone, and trust is what gets added on top.
+    register(&a, &b);
+    register(&b, &a);
+
+    let measured = measure_peer(
+        &format!("http://{}", b.federation),
+        &b_identity.fingerprint(),
+        &a_identity,
+    );
+    println!("A measures B: {:?} version {:?}", measured.state, measured.version);
+    assert_eq!(
+        measured.state,
+        federation_states::PeerState::Ready,
+        "A must reach B, be accepted, and compare the key it registered"
+    );
+
+    // Trust is not free in the other direction: each node decides on its own.
+    let back = measure_peer(
+        &format!("http://{}", a.federation),
+        &a_identity.fingerprint(),
+        &b_identity,
+    );
+    println!("B measures A: {:?}", back.state);
+    assert_eq!(back.state, federation_states::PeerState::Ready, "trust is symmetric here");
+
+    // A stranger is refused by the same socket that just answered.
+    let stranger =
+        federation_identity::Identity::load_or_create(&root.join("stranger")).expect("id");
+    let refused = measure_peer(
+        &format!("http://{}", b.federation),
+        &b_identity.fingerprint(),
+        &stranger,
+    );
+    println!("a stranger measures B: {:?}", refused.state);
+    assert_eq!(
+        refused.state,
+        federation_states::PeerState::Unpaired,
+        "B refuses a stranger, and a refusal is Unpaired -- not Ready"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The direction rule belongs to the session, not to the route: a caller that asks for a
+/// session which does not exist gets 404 even when its own query contradicts itself, because
+/// a 400 would tell it to fix a request that cannot succeed. The rule is still enforced once
+/// the session is known, so both sides are pinned here.
+#[tokio::test]
+async fn activity_bounds_run_after_the_session_lookup() {
+    let state = test_state();
+    add_session(&state, "live", true).await;
+    let local = local_router(state.clone());
+    let (status, body) = call(&local, get("/api/sessions/missing/activity?since=5&before=9&limit=10", None, None)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "a contradictory query must not answer for a session that does not exist: {body}");
+    let (status, body) = call(&local, get("/api/sessions/live/activity?since=5&before=9&limit=10", None, None)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "the direction rule still applies once the session is known: {body}");
+    assert!(body.contains("not both"), "the message names the rule: {body}");
+    let _ = fs::remove_dir_all(&state.temp_root).await;
+}
+
+/// Authorization precedes the session's own rules: an unauthenticated caller must not be able
+/// to tell a rejected query from a missing one, and a 400 before the token check would confirm
+/// the route exists and name its rule to anyone who can reach the port.
+#[tokio::test]
+async fn activity_bounds_wait_for_device_authorization() {
+    let state = test_state();
+    add_session(&state, "live", true).await;
+    let remote = remote_router(state.clone());
+    let (status, body) = call(&remote, get("/api/sessions/live/activity?since=5&before=9&limit=10", Some(DEVICE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "an unauthenticated caller must not learn the route's rules: {body}");
+    let _ = fs::remove_dir_all(&state.temp_root).await;
+}
+
+/// Fills a running daemon's registry with real peers, for looking at the console.
+///
+/// Not a test: it asserts almost nothing and it needs daemons already running. It lives here
+/// because the crate is the only thing that can read a daemon's own identity through its API
+/// -- `ring` writes a PKCS#8 shape that a shell tool cannot parse, and reading the key file
+/// from outside would be a second implementation of the identity contract.
+///
+///   /tmp/fed-ui.sh &
+///   cargo test --manifest-path server/Cargo.toml seed_peers -- --ignored --nocapture
+#[test]
+#[ignore = "seeds a running daemon's registry; needs /tmp/fed-ui/a and /tmp/fed-ui/b"]
+fn seed_peers_for_the_console() {
+    /// Registers `peer_home`'s identity in `mine`'s registry.
+    ///
+    /// The key must come from the peer, not from `mine`: registering a daemon as its own peer
+    /// produces a `ready`-shaped entry that can never authenticate, and the registry refuses it
+    /// anyway because the key would not hash to the directory name.
+    fn seed(mine: &std::path::Path, peer_home: &std::path::Path, label: &str, level: &str, endpoint: &str) {
+        let identity = federation_identity::Identity::load_or_create(peer_home).expect("identity");
+        let dir = mine.join("peers").join(identity.fingerprint());
+        std::fs::create_dir_all(&dir).expect("peer dir");
+        std::fs::write(dir.join(federation_auth::SIGNING_KEY_FILE), identity.public_hex())
+            .expect("key");
+        std::fs::write(dir.join("transport.key"), format!("nodekey:{}", "ab".repeat(32)))
+            .expect("transport");
+        std::fs::write(
+            dir.join("meta.json"),
+            format!(
+                r#"{{"label":"{label}","added_at":"2026-12-05","level":"{level}","endpoint":"{endpoint}"}}"#
+            ),
+        )
+        .expect("meta");
+        println!("  registered {label} ({level}) in {}", mine.display());
+    }
+
+    let a = std::path::Path::new("/tmp/fed-ui/a");
+    let b = std::path::Path::new("/tmp/fed-ui/b");
+    if !a.exists() || !b.exists() {
+        panic!("start /tmp/fed-ui.sh first: it creates both daemons and their identities");
+    }
+    seed(a, b, "portatil", "write", "http://127.0.0.1:46424");
+    seed(b, a, "casa-ricardoHP", "read", "http://127.0.0.1:46324");
+
+    // A peer that is registered and cannot be reached: the console has to show a state that
+    // is not `ready`, or the screen is only ever seen on the happy path.
+    //
+    // Its key comes from a real identity, because the registry checks that a directory's key
+    // hashes to the directory's own name -- a hand-written "0"..64 is refused, and rightly
+    // so: it would be a peer nobody could ever verify against.
+    let ghost = std::path::Path::new("/tmp/fed-ui/c");
+    std::fs::create_dir_all(ghost).expect("ghost home");
+    let ghost_identity = federation_identity::Identity::load_or_create(ghost).expect("identity");
+    let dead = a.join("peers").join(ghost_identity.fingerprint());
+    std::fs::create_dir_all(&dead).expect("dead peer");
+    std::fs::write(dead.join(federation_auth::SIGNING_KEY_FILE), ghost_identity.public_hex())
+        .expect("key");
+    std::fs::write(dead.join("transport.key"), format!("nodekey:{}", "cd".repeat(32)))
+        .expect("transport");
+    std::fs::write(
+        dead.join("meta.json"),
+        r#"{"label":"nodo-antiguo","added_at":"2026-11-20","level":"read","endpoint":"http://127.0.0.1:46999"}"#,
+    )
+    .expect("meta");
+    println!("  registered nodo-antiguo (closed port) in {}", a.display());
+}
+
+// ---- federation settings: the backend the settings panel reads ----------------------
+//
+// Two things the panel cannot get anywhere else. The console cannot sign a federated
+// request, so who this machine is comes from a console route; and a switch whose absence a
+// client reads as `false` is a claim nobody made, so both new settings are always in the
+// payload and both identity fields are present even when they hold nothing.
+
+/// The console's own view of this daemon's federation identity.
+async fn console_identity(state: &AppState) -> (StatusCode, String) {
+    call(&local_router(state.clone()), get("/api/federation/identity", Some(CONSOLE_ORIGIN), None)).await
+}
+
+#[tokio::test]
+async fn the_console_reports_this_daemons_identity() {
+    let state = test_state();
+    state.federation_listening.store(true, std::sync::atomic::Ordering::Relaxed);
+    let identity = state.identity.clone().expect("the daemon has an identity");
+
+    let (status, body) = console_identity(&state).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let report: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(report["fingerprint"], identity.fingerprint().as_str(), "{body}");
+    // The key must hash to the fingerprint shown beside it: a pair that does not hash is
+    // two claims, and only one of them can be true.
+    let public = report["publicKey"].as_str().expect("a public key");
+    assert_eq!(public.len(), 64, "64 hex characters, the registry's shape: {body}");
+    let bytes: Vec<u8> = (0..32)
+        .map(|index| u8::from_str_radix(&public[index * 2..index * 2 + 2], 16).expect("hex"))
+        .collect();
+    assert_eq!(
+        federation_auth::sha256_hex(&bytes),
+        identity.fingerprint(),
+        "the advertised key does not hash to the advertised fingerprint: {body}"
+    );
+    assert_eq!(report["address"], federation_addr(), "{body}");
+    assert_eq!(report["listening"], true, "the listener is bound: {body}");
+    assert_eq!(report["restartRequired"], false, "{body}");
+    assert_eq!(report["reason"], Value::Null, "there is nothing to explain: {body}");
+}
+
+#[tokio::test]
+async fn a_daemon_without_identity_says_so() {
+    // A daemon without an identity is a real state, not a broken screen: it cannot federate
+    // and it must say why instead of drawing an empty card.
+    let mut state = test_state();
+    state.identity = None;
+
+    let (status, body) = console_identity(&state).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let report: Value = serde_json::from_str(&body).expect("json");
+    // Present and null, never absent: a client that defaults cannot tell a missing key from
+    // a value, and `fingerprint: null` is the claim "there is none".
+    assert!(report.get("fingerprint").is_some(), "the key is present and null, not absent: {body}");
+    assert_eq!(report["fingerprint"], Value::Null, "{body}");
+    assert!(report.get("publicKey").is_some(), "the key is present and null, not absent: {body}");
+    assert_eq!(report["publicKey"], Value::Null, "{body}");
+    assert_eq!(report["reason"], "this daemon has no federation identity", "{body}");
+    // A missing identity is not a missing listener, and the two must not be conflated.
+    assert_eq!(report["address"], federation_addr(), "{body}");
+}
+
+#[tokio::test]
+async fn a_disabled_federation_reports_restart_required() {
+    // Runtime bind/unbind is not implemented, so turning the switch off while the listener
+    // runs is a disagreement the daemon reports instead of pretending the switch took.
+    let state = test_state();
+    state.federation_listening.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (status, _) = call(
+        &local_router(state.clone()),
+        put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({ "federationEnabled": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = console_identity(&state).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let report: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(report["listening"], true, "the listener is still bound: {body}");
+    assert_eq!(
+        report["restartRequired"], true,
+        "a switch that is off while the listener runs needs a restart: {body}"
+    );
+
+    // Nothing bound: the same setting is already in effect, so `restartRequired` is about
+    // the disagreement and not about the setting existing.
+    state.federation_listening.store(false, std::sync::atomic::Ordering::Relaxed);
+    let (_, body) = console_identity(&state).await;
+    let report: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(report["listening"], false, "{body}");
+    assert_eq!(report["restartRequired"], false, "{body}");
+}
+
+#[tokio::test]
+async fn the_default_level_refuses_anything_but_read_or_write() {
+    let state = test_state();
+    let router = local_router(state.clone());
+    for refused in ["admin", "", "wRite"] {
+        let (status, body) = call(
+            &router,
+            put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({ "federationDefaultLevel": refused })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused:?} must be refused: {body}");
+        assert!(
+            body.contains("\"read\"") && body.contains("\"write\""),
+            "the refusal names both accepted values: {body}"
+        );
+        // A refused write leaves the stored value alone: a 400 that half-applied would be a
+        // level nobody chose.
+        assert_eq!(
+            state.settings.read().await.federation_default_level,
+            "read",
+            "a refused value must not be stored: {body}"
+        );
+    }
+    for accepted in ["read", "write"] {
+        let (status, body) = call(
+            &router,
+            put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({ "federationDefaultLevel": accepted })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{accepted} must be accepted: {body}");
+        let reply: Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(
+            reply["settings"]["federationDefaultLevel"], accepted,
+            "the value is stored exactly as typed: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn changing_the_default_level_does_not_touch_a_registered_peer() {
+    // A default that rewrites existing rows is a silent permission change: a peer granted
+    // `write` would lose it the moment an operator said what new peers get.
+    let console = test_state();
+    let peer = test_state();
+    let fingerprint = register_peer_at_level(&console, &peer, "write", None);
+    let router = local_router(console.clone());
+
+    let (status, _) = call(
+        &router,
+        put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({ "federationDefaultLevel": "read" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        console.settings.read().await.federation_default_level, "read",
+        "the default itself must change"
+    );
+
+    let (status, body) = call(&router, get("/api/federation/peers", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let report: Value = serde_json::from_str(&body).expect("json");
+    let row = &report["peers"][0];
+    assert_eq!(row["fingerprint"], fingerprint.as_str(), "{body}");
+    assert_eq!(row["level"], "write", "the default rewrote a registered peer's grant: {body}");
+}
+
+#[test]
+fn settings_always_serialise_both_federation_fields() {
+    // An omitted key and a default value are indistinguishable to a client that defaults, so
+    // omitting one paints a switch "off" that nobody turned off.
+    let settings = serde_json::to_value(Settings::default()).expect("json");
+    assert!(
+        settings.get("federationEnabled").is_some(),
+        "the key must be present, not merely defaulted: {settings}"
+    );
+    assert_eq!(settings["federationEnabled"], json!(true), "{settings}");
+    assert!(
+        settings.get("federationDefaultLevel").is_some(),
+        "the key must be present, not merely defaulted: {settings}"
+    );
+    assert_eq!(settings["federationDefaultLevel"], json!("read"), "{settings}");
+}
+
+#[test]
+fn a_state_file_written_before_these_settings_still_loads() {
+    // Every daemon in the field has a state.json without the federation keys. They are
+    // defaulted, not required: a hard failure here drops the whole file on the floor,
+    // `load` falls back to `Persisted::default()`, and every setting the operator chose is
+    // gone with one warning in a log nobody is reading.
+    let legacy = json!({
+        "settings": {
+            "publicUrl": "https://casa.example",
+            "pairingTtlMinutes": 12,
+            "maxUploadMb": 42,
+            "allowedUploadTypes": ["image/*"],
+            "bridgeEnabled": false,
+            "tailcatEnabled": false,
+            "tailcatAddress": "",
+            "tailcatPort": 0,
+            "deviceBind": "",
+            "pairingHttps": false,
+            "tlsSelfSigned": false
+        },
+        "devices": []
+    });
+    let persisted: config::Persisted = serde_json::from_value(legacy).expect("an older state file must still parse");
+    assert_eq!(persisted.settings.max_upload_mb, 42, "the stored value must survive");
+    assert!(!persisted.settings.bridge_enabled, "the stored value must survive");
+    assert!(persisted.settings.federation_enabled, "absent means the default, which is on");
+    assert_eq!(persisted.settings.federation_default_level, "read", "absent means the narrow default");
+}

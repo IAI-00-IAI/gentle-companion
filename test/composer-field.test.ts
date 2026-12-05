@@ -60,6 +60,26 @@ test('the caret colour is never made transparent', () => {
 	assert.doesNotMatch(caret[0], /transparent/, 'a transparent caret would hide the text cursor entirely');
 });
 
+test('the dark field has a boundary, since its fill cannot separate it', () => {
+	// Measured: the dark field is #000000 on a #20161e panel. dE is 11.7 - the
+	// highest any darker fill can reach, because black is the floor. The contrast
+	// ratio is 1.19:1 and no background change improves it, so a fill-only fix is
+	// impossible in this theme. A border is the only thing that can delimit it.
+	assert.match(
+		sessionPage,
+		/:global\(\[data-theme='dark'\]\)\s*\.prompt-row textarea\s*\{[^}]*border-color:\s*#7d5874/,
+		'the dark field needs a #7d5874 border: 3.52:1 against the black field and 2.95:1 against the panel, meeting WCAG 1.4.11 for a component boundary'
+	);
+	// The light theme keeps no visible border; its tint already separates at dE 15.2.
+	const base = sessionPage.match(/\.prompt-row textarea \{[^}]*\}/);
+	assert.ok(base);
+	assert.match(
+		base[0],
+		/border:\s*1px solid transparent/,
+		'the base rule must reserve the border width so the dark override does not resize the field'
+	);
+});
+
 test('every composer custom property is actually defined', () => {
 	// Caught a real regression: the panel was left pointing at `--composer-bg`
 	// after that token was removed, so the panel rendered BLACK in both themes.

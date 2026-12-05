@@ -1,4 +1,11 @@
 mod activity;
+mod federation_auth;
+mod listen_policy;
+mod peers;
+mod federation_client;
+mod federation_identity;
+mod federation_probe;
+mod federation_states;
 mod usage;
 mod automation;
 mod assets;
@@ -43,21 +50,60 @@ use uuid::Uuid;
 
 /// Loopback listen address, overridable for isolated runs (demo screenshots, a second
 /// build next to a running daemon). Only loopback addresses are accepted.
+/// A value that is set and refused is announced.
+///
+/// The loopback-only rule is deliberate and stays. What it must not do is keep quiet: the
+/// most natural spelling in the world, `ADMIN_ADDR=localhost:43721`, is set, is read, and
+/// is discarded, so the daemon binds the default and exits claiming another daemon owns
+/// the port. The operator then looks at the port, which is occupied for the usual reason,
+/// and never at the variable that was thrown away.
+///
+/// A variable nobody reads and a value silently refused look identical from outside, and
+/// neither leaves a trace to grep. This line is the only place either can be seen.
 fn listen_addr(var: &str, default: &'static str) -> &'static str {
-    std::env::var(var)
-        .ok()
-        .filter(|value| value.starts_with("127.0.0.1:") && value[10..].parse::<u16>().is_ok())
-        .map(|value| &*Box::leak(value.into_boxed_str()))
-        .unwrap_or(default)
+    let Ok(value) = std::env::var(var) else { return default };
+    match crate::listen_policy::judge(&value) {
+        crate::listen_policy::Verdict::Accepted { addr, resolved_to } => {
+            if addr == value {
+                eprintln!("gentle-companion-server: {var}={value:?} accepted, binding {addr}");
+            } else {
+                eprintln!(
+                    "gentle-companion-server: {var}={value:?} resolved to {resolved_to}, binding {addr}"
+                );
+            }
+            &*Box::leak(addr.into_boxed_str())
+        }
+        crate::listen_policy::Verdict::Refused { value: refused, reason } => {
+            eprintln!(
+                "gentle-companion-server: ERROR {var}={refused:?} refused ({}), using {default}",
+                reason.describe()
+            );
+            default
+        }
+    }
 }
 
 static LOCAL_ADDR_CELL: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+static FEDERATION_ADDR_CELL: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 static REMOTE_ADDR_CELL: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
 fn local_addr() -> &'static str { LOCAL_ADDR_CELL.get_or_init(|| listen_addr("PI_COMPANION_ADMIN_ADDR", "127.0.0.1:43721")) }
 /// Loopback default for the device surface; overridden by `remote_bind_addr` when the
 /// public URL points at a LAN IP address.
 fn remote_addr() -> &'static str { REMOTE_ADDR_CELL.get_or_init(|| listen_addr("PI_COMPANION_DEVICE_ADDR", "127.0.0.1:43722")) }
+
+/// Federation surface: loopback only, reached through a tunnel.
+///
+/// Deliberately NOT the device surface. `tailcat_port()` falls back to `device_port()`,
+/// so a federated peer arriving through the tunnel would otherwise land on the surface
+/// that mints pairing credentials. With its own listener the worst case for a peer is a
+/// 401 instead of a credential.
+///
+/// `listen_addr` refuses anything that is not `127.0.0.1`, and that is wanted here: the
+/// tunnel forwards to loopback, so nothing needs to be exposed on an interface.
+fn federation_addr() -> &'static str {
+    FEDERATION_ADDR_CELL.get_or_init(|| listen_addr("PI_COMPANION_FEDERATION_ADDR", "127.0.0.1:43724"))
+}
 
 /// Host:port parsed out of an `http(s)://host:port` URL, ignoring path/query.
 /// Returns `None` if the URL has no usable authority.
@@ -219,6 +265,26 @@ struct AppState {
     shutdown_tx: broadcast::Sender<()>,
     temp_root: PathBuf,
     data_dir: PathBuf,
+    /// Nonces already accepted on the federation surface. One per process, on purpose:
+    /// a cache built per request would accept every replay, since each nonce would be
+    /// new to it. The anti-replay only exists because this lives as long as the daemon.
+    replay: Arc<federation_auth::ReplayCache>,
+    /// This daemon's own signing identity. Not a peer: a peer is someone we trust, and
+    /// this is who we are. It is what `whoami` reports, and the one value a caller can
+    /// compare to tell which machine answered.
+    identity: Option<Arc<federation_identity::Identity>>,
+    /// Whether the federation listener is bound in this process.
+    ///
+    /// Set by the successful bind and never cleared: the daemon does not bind or unbind at
+    /// runtime, so a switch turned off while this is true is a restart away from taking
+    /// effect, and the console reports that disagreement instead of guessing.
+    federation_listening: Arc<std::sync::atomic::AtomicBool>,
+    /// What has been measured about each peer, by fingerprint, for the console to read.
+    ///
+    /// In memory and empty on start, deliberately. A state is a fact about a moment, and one
+    /// from yesterday read as today is the whole failure this design avoids; a daemon that
+    /// just started has measured nothing, and saying so is the honest answer.
+    measurements: Arc<Mutex<HashMap<String, Measurement>>>,
 }
 
 impl AppState {
@@ -228,6 +294,17 @@ impl AppState {
         let (browser_tx, _) = broadcast::channel(1024);
         let (kick_tx, _) = broadcast::channel(64);
         let (shutdown_tx, _) = broadcast::channel(2);
+        // A daemon without an identity cannot federate, but sessions and pairing must not
+        // die for it: the federation surface answers 503 and the rest keeps working.
+        let identity = match federation_identity::Identity::load_or_create(&data_dir) {
+            Ok(identity) => Some(Arc::new(identity)),
+            Err(error) => {
+                eprintln!(
+                    "gentle-companion-server: no federation identity, the federation surface will refuse ({error})"
+                );
+                None
+            }
+        };
         Self {
             automations: Arc::new(Mutex::new(automation::Store::default())),
             sessions: Arc::new(RwLock::new(HashMap::new())),
@@ -254,6 +331,10 @@ impl AppState {
             shutdown_tx,
             temp_root,
             data_dir,
+            replay: Arc::new(federation_auth::ReplayCache::new()),
+            identity,
+            federation_listening: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            measurements: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -464,7 +545,7 @@ async fn main() {
     });
     print_banner(&state).await;
     let tailcat_state = state.clone();
-    tokio::spawn(async move { start_tailcat_if_enabled(&tailcat_state).await; });
+    tokio::spawn(async move { let _ = start_tailcat_if_enabled(&tailcat_state).await; });
     // `tailcat serve` forwards to 127.0.0.1, so when the primary bind is a LAN IP the
     // device surface must also be reachable on loopback at the same port.
     let tunnel_state = state.clone();
@@ -480,6 +561,48 @@ async fn main() {
             tokio::spawn(async move { start_tls_listener(tls_state, mode, port).await; });
         }
     }
+
+    // Federation surface. Binding is optional on purpose: a new surface must never stop
+    // the ones that predate it, so a taken port is reported and the daemon keeps serving.
+    let federation = federation_router(state.clone());
+    let mut federation_shutdown = state.shutdown_tx.subscribe();
+    match tokio::net::TcpListener::bind(federation_addr()).await {
+        Ok(listener) => {
+            // The observable truth the console reports as `listening`. Written here, by the bind
+            // that worked, and never cleared: this daemon does not unbind at runtime, so a
+            // switch turned off later is a restart away from taking effect, not already in it.
+            state.federation_listening.store(true, std::sync::atomic::Ordering::Relaxed);
+            tokio::spawn(async move {
+                let _ = axum::serve(listener.tap_io(|tcp| { let _ = tcp.set_nodelay(true); }), federation)
+                    .with_graceful_shutdown(async move { let _ = federation_shutdown.recv().await; })
+                    .await;
+            });
+        }
+        Err(error) => {
+            eprintln!(
+                "gentle-companion-server: federation surface not started on {} ({error}). \
+                 The console and device surfaces are unaffected.",
+                federation_addr()
+            );
+        }
+    }
+
+    // The addresses this process actually bound, not the ones the environment suggests.
+    // An environment variable with a plausible name that nothing reads is indistinguishable
+    // from one that works: it is ignored, the default is used, and the resulting symptom
+    // names something else entirely. Printing the three resolved values is what makes a
+    // missed override visible, and it is read from the same cells the listeners use.
+    eprintln!(
+        "gentle-companion-server: listening on console {}, device {}, federation {}",
+        local_addr(),
+        remote_addr(),
+        federation_addr()
+    );
+    // Where the state lives, because two inherited variables decide it
+    // (`GENTLE_PI_AGENT_HOME`, `PI_CODING_AGENT_DIR`). A daemon started from a shell that
+    // sets one for another purpose writes its sessions elsewhere, reports nothing, and the
+    // symptom is "I lost my sessions".
+    eprintln!("gentle-companion-server: state under {}", state.data_dir.display());
 
     // Small, latency-sensitive frames (questions, answers, deltas): disable Nagle.
     let (local_result, remote_result) = tokio::join!(
@@ -587,6 +710,516 @@ async fn start_tls_listener(state: AppState, mode: tls::TlsMode, port: u16) {
     }
 }
 
+/// What a peer asks first: who is on the other side of this tunnel.
+///
+/// The federation surface answers identity, and only to a peer that proves it.
+///
+/// It used to answer anyone: a healthcheck anyone can read also tells anyone whether a
+/// peer is here, which is the one fact this surface should not volunteer. Reachability
+/// is `tailcat ping`'s job, and that never reaches the daemon.
+///
+/// The fingerprint returned is the one the signature proved, so a caller can compare it
+/// with the peer it meant to reach: a well-formed answer from the wrong machine is
+/// worse than silence, because it looks like an answer.
+/// Who is calling, or the refusal to return.
+///
+/// One place, because every federation route must refuse the same requests the same way:
+/// a second copy would drift, and a route that refused less would be the way in.
+async fn verified_federation_caller(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    path: &str,
+) -> Result<federation_auth::Peer, axum::response::Response> {
+    let header = |name: &'static str| headers.get(name).and_then(|value| value.to_str().ok());
+    // GET, so the body is empty and hashes the empty string. The path is the one the route
+    // is mounted at, spelled the way the router spells it: a signature covers the path, so
+    // a mismatch here refuses every caller.
+    let request = match federation_auth::SignedRequest::from_parts(
+        "GET",
+        path,
+        &[],
+        header(federation_auth::HEADER_KEY),
+        header(federation_auth::HEADER_TIME),
+        header(federation_auth::HEADER_NONCE),
+        header(federation_auth::HEADER_SIGNATURE),
+    ) {
+        Ok(request) => request,
+        Err(error) => return Err(refused_federation_request(&error)),
+    };
+
+    let peers_dir = state.data_dir.join("peers");
+    let replay = state.replay.clone();
+    let verified = tokio::task::spawn_blocking(move || {
+        federation_auth::verify(&request, &peers_dir, &replay, federation_auth::now_secs())
+    })
+    .await;
+
+    match verified {
+        Ok(Ok(peer)) => Ok(peer),
+        Ok(Err(error)) => Err(refused_federation_request(&error)),
+        // A panic in the verifier is not a verdict. Refusing is the only answer that does
+        // not turn a broken check into an accepted request.
+        Err(_) => Err(refused_federation_request(&federation_auth::AuthError::BadSignature)),
+    }
+}
+
+async fn federation_whoami(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    // The caller is verified and then not used: this route answers about this machine, and
+    // the caller only has to be someone we trust to hear it.
+    if let Err(refusal) = verified_federation_caller(&state, &headers, "/federation/whoami").await {
+        return refusal;
+    }
+    // Reporting the caller's fingerprint here would answer "my identity" with theirs, so
+    // every comparison would fail -- and with one identity in the tests both values are the
+    // same, which is why no test saw it.
+    let Some(own) = state.identity.as_ref() else {
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(serde_json::json!({ "error": NO_IDENTITY_REASON })),
+        )
+            .into_response();
+    };
+    match federation_states::whoami(
+        &own.fingerprint(),
+        env!("CARGO_PKG_VERSION"),
+        &own.public_hex(),
+    ) {
+        Ok(identity) => axum::Json(identity).into_response(),
+        Err(_) => refused_federation_request(&federation_auth::AuthError::BadFingerprint),
+    }
+}
+
+/// How long one probe may take.
+///
+/// Longer than a loopback call on purpose: a peer is another machine behind a tunnel, and
+/// a deadline tuned for the same host reports a slow peer as a missing one. Short enough
+/// that a list of unreachable peers does not hold the response open.
+const FEDERATION_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Why a peer cannot be measured at all, on either surface.
+///
+/// A fact about the registry, not a failed measurement: it is reported with a reason and no
+/// state. `offline` would name a cause nobody observed, because nothing was asked.
+const NO_ENDPOINT_REASON: &str =
+    "no endpoint recorded for this peer, or this daemon has no identity";
+
+/// Why there is no identity to report, on the console route and the federation surface alike.
+///
+/// One spelling for one state: a daemon that could not load or create its key cannot federate,
+/// and the two surfaces must not describe that in two different sentences.
+const NO_IDENTITY_REASON: &str = "this daemon has no federation identity";
+
+/// Why a peer has no state yet: nobody asked. It is not `offline`.
+const NOT_MEASURED_REASON: &str = "not measured yet";
+
+/// One measurement of one peer, kept so a list can be drawn without asking again.
+#[derive(Clone, Debug)]
+struct Measurement {
+    state: federation_states::PeerState,
+    version: Option<String>,
+    /// The fingerprint the peer actually answered with, beside the one that was registered.
+    ///
+    /// One name in Rust and the same name in JSON, and the same one the signed
+    /// `/federation/peers` reports. Two spellings for one value is a second writer: the day
+    /// somebody compares the wrong one, the pair that `identity-mismatch` exists to show
+    /// reads as agreement.
+    seen_fingerprint: Option<String>,
+    /// ISO-8601 UTC, when it was measured. Stamped here and never persisted.
+    measured_at: String,
+}
+
+/// A registry that cannot be read is not an empty one.
+///
+/// Reporting zero peers would say "nobody is registered", which is a different and
+/// reassuring claim about a machine that may well have peers it cannot list.
+fn peer_registry_unreadable(error: &str) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    (
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+        axum::Json(serde_json::json!({ "error": format!("peer registry unreadable: {error}") })),
+    )
+        .into_response()
+}
+
+/// The state of every peer in the registry, measured now.
+///
+/// Nothing here is cached and nothing is inferred from `last_seen`: a state is a
+/// measurement, so it is taken when asked. `level` is not measured -- it is the owner's
+/// decision, and it is reported beside the state rather than folded into it, because a
+/// peer whose level is `write` and whose state is `offline` is both things at once.
+///
+/// A peer with no endpoint is reported as `unknown` with a reason. It is not unreachable:
+/// nothing was asked, and saying "offline" would name a cause nobody measured.
+async fn federation_peers(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    if let Err(refusal) = verified_federation_caller(&state, &headers, "/federation/peers").await {
+        return refusal;
+    }
+
+    let peers = match peers::list_peers(&state.data_dir.join("peers")) {
+        Ok(peers) => peers,
+        Err(error) => return peer_registry_unreadable(&error),
+    };
+
+    let identity = state.identity.clone();
+    let mut reports = Vec::with_capacity(peers.len());
+    for peer in peers {
+        let fingerprint = peer.fingerprint.clone();
+        let level = peer.meta.level.clone();
+        let label = peer.meta.label.clone();
+        let last_seen = peer.meta.last_seen.clone();
+
+        let measured = match (identity.clone(), peer.meta.endpoint.clone()) {
+            (Some(identity), Some(endpoint)) => {
+                let expected = fingerprint.clone();
+                tokio::task::spawn_blocking(move || {
+                    measure_peer(&endpoint, &expected, &identity)
+                })
+                .await
+                .ok()
+            }
+            _ => None,
+        };
+
+        let (state_code, hint, reachable, version, seen, reason) = match measured {
+            Some(measured) => (
+                Some(measured.state.code()),
+                Some(measured.state.hint()),
+                Some(measured.state.is_reachable()),
+                measured.version,
+                measured.seen,
+                None,
+            ),
+            None => (
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(NO_ENDPOINT_REASON),
+            ),
+        };
+
+        reports.push(serde_json::json!({
+            "fingerprint": fingerprint,
+            "label": label,
+            "level": level,
+            "last_seen": last_seen,
+            "state": state_code,
+            "hint": hint,
+            "reachable": reachable,
+            "version": version,
+            // `fingerprint` is the one we registered; `seen_fingerprint` is the one that
+            // answered. They differ only in `identity-mismatch`, and that state's remedy is
+            // "look at both" -- a screen that says "investigate" without the pair gives the
+            // operator nothing to investigate.
+            "seen_fingerprint": seen,
+            "reason": reason,
+        }));
+    }
+
+    axum::Json(serde_json::json!({ "peers": reports })).into_response()
+}
+
+struct Measured {
+    state: federation_states::PeerState,
+    version: Option<String>,
+    /// The fingerprint the peer actually answered with, when it answered at all.
+    ///
+    /// Reported beside the registered one because `IdentityMismatch` is the only state whose
+    /// remedy is "look at both". A screen that says "investigate" without showing the two
+    /// values gives the operator nothing to investigate; the pair is the evidence.
+    seen: Option<String>,
+}
+
+/// Runs the ladder for one peer. Synchronous: it is called inside `spawn_blocking`.
+fn measure_peer(
+    endpoint: &str,
+    expected: &str,
+    identity: &federation_identity::Identity,
+) -> Measured {
+    use crate::federation_states::Probe;
+
+    let reach = federation_client::DirectHttp { endpoint: endpoint.to_string() };
+    // The answer is fetched once and read twice: the `whoami` rung asks whether it arrived,
+    // the `identity` rung compares it. Asking twice would let a peer answer differently on
+    // the second call and be judged on a reply the first rung never saw.
+    let cached: std::cell::RefCell<Option<Result<federation_client::Answer, federation_client::CallFailure>>> =
+        std::cell::RefCell::new(None);
+
+    let probes = federation_probe::probe_peer(
+        &reach,
+        |timeout| {
+            let answer = federation_client::whoami(endpoint, identity, timeout);
+            let probe = if answer.is_ok() { Probe::Reached } else { Probe::Failed };
+            *cached.borrow_mut() = Some(answer);
+            probe
+        },
+        |_timeout| match cached.borrow().as_ref() {
+            // Validated on the way in, so a well-formed answer that is not this peer is a
+            // real mismatch, and an unreadable one never reaches this rung.
+            Some(Ok(answer)) if answer.fingerprint == expected => Probe::Reached,
+            Some(Ok(_)) => Probe::Failed,
+            _ => Probe::NotRun,
+        },
+        FEDERATION_PROBE_TIMEOUT,
+    );
+
+    let version = cached
+        .borrow()
+        .as_ref()
+        .and_then(|answer| answer.as_ref().ok())
+        .map(|answer| answer.version.clone());
+
+    let seen = cached
+        .borrow()
+        .as_ref()
+        .and_then(|answer| answer.as_ref().ok())
+        .map(|answer| answer.fingerprint.clone());
+
+    Measured {
+        state: federation_states::evaluate(probes.transport, probes.port, probes.whoami, probes.identity),
+        version,
+        seen,
+    }
+}
+
+/// One peer as the console reads it.
+///
+/// The measurement is handed in rather than looked up, so the caller decides which one
+/// applies: the list joins the cache by fingerprint, and a measure answers with the one it
+/// just took.
+fn peer_report(
+    peer: &peers::Peer,
+    measurement: Option<&Measurement>,
+    unmeasured_reason: &str,
+) -> serde_json::Value {
+    let (state, hint, reachable, version, seen_fingerprint, measured_at, reason) = match measurement
+    {
+        Some(measurement) => (
+            Some(measurement.state.code()),
+            Some(measurement.state.hint()),
+            Some(measurement.state.is_reachable()),
+            measurement.version.clone(),
+            measurement.seen_fingerprint.clone(),
+            Some(measurement.measured_at.as_str()),
+            None,
+        ),
+        // `null` and not `unknown`: nobody asked, so there is no state, and a code would read
+        // as an answer to a question that was never put. The reason says which question is
+        // open -- "not measured yet" or "there is nowhere to ask".
+        None => (None, None, None, None, None, None, Some(unmeasured_reason)),
+    };
+
+    serde_json::json!({
+        "fingerprint": peer.fingerprint,
+        "label": peer.meta.label,
+        "level": peer.meta.level,
+        "last_seen": peer.meta.last_seen,
+        "state": state,
+        "hint": hint,
+        "reachable": reachable,
+        "version": version,
+        "seen_fingerprint": seen_fingerprint,
+        "measured_at": measured_at,
+        "reason": reason,
+    })
+}
+
+/// ISO-8601 UTC, to the second.
+///
+/// Seconds and not nanoseconds: the value exists to say how old a measurement is, and
+/// sub-second precision on a probe whose deadline is three seconds is noise.
+fn measured_at_now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// The fingerprint out of the measure route's tail, or `None` when it is not one.
+///
+/// Validated as a whole tail and not as a router path segment, because that is what arrives:
+/// `../../etc` is a traversal spelling, and a segment extractor would only ever see it
+/// already chopped up or normalised. Refusing it by shape -- before the registry is read and
+/// before any path is built -- means it never becomes one.
+fn measured_fingerprint(tail: &str) -> Option<&str> {
+    let fingerprint = tail.strip_suffix("/measure")?;
+    let is_lowercase_hex = fingerprint
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    (fingerprint.len() == 64 && is_lowercase_hex).then_some(fingerprint)
+}
+
+/// Every peer in the registry, beside whatever was last measured -- and no network.
+///
+/// The split from the signed `/federation/peers` is the point of this route. That one
+/// measures while it lists, so one slow or offline peer holds the whole answer open for
+/// `FEDERATION_PROBE_TIMEOUT`, and it asks the caller to sign a federated request to draw a
+/// console screen. This one reads the cache and asks nobody anything.
+///
+/// A peer that was never measured is reported with `state: null` and `reason: "not measured
+/// yet"`, never as `offline`: nobody asked, and `offline` is a measurement that says the peer
+/// did not answer.
+async fn api_federation_peers(
+    axum::extract::State(state): axum::extract::State<AppState>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    let registry = match peers::list_peers(&state.data_dir.join("peers")) {
+        Ok(registry) => registry,
+        Err(error) => return peer_registry_unreadable(&error),
+    };
+
+    let measurements = state.measurements.lock().await;
+    let reports: Vec<serde_json::Value> = registry
+        .iter()
+        .map(|peer| peer_report(peer, measurements.get(&peer.fingerprint), NOT_MEASURED_REASON))
+        .collect();
+    axum::Json(serde_json::json!({ "peers": reports })).into_response()
+}
+
+/// This daemon's own identity, for the settings panel.
+///
+/// The console cannot sign a federated request, and what the panel needs is who this machine
+/// is, not who it trusts. Both halves are reported together because a key and a fingerprint
+/// that do not hash to each other are two claims, and only one of them can be true.
+///
+/// A daemon without an identity is a real state, not a broken screen: the fields are present
+/// and `null` with a `reason`. A client that defaults cannot tell an absent key from a value,
+/// so an omitted key would draw an empty card instead of saying why.
+async fn api_federation_identity(
+    axum::extract::State(state): axum::extract::State<AppState>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    let listening = state.federation_listening.load(std::sync::atomic::Ordering::Relaxed);
+    let enabled = state.settings.read().await.federation_enabled;
+    let (fingerprint, public_key, reason) = match state.identity.as_ref() {
+        Some(identity) => (
+            Value::String(identity.fingerprint()),
+            Value::String(identity.public_hex()),
+            Value::Null,
+        ),
+        None => (Value::Null, Value::Null, Value::String(NO_IDENTITY_REASON.to_string())),
+    };
+    axum::Json(serde_json::json!({
+        "fingerprint": fingerprint,
+        "publicKey": public_key,
+        "address": federation_addr(),
+        "listening": listening,
+        // Off while the listener still answers: one restart makes the setting and the state
+        // agree. Not carried out here, because runtime bind/unbind is not implemented.
+        "restartRequired": !enabled && listening,
+        "reason": reason,
+    }))
+    .into_response()
+}
+
+/// Measure one peer, on request, and keep the answer.
+///
+/// The only console route that touches the network, and it names one peer: the operator asked
+/// for that one, so a slow peer costs one request rather than every list. It answers with
+/// that peer alone, in the same shape as one element of the list: the console updates one
+/// row, and answering with the whole registry would make it diff a list to find which row
+/// changed.
+async fn api_federation_measure(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    axum::extract::Path(tail): axum::extract::Path<String>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    let Some(fingerprint) = measured_fingerprint(&tail) else {
+        // Before any lookup: a 404 would tell a caller the request was well formed and the
+        // peer is missing, and it would make the registry answer a question about a path
+        // nobody validated.
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({
+                "error": "a fingerprint is 64 lowercase hex characters, followed by /measure"
+            })),
+        )
+            .into_response();
+    };
+
+    let registry = match peers::list_peers(&state.data_dir.join("peers")) {
+        Ok(registry) => registry,
+        Err(error) => return peer_registry_unreadable(&error),
+    };
+    let Some(peer) = registry.into_iter().find(|peer| peer.fingerprint == fingerprint) else {
+        return (
+            axum::http::StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({ "error": "no peer with that fingerprint is registered" })),
+        )
+            .into_response();
+    };
+
+    let measurement = match (state.identity.clone(), peer.meta.endpoint.clone()) {
+        (Some(identity), Some(endpoint)) => {
+            let expected = peer.fingerprint.clone();
+            match tokio::task::spawn_blocking(move || measure_peer(&endpoint, &expected, &identity))
+                .await
+            {
+                Ok(measured) => Some(Measurement {
+                    state: measured.state,
+                    version: measured.version,
+                    // `measure_peer` names its own return; the stored fact keeps the name
+                    // both surfaces report, so nothing has to be re-read as it is written.
+                    seen_fingerprint: measured.seen,
+                    measured_at: measured_at_now(),
+                }),
+                // A measurement that did not complete is not a state: reporting one would
+                // invent the answer this whole route exists to keep honest.
+                Err(error) => {
+                    eprintln!("gentle-companion-server: measuring a peer did not finish ({error})");
+                    return (
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        axum::Json(serde_json::json!({ "error": "the measurement did not complete" })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+        // Nothing was asked, so nothing is stored and no state is invented. This is a fact
+        // about the registry, answered with the same reason the federation route gives.
+        _ => None,
+    };
+
+    let Some(measurement) = measurement else {
+        return axum::Json(peer_report(&peer, None, NO_ENDPOINT_REASON)).into_response();
+    };
+
+    state.measurements.lock().await.insert(peer.fingerprint.clone(), measurement.clone());
+    axum::Json(peer_report(&peer, Some(&measurement), NOT_MEASURED_REASON)).into_response()
+}
+
+/// One refusal shape for every cause. The cause is logged, never returned: a caller who
+/// is not a peer learns that it was refused, not which field it got wrong.
+fn refused_federation_request(error: &federation_auth::AuthError) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    eprintln!("gentle-companion-server: federation request refused ({}): {}", error.cause(), error.public_message());
+    (
+        axum::http::StatusCode::UNAUTHORIZED,
+        axum::Json(serde_json::json!({ "error": error.public_message() })),
+    )
+        .into_response()
+}
+
+/// The federation surface. Its own router on its own listener, never merged into the
+/// device router: a merged route is a route reachable from the wrong port.
+fn federation_router(state: AppState) -> Router {
+    Router::new()
+        .route("/federation/whoami", get(federation_whoami))
+        .route("/federation/peers", get(federation_peers))
+        .with_state(state)
+}
+
 fn local_router(state: AppState) -> Router {
     let guarded = Router::new()
         // Vendored tailcat client runtime, served from the daemon's origin (feature
@@ -612,6 +1245,15 @@ fn local_router(state: AppState) -> Router {
         .route("/api/devices/{device_id}", delete(revoke_device))
         .route("/api/devices/{device_id}/disconnect", post(disconnect_device))
         .route("/api/settings", get(get_settings).put(put_settings))
+        // The console's own view of the federation registry: it lists without measuring and
+        // measures one peer on request. The signed `/federation/peers` on the federation
+        // listener stays the way peers are introduced; this is the way an operator looks.
+        .route("/api/federation/peers", get(api_federation_peers))
+        .route("/api/federation/identity", get(api_federation_identity))
+        // The tail is taken whole, not as one segment, because `../../etc` is a traversal
+        // spelling the router would otherwise refuse at match time with a 405 that names
+        // nothing. Taken whole it reaches the handler and is refused by its shape.
+        .route("/api/federation/peers/{*tail}", post(api_federation_measure))
         .route("/api/shutdown", post(shutdown_daemon))
         .route("/ws/browser", get(browser_ws))
         .route("/ws/bridge/{session_id}", get(bridge_ws))
@@ -773,24 +1415,31 @@ async fn broadcast_tailcat_update(state: &AppState) {
 }
 
 /// Start the tailcat tunnel if enabled. Called after the daemon is ready.
-async fn start_tailcat_if_enabled(state: &AppState) {
+///
+/// Returns the `start()` outcome instead of swallowing it: the callers below hand this to
+/// `tokio::spawn`, but a caller that awaits it (and the tests do) can tell a started tunnel
+/// from a task that only got issued.
+async fn start_tailcat_if_enabled(state: &AppState) -> Result<(), tailcat::TailcatError> {
     if !state.settings.read().await.tailcat_enabled {
-        return;
+        return Ok(());
     }
     let mut manager = state.tailcat.write().await;
-    match manager.start(tailcat_port(state).await).await {
+    let outcome = match manager.start(tailcat_port(state).await, &state.data_dir).await {
         Ok(addr) => {
             tracing::info!(tailcat_address = ?addr, "tailcat tunnel started");
             let mut settings = state.settings.write().await;
             settings.tailcat_address = addr;
+            Ok(())
         }
         Err(error) => {
             tracing::warn!(?error, "failed to start tailcat tunnel; user can enable manually");
+            Err(error)
         }
-    }
+    };
     drop(manager);
     persist(&state).await;
     broadcast_tailcat_update(state).await;
+    outcome
 }
 
 /// Stop the tailcat tunnel.
@@ -1067,6 +1716,8 @@ fn merge_settings(mut current: Settings, patch: &Value) -> Result<Settings, Stri
             "deviceBind" => current.device_bind = string_field(key, value)?,
             "pairingHttps" => current.pairing_https = bool_field(key, value)?,
             "tlsSelfSigned" => current.tls_self_signed = bool_field(key, value)?,
+            "federationEnabled" => current.federation_enabled = bool_field(key, value)?,
+            "federationDefaultLevel" => current.federation_default_level = string_field(key, value)?,
             other => return Err(format!("Unknown setting: {other}")),
         }
     }
@@ -1137,7 +1788,7 @@ async fn put_settings(
         }
         if tailcat_changed {
             let tailcat_state = state.clone();
-            tokio::spawn(async move { start_tailcat_if_enabled(&tailcat_state).await; });
+            tokio::spawn(async move { let _ = start_tailcat_if_enabled(&tailcat_state).await; });
         }
     } else if !tailcat_stays_on && old_tailcat_on {
         // Turning tailcat off: stop the tunnel.
@@ -1439,6 +2090,12 @@ async fn list_files(
 /// `before` and `since` are rejected together: they point in opposite directions and the
 /// response carries a single `hasMore`, which cannot mean both. Preferring one silently
 /// would leave the client believing it asked for the other.
+///
+/// `bounds` is checked only once the caller is known to be allowed to ask: after the session
+/// exists on the console route, and after the device is authorized on the remote one. A
+/// contradictory query must not answer for a session that does not exist (that would send the
+/// caller to fix a request that cannot succeed), and it must not tell an unauthenticated
+/// caller which rules the route enforces.
 #[derive(Deserialize, Default)]
 struct ActivityQuery {
     since: Option<u64>,
@@ -1463,10 +2120,11 @@ async fn session_activity(
     Path(session_id): Path<String>,
     Query(query): Query<ActivityQuery>,
 ) -> ApiResult<Json<Value>> {
-    let (since, before, limit) = query.bounds()?;
+    // Existence first: a 400 here would promise a retry that cannot work.
     if !state.sessions.read().await.contains_key(&session_id) {
         return Err((StatusCode::NOT_FOUND, "Session not found.".into()));
     }
+    let (since, before, limit) = query.bounds()?;
     Ok(Json(state.activity.read().await.page(&session_id, since, before, limit)))
 }
 
@@ -1476,8 +2134,9 @@ async fn session_activity_remote(
     Query(query): Query<ActivityQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    let (since, before, limit) = query.bounds()?;
+    // Authorization first: the query's own rules must not reach an unauthorized caller.
     authorize_device(&state, bearer_token(&headers)?).await?;
+    let (since, before, limit) = query.bounds()?;
     require_remote_session(&state, &session_id).await?;
     Ok(Json(state.activity.read().await.page(&session_id, since, before, limit)))
 }

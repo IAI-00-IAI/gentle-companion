@@ -22,6 +22,10 @@
     { href: '/sessions', label: t('shell.nav.sessions'), icon: 'sessions' },
     { href: '/automations', label: t('shell.nav.automations'), icon: 'lightning' },
     { href: '/devices', label: t('shell.nav.devices'), icon: 'devices', admin: true },
+    // Federated peers are another computer's business, so this screen is admin-only for
+    // the same reason Devices is: `isAdmin` is false on a remote (paired) client, and a
+    // phone must not be able to enumerate the federation (spec S14).
+    { href: '/federation', label: t('shell.nav.federation'), icon: 'link', admin: true },
     { href: '/settings', label: t('shell.nav.settings'), icon: 'settings' }
   ]);
   const visibleNav = $derived(nav.filter((item) => !item.admin || companion.isAdmin));
@@ -119,7 +123,10 @@
   $effect(() => {
     if (!companion.booted) return;
     if (bare && path !== '/pair' && path !== '/privacy' && path !== '/terms') void goto('/pair', { replaceState: true });
-    else if (companion.remote && path.startsWith('/devices')) void goto('/', { replaceState: true });
+    // Admin-only screens are refused to a paired phone, not merely hidden from its nav:
+    // a phone must not enumerate the devices of this computer (existing rule) nor the
+    // peers it can talk to (spec S14). One guard, one list.
+    else if (companion.remote && (path.startsWith('/devices') || path.startsWith('/federation'))) void goto('/', { replaceState: true });
   });
 
   let notificationPromptDismissed = $state(true);

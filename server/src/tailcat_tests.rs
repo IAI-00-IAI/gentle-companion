@@ -10,9 +10,9 @@ use crate::tests::{call, post_json, test_state};
 /// `find_tailcat_bin` checks `PATH` before the current directory, so a real `tailcat`
 /// installed on the machine (a developer following the docs) would win over the fake
 /// binary these tests drop in the cwd, and the assertion sees a real address instead of
-/// `tc-abc123`. The guard owns the previous value and restores it on drop, including on
-/// panic. Tests that use it must not run in parallel with each other: they mutate a
-/// process-global.
+/// the fake one. The guard owns the previous value and restores it on drop, including on
+/// panic. Tests that use it mutate a process-global, so they take it through
+/// `isolated_fake_binary`.
 struct IsolatedPath {
     previous: Option<std::ffi::OsString>,
     dir: std::path::PathBuf,
@@ -38,6 +38,56 @@ impl Drop for IsolatedPath {
             None => unsafe { std::env::remove_var("PATH") },
         }
         let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Serialises the tests that install a fake `tailcat` in the process's working directory
+/// and empty `PATH`: both are process-global, and cargo runs the tests of one binary in a
+/// single process in parallel threads. Without this, one test's fake binary -- or its
+/// cleanup -- lands in the middle of another's assertion.
+static FAKE_BINARY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serialise_fake_binary() -> std::sync::MutexGuard<'static, ()> {
+    // A failing test must not poison the others: the guard protects a working directory,
+    // not shared data.
+    FAKE_BINARY_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Take the working-directory lock and empty `PATH`, in that order.
+///
+/// The order is the whole point. Bindings drop in reverse declaration order, so the
+/// returned tuple drops `IsolatedPath` -- which restores the previous `PATH` -- *before*
+/// the guard releases the lock. Creating `IsolatedPath` first instead would restore the
+/// real `PATH` after the lock was already free, and the next test would then find the
+/// machine's `/usr/bin/tailcat` instead of its fake one.
+fn isolated_fake_binary() -> (std::sync::MutexGuard<'static, ()>, IsolatedPath) {
+    let serial = serialise_fake_binary();
+    let path = IsolatedPath::empty();
+    (serial, path)
+}
+
+/// A `tailcat` symlink in the process's working directory, removed on drop.
+///
+/// `find_tailcat_bin` looks in the working directory before the bundled and system
+/// locations, so this is how a fake binary wins over a real tailcat installed on the
+/// machine. It is a process-wide name, so the tests that install one are serialised, and
+/// the guard removes it even when the test panics.
+struct CwdTailcatLink {
+    path: std::path::PathBuf,
+}
+
+impl CwdTailcatLink {
+    fn to(fake: &std::path::Path) -> Self {
+        let path = std::env::current_dir().expect("working directory").join("tailcat");
+        let _ = std::fs::remove_file(&path);
+        std::os::unix::fs::symlink(fake, &path).expect("fake tailcat link");
+        Self { path }
+    }
+}
+
+impl Drop for CwdTailcatLink {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -93,15 +143,27 @@ async fn tunnel_pairing_encodes_the_tunnel_address_in_the_fragment() {
 #[tokio::test]
 async fn tailcat_manager_starts_and_reports_address_with_fake_binary() {
     // A real `tailcat` on PATH (installed per the docs) would win over the fake below.
-    let _path = IsolatedPath::empty();
+    let (_serial, _path) = isolated_fake_binary();
     let tmp = scratch("tailcat-test");
     std::fs::create_dir_all(&tmp).unwrap();
+    let data_dir = scratch("tailcat-test-data");
 
-    // Fake tailcat binary: prints valid JSON, then sleeps.
+    // Fake tailcat binary.
+    //
+    // What this test actually proves, and what it does not: `IsolatedPath::empty()` leaves
+    // PATH empty, so `sleep` is "not found" and the script exits 127 after printing its
+    // line. The assertions below therefore cover what the manager does with the first JSON
+    // line -- it reports the address, records the port and marks itself running -- and not
+    // that a live child stays behind. (Before the data directory was passed in, the key
+    // already existed in the real `$HOME`, so `genkey` never ran and the 127 was invisible;
+    // with a scratch directory `genkey` does run, which is why it must exit 0 here.)
     let fake = tmp.join("tailcat");
     std::fs::write(
         &fake,
         r#"#!/bin/sh
+case "$1" in
+  genkey) exit 0 ;;
+esac
 echo '{"listenAddr":"tc-abc123"}'
 sleep 3
 "#,
@@ -110,14 +172,10 @@ sleep 3
     std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755))
         .unwrap();
 
-    // Create a symlink named `tailcat` in the current directory so find_tailcat_bin can locate it.
-    let cwd = std::env::current_dir().unwrap();
-    let link = cwd.join("tailcat");
-    let _ = std::fs::remove_file(&link); // Clean up any previous symlink
-    let _ = std::os::unix::fs::symlink(&fake, &link);
+    let _link = CwdTailcatLink::to(&fake);
 
     let mut manager = TailcatManager::new();
-    let addr = manager.start(43722).await.unwrap();
+    let addr = manager.start(43722, &data_dir).await.unwrap();
     assert_eq!(addr, "tc-abc123");
     assert!(manager.is_running());
     assert_eq!(manager.port(), 43722);
@@ -125,16 +183,17 @@ sleep 3
     manager.stop().await.unwrap();
     assert!(!manager.is_running());
 
-    let _ = std::fs::remove_file(&link);
     let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&data_dir);
 }
 
 #[tokio::test]
 async fn tailcat_manager_records_error_when_binary_does_not_emit_address() {
     // A real `tailcat` on PATH would answer with a valid address and defeat the case.
-    let _path = IsolatedPath::empty();
+    let (_serial, _path) = isolated_fake_binary();
     let tmp = scratch("tailcat-error-test");
     std::fs::create_dir_all(&tmp).unwrap();
+    let data_dir = scratch("tailcat-error-test-data");
 
     let fake = tmp.join("tailcat");
     std::fs::write(
@@ -147,21 +206,133 @@ echo '{"noAddress": true}'
     std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755))
         .unwrap();
 
-    let cwd = std::env::current_dir().unwrap();
-    let link = cwd.join("tailcat");
-    let _ = std::fs::remove_file(&link); // Clean up any previous symlink
-    let _ = std::os::unix::fs::symlink(&fake, &link);
+    let _link = CwdTailcatLink::to(&fake);
 
     let mut manager = TailcatManager::new();
-    let error = manager.start(43722).await.expect_err("invalid fake binary should not produce an address");
+    let error = manager
+        .start(43722, &data_dir)
+        .await
+        .expect_err("invalid fake binary should not produce an address");
 
     assert_eq!(error, TailcatError::AddressTimeout);
     assert!(!manager.is_running());
     assert!(manager.address().is_empty());
     assert!(!manager.status(false).error.is_empty());
 
-    let _ = std::fs::remove_file(&link);
     let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+/// The manager must use the data directory it is given, never the process's real one.
+///
+/// Every other surface takes its data directory from `AppState`, which tests point at a
+/// scratch directory. `TailcatManager::start` ignored that and called
+/// `config::data_dir()`, so a test that enabled the tunnel read and wrote the real one --
+/// measured as a live tunnel started from
+/// `~/.gentle-shell/agent/pi-companion/tailcat/default.private.json` during a test run.
+///
+/// The proof is the `--key` argument the child process receives: the fake binary records
+/// its own argv, so the test reads the directory the manager really used instead of
+/// trusting its status, the network, or `$HOME`.
+#[tokio::test]
+async fn tailcat_uses_the_data_directory_it_is_given_not_the_real_one() {
+    let (_serial, _path) = isolated_fake_binary();
+
+    let work = scratch("tailcat-datadir");
+    std::fs::create_dir_all(&work).unwrap();
+    let data_dir = work.join("data");
+    // Absolute, inside this test's own scratch directory: the child inherits the test
+    // process's working directory (the crate root under `cargo test`), so a relative name
+    // would write into the repository.
+    let args_file = work.join("argv.txt");
+
+    // `printf` is a shell builtin, like `echo`: the script records its arguments and
+    // answers what the parser expects even though `IsolatedPath::empty()` leaves PATH
+    // empty. The last invocation wins, so the recorded argv is `tailcat serve`'s.
+    let fake = work.join("tailcat");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > {args}\necho '{{\"listenAddr\":\"tc-abc123\"}}'\n",
+            args = args_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let _link = CwdTailcatLink::to(&fake);
+
+    let mut manager = TailcatManager::new();
+    let addr = manager
+        .start(43722, &data_dir)
+        .await
+        .expect("the fake binary answers with an address");
+    assert_eq!(addr, "tc-abc123");
+    manager.stop().await.unwrap();
+
+    // No recorded arguments means the child never ran; recorded ones are the argument list
+    // the manager actually built.
+    let argv = std::fs::read_to_string(&args_file)
+        .unwrap_or_else(|error| panic!("the fake tailcat recorded no arguments: {error}"));
+    let expected_key = data_dir.join("tailcat").join("default.private.json");
+    assert!(
+        argv.contains(&*expected_key.to_string_lossy()),
+        "the child must be given the injected directory, not the global one: {argv}"
+    );
+    // The key directory tailcat writes into lands in the injected directory too.
+    assert!(
+        data_dir.join("tailcat").is_dir(),
+        "the key directory must be created under the directory it was given: {}",
+        data_dir.display()
+    );
+
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// The daemon's own startup path must use the state's data directory and report its
+/// outcome, instead of handing the work to a task that nobody watches.
+///
+/// `put_settings` still spawns the startup, but `start_tailcat_if_enabled` returns the
+/// `start()` result, so the outcome is awaitable: a test can prove the tunnel started
+/// rather than that the request was issued.
+#[tokio::test]
+async fn the_daemon_startup_reports_its_outcome_and_uses_the_state_data_directory() {
+    let (_serial, _path) = isolated_fake_binary();
+
+    let work = scratch("tailcat-daemon");
+    std::fs::create_dir_all(&work).unwrap();
+    let args_file = work.join("argv.txt");
+
+    let fake = work.join("tailcat");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > {args}\necho '{{\"listenAddr\":\"tc-daemon\"}}'\n",
+            args = args_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let _link = CwdTailcatLink::to(&fake);
+
+    let state = test_state();
+    state.settings.write().await.tailcat_enabled = true;
+
+    let started = start_tailcat_if_enabled(&state).await;
+    assert!(started.is_ok(), "the startup outcome must be visible to the caller: {started:?}");
+    assert_eq!(state.settings.read().await.tailcat_address, "tc-daemon");
+
+    let argv = std::fs::read_to_string(&args_file)
+        .unwrap_or_else(|error| panic!("the fake tailcat recorded no arguments: {error}"));
+    let expected_key = state.data_dir.join("tailcat").join("default.private.json");
+    assert!(
+        argv.contains(&*expected_key.to_string_lossy()),
+        "the child must be given the daemon state's data directory: {argv}"
+    );
+
+    state.tailcat.write().await.stop().await.expect("the fake tunnel is stopped again");
+
+    let _ = std::fs::remove_dir_all(&work);
+    let _ = std::fs::remove_dir_all(&state.data_dir);
 }
 
 #[tokio::test]
@@ -360,5 +531,34 @@ fn no_declared_clients_means_no_clients_not_everyone() {
         args[allow + 1],
         "none",
         "an absent client list must become 'none'; an empty value would open the tunnel to all"
+    );
+}
+
+/// Federation needs a surface of its own, and the tunnel must not reach the device port.
+///
+/// `tailcat_port()` falls back to `device_port()`, so today a federated peer arriving
+/// through the tunnel lands on the surface that mints pairing credentials. The three
+/// designs agreed on the fix: a separate federation surface, loopback only, reached
+/// through the tunnel.
+///
+/// This test pins the two halves that can be checked without a network: the default is
+/// its own port, and it is never the device port.
+#[test]
+fn federation_has_its_own_loopback_surface_not_the_device_one() {
+    let federation = crate::federation_addr();
+    let device = crate::remote_addr();
+
+    assert!(
+        federation.starts_with("127.0.0.1:"),
+        "the federation surface is loopback only; a peer arrives through the tunnel: {federation}"
+    );
+    assert_ne!(
+        federation, device,
+        "federation must not share the device port: that is the surface that mints pairing \
+         credentials, and a federated peer must not reach it"
+    );
+    assert!(
+        !federation.ends_with(":43722"),
+        "43722 is the device port; the federation surface needs its own"
     );
 }
