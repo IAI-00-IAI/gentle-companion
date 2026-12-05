@@ -6,7 +6,14 @@ import { promisify } from 'node:util';
 import { resolveCompanionHome } from './home.ts';
 
 const exec = promisify(execFile);
-const name = 'pi-companion';
+const name = 'gentle-companion';
+/**
+ * The name this service used before the rename. Written here so the old unit can be
+ * retired: a machine that upgrades keeps both units, both start the same supervisor, and
+ * they race for the same ports. Whichever binds first serves, the other stays active and
+ * serves nothing -- and the one that loses is the one whose configuration a human edited.
+ */
+const RETIRED_NAME = 'pi-companion';
 
 /** A fixed, per-user service name: multiple extensions update the same service under the spawn lock. */
 export async function startBackgroundService(binary: string): Promise<void> {
@@ -51,6 +58,15 @@ run();
     const quote = (text: string) => '"' + text.replaceAll('\\', '\\\\').replaceAll('"', '\\"').replaceAll('%', '%%').replaceAll('$', '$$') + '"';
     await writeFile(join(unitDir, name + '.service'), `[Unit]\nDescription=Pi Companion daemon\n[Service]\nExecStart=${quote(process.execPath)} ${quote(script)}\nRestart=always\nRestartSec=3\n[Install]\nWantedBy=default.target\n`, { mode: 0o600 });
     await run('systemctl', ['--user', 'daemon-reload']);
+    // Retire the pre-rename unit by disabling it, never by deleting it: the human may have
+    // edited that file, and a service that silently removes a file it did not write is a
+    // worse failure than one that leaves it behind. Disabled it no longer starts, and the
+    // file stays as evidence of what was there.
+    try {
+      await run('systemctl', ['--user', 'disable', RETIRED_NAME + '.service']);
+    } catch {
+      // Absent on a fresh machine, which is the common case and not a problem.
+    }
     await run('systemctl', ['--user', 'enable', '--now', name + '.service']);
   } else if (process.platform === 'win32') {
     const escape = (text: string) => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');

@@ -1434,21 +1434,52 @@ async fn list_files(
     Json(FilesResponse { files: session_files(&state, &session_id).await })
 }
 
-async fn session_activity(State(state): State<AppState>, Path(session_id): Path<String>) -> ApiResult<Json<Value>> {
+/// Query for the paginated activity feed. Absent fields keep the old behaviour.
+///
+/// `before` and `since` are rejected together: they point in opposite directions and the
+/// response carries a single `hasMore`, which cannot mean both. Preferring one silently
+/// would leave the client believing it asked for the other.
+#[derive(Deserialize, Default)]
+struct ActivityQuery {
+    since: Option<u64>,
+    before: Option<u64>,
+    limit: Option<usize>,
+}
+
+impl ActivityQuery {
+    fn bounds(&self) -> ApiResult<(Option<u64>, Option<u64>, Option<usize>)> {
+        if self.since.is_some() && self.before.is_some() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Use either `since` or `before`, not both: they page in opposite directions.".into(),
+            ));
+        }
+        Ok((self.since, self.before, self.limit))
+    }
+}
+
+async fn session_activity(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Query(query): Query<ActivityQuery>,
+) -> ApiResult<Json<Value>> {
+    let (since, before, limit) = query.bounds()?;
     if !state.sessions.read().await.contains_key(&session_id) {
         return Err((StatusCode::NOT_FOUND, "Session not found.".into()));
     }
-    Ok(Json(state.activity.read().await.snapshot(&session_id)))
+    Ok(Json(state.activity.read().await.page(&session_id, since, before, limit)))
 }
 
 async fn session_activity_remote(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
+    Query(query): Query<ActivityQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
+    let (since, before, limit) = query.bounds()?;
     authorize_device(&state, bearer_token(&headers)?).await?;
     require_remote_session(&state, &session_id).await?;
-    Ok(Json(state.activity.read().await.snapshot(&session_id)))
+    Ok(Json(state.activity.read().await.page(&session_id, since, before, limit)))
 }
 
 async fn list_files_remote(
