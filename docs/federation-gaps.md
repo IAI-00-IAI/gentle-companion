@@ -81,26 +81,26 @@ did not change; the reporting did.
 
 ---
 
-## Gap 1 — there is no way to add a peer
+## Gap 1 — closed: a peer can now be added and removed
 
-**Measured:**
+**It was the gap that blocked the other three:** without a way to introduce two machines,
+gaps 2, 3 and 4 could not be exercised outside `cargo test`, because a test helper can
+write files and an operator could not.
+
+**Closed by `0f613e9`.** Measured in the tree now:
 
 ```
-grep -rniE 'fn (add_peer|enrol|register_peer)' server/src/*.rs
-  -> only tests.rs:1524 and tests.rs:1533, both test helpers
+peers.rs:222                pub fn add_peer(peers_dir, &NewPeer) -> Result<Peer, AddError>
+peers.rs:234                writes "level" into meta.json
+main.rs:1121                api_federation_add_peer   POST /api/federation/peers
+main.rs:1163                api_federation_remove_peer DELETE /api/federation/peers/{*tail}
+ui/src/routes/federation/+page.svelte       the screen
 ```
 
-Today an operator creates `peers/<fingerprint>/` by hand: two key files and a
-`meta.json`. `peers.rs` defines and validates the format; nothing in the shipped binary
-writes it.
-
-**What it blocks: everything else.** Without it, two machines cannot be introduced, so
-gaps 2, 3 and 4 cannot be exercised outside `cargo test`. The two-process test works
-because a test helper can write files; an operator cannot.
-
-**It is not a setting.** It left the v1 settings panel on purpose (see above), which
-does not make it smaller: it is the gap that blocks the other three, and it needs its
-own screen or command.
+*Correction, recorded because the earlier claim is now false:* this section said nothing
+in the shipped binary wrote the registry and that an operator built `peers/<fp>/` by
+hand. That was measured and true when written; the enrolment work made it false. The
+gap is kept rather than deleted so the record shows it was closed, and by what.
 
 **Why it is not a shortcut in disguise.** Bootstrap is out-of-band on purpose: `whoami`
 requires a signature, and a stranger cannot sign. A peer cannot introduce itself. What
@@ -147,8 +147,11 @@ Both reads are for display. No route consults the level before doing anything.
 
 **What it blocks: the whole point of having levels.** A peer registered as `read` can
 today call everything the surface exposes; the label describes an intention that
-nothing enforces. A level that only filters the UI is not a level — it is a comment
-rendered in a different place.
+nothing enforces. `add_peer` now writes the level, which makes the claim sharper rather
+than softer: **a level that is written and never checked is not a promise, it is a label
+with a format — and that is worse than not having it, because the operator who sets it
+believes they have restricted something.** A level that only filters the UI is not a
+level; it is a comment rendered in a different place.
 
 **Why it is after gap 1.** Enforcing a level requires a peer to exist and a human to
 have chosen that level. Today there is no way to create either, so enforcement would
@@ -179,8 +182,9 @@ scheduled home. The cost of that is written above: a peer that regenerates its k
 becomes `identity-mismatch` until a human re-registers it.
 
 **Why it is last.** The remedy for the current state is gap 1 done twice: remove the old
-entry, add the new one. Rotation is a convenience on top of a tool that does not exist
-yet.
+entry, add the new one. Rotation is a convenience on top of a tool that now exists
+(`peers::add_peer` plus the remove route), which is why the remedy is two calls rather
+than a gap of its own.
 
 ---
 
@@ -199,9 +203,14 @@ rerun-if-changed             no match in server/ outside target/
 nothing: it reports `Finished` without recompiling, and the daemon keeps serving the
 bytes it embedded the last time the crate was rebuilt.
 
-**What it cost:** six days of a daemon serving a UI from before the federation work,
-with the page loading and no error anywhere. A 200 carrying a single-page app is
-indistinguishable from a 200 carrying the page you just built.
+**What it cost:** the folder was dated `2026-11-29 19:24` while the daemon ran on
+`2026-12-05` — six days serving a bundle from before the federation work, with the page
+loading and no error anywhere. A 200 carrying a single-page app is indistinguishable
+from a 200 carrying the page you just built.
+
+**State at the time of writing:** `web-dist` was rebuilt on `2026-12-05 15:01`, so the
+folder is current again. **The gap is not** — there is still no `build.rs`, so the next
+`npm run ui:build` followed by `cargo build` reproduces it exactly.
 
 **Workaround, measured:** `touch server/src/assets.rs && cargo build` forces the crate
 to rebuild and re-embeds the folder.
@@ -215,17 +224,19 @@ the shape of every other gap in this document.
 ## The dependency, in one picture
 
 ```
-   Gap 1  add a peer  ------------------------------+
-     |                                              |
-     +--> Gap 2  OverTunnel -> two machines         |
-     |                                              |
-     +--> Gap 3  enforce level -> a level means     |
-     |            something                         |
-     |                                              |
+   Gap 1  add/remove a peer   CLOSED (0f613e9)  ---+  the tool to build on
+                                                    |
+     +----------------------------------------------+
+     |
+     +--> Gap 2  OverTunnel -> federation between two machines
+     |
+     +--> Gap 3  enforce level -> a level means something
+     |
      +--> Gap 4  rotate -> replace without editing by hand
 ```
 
-Without gap 1 every arrow below it points at something that cannot be constructed.
+With gap 1 closed the other three stop being hypothetical: each needs the operator's
+tool that now exists, and none of them needs to invent one.
 
 ---
 

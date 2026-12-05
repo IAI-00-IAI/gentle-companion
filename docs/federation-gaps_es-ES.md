@@ -82,25 +82,27 @@ del listener no cambió; el reporte sí.
 
 ---
 
-## Hueco 1 — no hay forma de añadir un peer
+## Hueco 1 — cerrado: un peer se puede dar de alta y de baja
 
-**Medido:**
+**Era el hueco que bloqueaba a los otros tres:** sin forma de presentar dos máquinas, los
+huecos 2, 3 y 4 no se podían ejercitar fuera de `cargo test`, porque un ayudante de test
+puede escribir ficheros y un operador no.
+
+**Cerrado en `0f613e9`.** Medido ahora en el árbol:
 
 ```
-grep -rniE 'fn (add_peer|enrol|register_peer)' server/src/*.rs
-  -> solo tests.rs:1524 y tests.rs:1533, los dos ayudantes de test
+peers.rs:222                pub fn add_peer(peers_dir, &NewPeer) -> Result<Peer, AddError>
+peers.rs:234                escribe "level" en meta.json
+main.rs:1121                api_federation_add_peer   POST /api/federation/peers
+main.rs:1163                api_federation_remove_peer DELETE /api/federation/peers/{*tail}
+ui/src/routes/federation/+page.svelte       la pantalla
 ```
 
-Hoy el operador crea `peers/<huella>/` a mano: dos ficheros de clave y un `meta.json`.
-`peers.rs` define y valida el formato; nada del binario que se entrega lo escribe.
-
-**Qué bloquea: todo lo demás.** Sin esto dos máquinas no se pueden presentar, así que
-los huecos 2, 3 y 4 no se pueden ejercitar fuera de `cargo test`. El test de dos
-procesos funciona porque un ayudante de test puede escribir ficheros; un operador no.
-
-**No es un ajuste.** Salió del panel de ajustes de la v1 a propósito (ver arriba), lo
-cual no lo hace más pequeño: es el hueco que bloquea a los otros tres, y necesita su
-propia pantalla o comando.
+*Corrección, registrada porque la afirmación anterior ya es falsa:* esta sección decía
+que nada del binario escribía el registro y que el operador construía `peers/<huella>/`
+a mano. Eso estaba medido y era cierto al escribirse; el trabajo de alta lo volvió falso.
+El hueco se conserva en vez de borrarse para que el registro muestre que se cerró, y con
+qué.
 
 **Por qué no es un atajo disfrazado.** El emparejamiento inicial es fuera de banda a
 propósito: `whoami` exige firma, y un desconocido no puede firmar. Un peer no puede
@@ -146,8 +148,11 @@ Las dos lecturas son para mostrar. Ninguna ruta consulta el nivel antes de hacer
 
 **Qué bloquea: el sentido mismo de tener niveles.** Un peer registrado como `read` hoy
 puede llamar a todo lo que la superficie expone; la etiqueta describe una intención que
-nada aplica. **Un nivel que solo filtra la UI no es un nivel**: es un comentario
-renderizado en otro sitio.
+nada aplica. `add_peer` ahora escribe el nivel, lo que afila la afirmación en vez de
+suavizarla: **un nivel que se escribe y nunca se comprueba no es una promesa, es una
+etiqueta con formato — y eso es peor que no tenerlo, porque el operador que lo pone cree
+que ha restringido algo.** Un nivel que solo filtra la UI no es un nivel: es un
+comentario renderizado en otro sitio.
 
 **Por qué va después del hueco 1.** Aplicar un nivel exige que exista un peer y que un
 humano haya elegido ese nivel. Hoy no hay forma de crear ninguna de las dos cosas, así
@@ -179,7 +184,8 @@ tiene sitio previsto. El coste está escrito arriba: un peer que regenera su cla
 
 **Por qué va último.** El remedio del estado actual es el hueco 1 hecho dos veces:
 quitar la entrada vieja, añadir la nueva. La rotación es una comodidad encima de una
-herramienta que todavía no existe.
+herramienta que ahora sí existe (`peers::add_peer` más la ruta de baja), y por eso el
+remedio son dos llamadas y no un hueco propio.
 
 ---
 
@@ -198,9 +204,14 @@ cambia `web-dist/`. Así que `npm run ui:build` escribe un bundle nuevo y `cargo
 hace nada: informa `Finished` sin recompilar, y el daemon sigue sirviendo los bytes que
 embebió la última vez que se reconstruyó el crate.
 
-**Lo que costó:** seis días de un daemon sirviendo una UI anterior al trabajo de
-federación, con la página cargando y sin ningún error en ningún sitio. Un 200 con una
-single-page app es indistinguible de un 200 con la página que acabás de construir.
+**Lo que costó:** la carpeta estaba fechada `2026-11-29 19:24` mientras el daemon corría
+el `2026-12-05` — seis días sirviendo un bundle anterior al trabajo de federación, con la
+página cargando y sin ningún error en ningún sitio. Un 200 con una single-page app es
+indistinguible de un 200 con la página que acabás de construir.
+
+**Estado al escribir esto:** `web-dist` se reconstruyó el `2026-12-05 15:01`, así que la
+carpeta volvió a estar al día. **El hueco no**: sigue sin haber `build.rs`, así que el
+próximo `npm run ui:build` seguido de `cargo build` lo reproduce igual.
 
 **Remedio provisional, medido:** `touch server/src/assets.rs && cargo build` fuerza la
 reconstrucción del crate y vuelve a embeber la carpeta.
@@ -214,17 +225,19 @@ persona tiene que recordar, que es la forma de todos los demás huecos de este d
 ## La dependencia, en un dibujo
 
 ```
-   Hueco 1  añadir un peer  -------------------------+
-     |                                              |
-     +--> Hueco 2  OverTunnel -> dos máquinas       |
-     |                                              |
-     +--> Hueco 3  aplicar nivel -> un nivel        |
-     |            significa algo                    |
-     |                                              |
+   Hueco 1  alta y baja de un peer   CERRADO (0f613e9) ---+  la herramienta sobre la que construir
+                                                          |
+     +----------------------------------------------------+
+     |
+     +--> Hueco 2  OverTunnel -> federación entre dos máquinas
+     |
+     +--> Hueco 3  aplicar nivel -> un nivel significa algo
+     |
      +--> Hueco 4  rotar -> reemplazar sin editar a mano
 ```
 
-Sin el hueco 1, cada flecha de abajo apunta a algo que no se puede construir.
+Con el hueco 1 cerrado los otros tres dejan de ser hipotéticos: cada uno necesita la
+herramienta del operador que ahora existe, y ninguno tiene que inventarla.
 
 ---
 
