@@ -2070,3 +2070,69 @@ async fn activity_bounds_wait_for_device_authorization() {
     assert_eq!(status, StatusCode::UNAUTHORIZED, "an unauthenticated caller must not learn the route's rules: {body}");
     let _ = fs::remove_dir_all(&state.temp_root).await;
 }
+
+/// Fills a running daemon's registry with real peers, for looking at the console.
+///
+/// Not a test: it asserts almost nothing and it needs daemons already running. It lives here
+/// because the crate is the only thing that can read a daemon's own identity through its API
+/// -- `ring` writes a PKCS#8 shape that a shell tool cannot parse, and reading the key file
+/// from outside would be a second implementation of the identity contract.
+///
+///   /tmp/fed-ui.sh &
+///   cargo test --manifest-path server/Cargo.toml seed_peers -- --ignored --nocapture
+#[test]
+#[ignore = "seeds a running daemon's registry; needs /tmp/fed-ui/a and /tmp/fed-ui/b"]
+fn seed_peers_for_the_console() {
+    /// Registers `peer_home`'s identity in `mine`'s registry.
+    ///
+    /// The key must come from the peer, not from `mine`: registering a daemon as its own peer
+    /// produces a `ready`-shaped entry that can never authenticate, and the registry refuses it
+    /// anyway because the key would not hash to the directory name.
+    fn seed(mine: &std::path::Path, peer_home: &std::path::Path, label: &str, level: &str, endpoint: &str) {
+        let identity = federation_identity::Identity::load_or_create(peer_home).expect("identity");
+        let dir = mine.join("peers").join(identity.fingerprint());
+        std::fs::create_dir_all(&dir).expect("peer dir");
+        std::fs::write(dir.join(federation_auth::SIGNING_KEY_FILE), identity.public_hex())
+            .expect("key");
+        std::fs::write(dir.join("transport.key"), format!("nodekey:{}", "ab".repeat(32)))
+            .expect("transport");
+        std::fs::write(
+            dir.join("meta.json"),
+            format!(
+                r#"{{"label":"{label}","added_at":"2026-12-05","level":"{level}","endpoint":"{endpoint}"}}"#
+            ),
+        )
+        .expect("meta");
+        println!("  registered {label} ({level}) in {}", mine.display());
+    }
+
+    let a = std::path::Path::new("/tmp/fed-ui/a");
+    let b = std::path::Path::new("/tmp/fed-ui/b");
+    if !a.exists() || !b.exists() {
+        panic!("start /tmp/fed-ui.sh first: it creates both daemons and their identities");
+    }
+    seed(a, b, "portatil", "write", "http://127.0.0.1:46424");
+    seed(b, a, "casa-ricardoHP", "read", "http://127.0.0.1:46324");
+
+    // A peer that is registered and cannot be reached: the console has to show a state that
+    // is not `ready`, or the screen is only ever seen on the happy path.
+    //
+    // Its key comes from a real identity, because the registry checks that a directory's key
+    // hashes to the directory's own name -- a hand-written "0"..64 is refused, and rightly
+    // so: it would be a peer nobody could ever verify against.
+    let ghost = std::path::Path::new("/tmp/fed-ui/c");
+    std::fs::create_dir_all(ghost).expect("ghost home");
+    let ghost_identity = federation_identity::Identity::load_or_create(ghost).expect("identity");
+    let dead = a.join("peers").join(ghost_identity.fingerprint());
+    std::fs::create_dir_all(&dead).expect("dead peer");
+    std::fs::write(dead.join(federation_auth::SIGNING_KEY_FILE), ghost_identity.public_hex())
+        .expect("key");
+    std::fs::write(dead.join("transport.key"), format!("nodekey:{}", "cd".repeat(32)))
+        .expect("transport");
+    std::fs::write(
+        dead.join("meta.json"),
+        r#"{"label":"nodo-antiguo","added_at":"2026-11-20","level":"read","endpoint":"http://127.0.0.1:46999"}"#,
+    )
+    .expect("meta");
+    println!("  registered nodo-antiguo (closed port) in {}", a.display());
+}
