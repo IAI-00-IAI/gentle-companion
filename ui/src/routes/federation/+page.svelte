@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import PageHero from '#lib/PageHero.svelte';
   import Icon from '#lib/Icon.svelte';
+  import FederationPanel from '#lib/FederationPanel.svelte';
   import clayIcon from '../../assets/clay/chat-bubble.webp';
   import { ApiError, companion } from '#lib/companion.svelte.ts';
   import { relativeTime } from '#lib/format.ts';
@@ -36,6 +37,11 @@
   // labelled as "the list loaded", never as "measured".
   let loadedAt = $state<number | null>(null);
   let active = $state<GroupId>('all');
+
+  // The federation settings panel lives on this tab, not in general settings (spec S16):
+  // the remedy for a `blocked` or `unpaired` peer is "have them add you", and for that this
+  // machine's own identity has to be one press away from the peer that needs it.
+  let panelOpen = $state(false);
 
   // One entry per peer being measured right now, keyed by fingerprint. Per row and not a
   // single flag: measuring one peer must leave every other row usable, since each
@@ -154,7 +160,18 @@
 <svelte:head><title>{t('federation.title')} · Gentle Companion</title></svelte:head>
 
 <div class="page">
-  <PageHero icon={clayIcon} eyebrow={t('federation.eyebrow')} title={t('federation.title')} subtitle={t('federation.subtitle')} />
+  <PageHero icon={clayIcon} eyebrow={t('federation.eyebrow')} title={t('federation.title')} subtitle={t('federation.subtitle')}>
+    <button
+      class="btn-bento primary settings-trigger"
+      type="button"
+      aria-haspopup="dialog"
+      onclick={() => (panelOpen = true)}
+    ><Icon name="settings" />{t('federation.panel.open')}</button>
+  </PageHero>
+
+  <!-- Mounted by this page and nowhere else: the panel is part of the Federation tab. It
+       opens its own modal dialog and returns focus to the button above when it closes. -->
+  <FederationPanel bind:open={panelOpen} />
 
   {#if error}
     <div class="card empty" role="alert">
@@ -363,6 +380,14 @@
 </div>
 
 <style>
+  /* The trigger is the header's only control, so it has to be reachable with a thumb and
+     impossible to lose with the keyboard. 52px comes from .btn-bento, the focus ring is
+     explicit because the hero's background is not the page background. */
+  .settings-trigger:focus-visible {
+    outline: 3px solid var(--accent);
+    outline-offset: 3px;
+  }
+
   .summary {
     display: grid;
     gap: 14px;
