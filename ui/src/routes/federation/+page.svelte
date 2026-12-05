@@ -3,7 +3,7 @@
   import PageHero from '#lib/PageHero.svelte';
   import Icon from '#lib/Icon.svelte';
   import clayIcon from '../../assets/clay/chat-bubble.webp';
-  import { companion } from '#lib/companion.svelte.ts';
+  import { ApiError, companion } from '#lib/companion.svelte.ts';
   import { relativeTime } from '#lib/format.ts';
   import { errorMessage } from '#lib/toast.svelte.ts';
   import { t, langStore } from '#lib/i18n.svelte.ts';
@@ -37,6 +37,16 @@
   let loadedAt = $state<number | null>(null);
   let active = $state<GroupId>('all');
 
+  // One entry per peer being measured right now, keyed by fingerprint. Per row and not a
+  // single flag: measuring one peer must leave every other row usable, since each
+  // measurement is its own request and its own outcome (spec S12).
+  let measuring = $state<Record<string, boolean>>({});
+
+  // The backend's refusal for one row, keyed the same way. Kept apart from the page-level
+  // `error` above on purpose: a refused measurement says nothing about the list, which is
+  // still loaded and still useful.
+  let refusals = $state<Record<string, { status: number; message: string }>>({});
+
   // All the grouping rules live in `federation-peers.ts` and are covered by its tests.
   // The page reads them; it never re-derives a group or a state word on its own.
   const summary = $derived(summarise(peers));
@@ -51,6 +61,10 @@
       // opening the screen cannot stall on an unreachable peer.
       peers = (await companion.request<{ peers: Peer[] }>('/api/federation/peers')).peers;
       loadedAt = Date.now();
+      // Per-row state belongs to the rows that were just replaced: a 404 kept across a
+      // reload would point at a peer the registry has already dropped.
+      measuring = {};
+      refusals = {};
     } catch (cause) {
       error = errorMessage(cause);
       throw cause;
@@ -62,6 +76,67 @@
   onMount(() => {
     void load().catch(() => {});
   });
+
+  /** True while this row's measurement request is in flight; every other row stays usable. */
+  function isMeasuring(fingerprint: string): boolean {
+    return measuring[fingerprint] === true;
+  }
+
+  /** This row's refusal, or `null` when its last measurement was not refused. */
+  function refusalOf(fingerprint: string): { status: number; message: string } | null {
+    return refusals[fingerprint] ?? null;
+  }
+
+  /**
+   * The backend's own error text out of the body the console client hands back.
+   *
+   * `POST /api/federation/peers/{fp}/measure` answers a refusal as `{ "error": "…" }`, and
+   * the client surfaces that body as `ApiError.message`. The reader needs the sentence, not
+   * the JSON envelope around it, so the envelope is unwrapped when it parses and anything
+   * else (a transport failure, a proxy page, an empty body) is shown exactly as it arrived.
+   * Nothing here substitutes a generic sentence for what the daemon said (spec S12).
+   */
+  function backendText(message: string): string {
+    try {
+      const body = JSON.parse(message) as { error?: unknown } | null;
+      const text = body?.error;
+      if (typeof text === 'string' && text.trim() !== '') return text;
+    } catch { /* not JSON: the text is all the daemon gave, so it is what is shown */ }
+    return message;
+  }
+
+  /**
+   * Measure one peer and put the answer back into the row it belongs to.
+   *
+   * The route answers with that one peer object, in the same shape as an element of
+   * `peers[]`, so a success replaces the row wholesale and the measured state, level,
+   * `hint`, `reason`, `measured_at` and both fingerprints move together -- no field is
+   * patched here, so this page cannot disagree with what the backend stored. The summary
+   * counters and the active filter are `$derived` from `peers`, so they follow this
+   * assignment on their own instead of needing to be told.
+   */
+  async function measure(peer: Peer) {
+    const fingerprint = peer.fingerprint;
+    if (isMeasuring(fingerprint)) return;
+    measuring[fingerprint] = true;
+    delete refusals[fingerprint];
+    try {
+      const measured = await companion.request<Peer>(
+        '/api/federation/peers/' + encodeURIComponent(fingerprint) + '/measure',
+        { method: 'POST' }
+      );
+      peers = peers.map((current) => (current.fingerprint === fingerprint ? measured : current));
+    } catch (cause) {
+      // A refusal keeps the peer exactly as it was: the row still describes the last thing
+      // the backend told us about it, and the refusal is added beside it, per row.
+      refusals[fingerprint] = {
+        status: cause instanceof ApiError ? cause.status : 0,
+        message: backendText(errorMessage(cause))
+      };
+    } finally {
+      delete measuring[fingerprint];
+    }
+  }
 
   // The level is the only field this page colours, and it says how much a peer may do,
   // not how healthy it is. An unrecognised code is shown raw instead of renamed into a
@@ -163,6 +238,8 @@
           {#each visible as peer (peer.fingerprint)}
             {@const stateKey = stateLabelKey(peer)}
             {@const measured = measuredAtMs(peer)}
+            {@const pending = isMeasuring(peer.fingerprint)}
+            {@const refusal = refusalOf(peer.fingerprint)}
             <li class="peer">
               <div class="peer-head">
                 <h3 class="peer-label">{peer.label}</h3>
@@ -193,6 +270,43 @@
                   {/if}
                 </p>
               </div>
+
+              <!-- Every row carries the same control, not only the broken-looking ones:
+                   a `ready` peer goes stale, and a `blocked` one is worth re-checking after
+                   the other side changes something. One place, everywhere, so nobody has
+                   to guess where the action lives. -->
+              <div class="peer-actions">
+                <button
+                  class="btn measure"
+                  disabled={pending}
+                  aria-busy={pending}
+                  onclick={() => void measure(peer)}
+                >
+                  <!-- The label is the announcement: it changes to "Measuring…" while this
+                       row's request is in flight, so no live region has to re-read the
+                       whole list for one row's news. -->
+                  {pending ? t('federation.measure.pending') : t('federation.measure')}
+                </button>
+              </div>
+
+              {#if refusal !== null}
+                <!-- The backend's sentence, verbatim and scoped to this row: translated or
+                     paraphrased it would drift from the text in the daemon's logs (spec
+                     S8), and a generic "something went wrong" would throw away the one
+                     thing the reader can act on. -->
+                <div class="note refusal" role="alert">
+                  {#if refusal.status === 400}
+                    <span class="refusal-word">{t('federation.measure.invalid')}</span>
+                  {:else if refusal.status === 404}
+                    <!-- 404 is not a malformed row: the registry does not have this peer,
+                         so the next load of the list will drop it. Saying so here keeps
+                         the reader from hunting a stale row that cannot be fixed by
+                         retrying. -->
+                    <span class="refusal-word">{t('federation.measure.missing')}</span>
+                  {/if}
+                  <code class="mono">{refusal.message}</code>
+                </div>
+              {/if}
 
               <dl class="fingerprints">
                 <div class="fingerprint">
@@ -416,6 +530,45 @@
 
   .level-none {
     color: var(--text-2);
+  }
+
+  .peer-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  /* A real button with a 44px hit area: the action has to be pressable on a phone with
+     a thumb, and it is the only control on the row. */
+  .measure {
+    min-height: 44px;
+    min-width: 44px;
+    padding: 0 16px;
+  }
+
+  .measure:focus-visible {
+    outline: 3px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  /* Busy, not inert for the rest of the page: the cursor says the wait belongs to this
+     request while the button stays disabled for the duration. */
+  .measure[aria-busy='true'] {
+    cursor: progress;
+  }
+
+  /* A refusal is added beside the row and never replaces it. It keeps the note shape so
+     it reads as backend text, and it is not coloured: colour on this page is the level's
+     job, never a verdict on a peer (spec S5). */
+  .refusal {
+    display: grid;
+    gap: 2px;
+    border-left-color: var(--border-strong);
+  }
+
+  .refusal-word {
+    font-weight: 600;
   }
 
   .fingerprints {
