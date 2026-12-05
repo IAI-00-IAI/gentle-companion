@@ -64,36 +64,43 @@ in one screen makes trusting look like a preference. So neither is a missing tog
 each needs its own screen or command, which is why gap 1 below is still a gap and not
 a checkbox.
 
-**And the `federationEnabled` switch in v1 does not stop the listener.** Measured: the
-federation surface binds unconditionally at startup (`main.rs:558-562`, no condition
-around `TcpListener::bind`), and there is no `federation_enabled` anywhere in the tree.
-Hot unbinding is not implemented, so the panel will say "requires restart" rather than
-imply the switch closes a port. That is a v1 decision, not a defect to be patched with
-a flag later — a switch that appears to turn off a listening socket and does not is
-worse than no switch.
+**And the `federationEnabled` switch does not stop the listener.** The surface binds
+unconditionally at startup (`main.rs:558-562`, no condition around `TcpListener::bind`),
+and the config says so in the field's own comment: turning it off does not unbind a
+listener that is already bound (`config.rs:90-94`).
+
+The console reports the disagreement instead of hiding it: `restartRequired` is
+`!enabled && listening` (`main.rs:1232`), so a switch turned off while the port still
+answers says "requires restart" and is telling the truth. One restart makes the setting
+and the state agree.
+
+*Correction, recorded because the earlier claim is now false:* this section used to say
+`federation_enabled` appeared nowhere in the tree. That was measured and true when it
+was written, and it stopped being true when the switch landed. The listener behaviour
+did not change; the reporting did.
 
 ---
 
-## Gap 1 — there is no way to add a peer
+## Gap 1 — closed: a peer can now be added and removed
 
-**Measured:**
+**It was the gap that blocked the other three:** without a way to introduce two machines,
+gaps 2, 3 and 4 could not be exercised outside `cargo test`, because a test helper can
+write files and an operator could not.
+
+**Closed by `0f613e9`.** Measured in the tree now:
 
 ```
-grep -rniE 'fn (add_peer|enrol|register_peer)' server/src/*.rs
-  -> only tests.rs:1524 and tests.rs:1533, both test helpers
+peers.rs:222                pub fn add_peer(peers_dir, &NewPeer) -> Result<Peer, AddError>
+peers.rs:234                writes "level" into meta.json
+main.rs:1121                api_federation_add_peer   POST /api/federation/peers
+main.rs:1163                api_federation_remove_peer DELETE /api/federation/peers/{*tail}
+ui/src/routes/federation/+page.svelte       the screen
 ```
 
-Today an operator creates `peers/<fingerprint>/` by hand: two key files and a
-`meta.json`. `peers.rs` defines and validates the format; nothing in the shipped binary
-writes it.
-
-**What it blocks: everything else.** Without it, two machines cannot be introduced, so
-gaps 2, 3 and 4 cannot be exercised outside `cargo test`. The two-process test works
-because a test helper can write files; an operator cannot.
-
-**It is not a setting.** It left the v1 settings panel on purpose (see above), which
-does not make it smaller: it is the gap that blocks the other three, and it needs its
-own screen or command.
+*Correction, recorded because the earlier claim is now false:* this section said nothing
+in the shipped binary wrote the registry and that an operator built `peers/<fp>/` by
+hand. That was measured and true when written; the enrolment work made it false. The
+gap is kept rather than deleted so the record shows it was closed, and by what.
 
 **Why it is not a shortcut in disguise.** Bootstrap is out-of-band on purpose: `whoami`
 requires a signature, and a stranger cannot sign. A peer cannot introduce itself. What
@@ -140,8 +147,11 @@ Both reads are for display. No route consults the level before doing anything.
 
 **What it blocks: the whole point of having levels.** A peer registered as `read` can
 today call everything the surface exposes; the label describes an intention that
-nothing enforces. A level that only filters the UI is not a level — it is a comment
-rendered in a different place.
+nothing enforces. `add_peer` now writes the level, which makes the claim sharper rather
+than softer: **a level that is written and never checked is not a promise, it is a label
+with a format — and that is worse than not having it, because the operator who sets it
+believes they have restricted something.** A level that only filters the UI is not a
+level; it is a comment rendered in a different place.
 
 **Why it is after gap 1.** Enforcing a level requires a peer to exist and a human to
 have chosen that level. Today there is no way to create either, so enforcement would
@@ -172,25 +182,86 @@ scheduled home. The cost of that is written above: a peer that regenerates its k
 becomes `identity-mismatch` until a human re-registers it.
 
 **Why it is last.** The remedy for the current state is gap 1 done twice: remove the old
-entry, add the new one. Rotation is a convenience on top of a tool that does not exist
-yet.
+entry, add the new one. Rotation is a convenience on top of a tool that now exists
+(`peers::add_peer` plus the remove route), which is why the remedy is two calls rather
+than a gap of its own.
+
+---
+
+## A gap that is not federation, and is here because it hid it
+
+**Closed by `41036cb`.** Kept in the document because it is the clearest example of the
+failure this whole document is about, and because deleting a closed section is the
+fastest way to have someone write it again as pending.
+
+**Measured when it was open:**
+
+```
+server/src/assets.rs:19-20   #[derive(RustEmbed)] #[folder = "web-dist/"]
+server/build.rs              did not exist
+rerun-if-changed             no match in server/ outside target/
+```
+
+`RustEmbed` embeds the assets at compile time and nothing told Cargo to rebuild when
+`web-dist/` changed. `npm run ui:build` wrote a new bundle, `cargo build` reported
+`Finished` without recompiling, and the daemon served the bytes it embedded the last
+time the crate was rebuilt.
+
+**What it cost:** the folder was dated `2026-11-29 19:24` while the daemon ran on
+`2026-12-05` — six days serving a bundle from before the federation work, with the page
+loading and no error anywhere. A 200 carrying a single-page app is indistinguishable
+from a 200 carrying the page you just built.
+
+**The fix, and the part that is easy to get wrong.** `server/build.rs` now names every
+file in `web-dist` instead of the directory:
+
+```
+rerun-if-changed on the directory alone compares the mtime of that path,
+and a directory's mtime changes when an entry is added or removed --
+not when a file inside is rewritten in place, which is what a rebuild
+does to most files.
+```
+
+Verified in both directions: touching one file turns `Finished` into `Compiling`, and
+not touching it keeps the build incremental. The second half is the one that matters —
+a fix that made every build full would be traded back immediately.
+
+**One sequence, with the hours, because it is the argument for the fix.** Times are from
+ORQ's session, not measured here:
+
+```
+15:00  the RustEmbed gap is written into this document
+15:01  web-dist is rebuilt (the touch workaround)
+15:15  POST to the enrolment route against the running daemon: 405 -- old binary
+16:0x  build.rs lands, daemon restarted, the same call answers 400:
+       {"error":"label: a peer needs a label; a peer with no name is a peer nobody recognises"}
+```
+
+**The 400 is the proof the route works:** a broken endpoint does not validate that
+`label` is present. Two hours earlier the same call was indistinguishable from a route
+that does not exist.
+
+**The `touch` workaround is no longer needed.** It stays in this paragraph because it is
+a memory, not a remedy: the reason it was needed is the reason the build script exists.
 
 ---
 
 ## The dependency, in one picture
 
 ```
-   Gap 1  add a peer  ------------------------------+
-     |                                              |
-     +--> Gap 2  OverTunnel -> two machines         |
-     |                                              |
-     +--> Gap 3  enforce level -> a level means     |
-     |            something                         |
-     |                                              |
+   Gap 1  add/remove a peer   CLOSED (0f613e9)  ---+  the tool to build on
+                                                    |
+     +----------------------------------------------+
+     |
+     +--> Gap 2  OverTunnel -> federation between two machines
+     |
+     +--> Gap 3  enforce level -> a level means something
+     |
      +--> Gap 4  rotate -> replace without editing by hand
 ```
 
-Without gap 1 every arrow below it points at something that cannot be constructed.
+With gap 1 closed the other three stop being hypothetical: each needs the operator's
+tool that now exists, and none of them needs to invent one.
 
 ---
 

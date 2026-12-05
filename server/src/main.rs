@@ -1043,6 +1043,17 @@ fn measured_at_now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
+/// Whether a string is a fingerprint: 64 lowercase hex characters, and nothing else.
+///
+/// Shared by the measure route and the delete route, so one shape decides both. A path
+/// segment that is not a fingerprint is refused before it is joined to a directory.
+fn is_fingerprint(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 /// The fingerprint out of the measure route's tail, or `None` when it is not one.
 ///
 /// Validated as a whole tail and not as a router path segment, because that is what arrives:
@@ -1051,10 +1062,7 @@ fn measured_at_now() -> String {
 /// before any path is built -- means it never becomes one.
 fn measured_fingerprint(tail: &str) -> Option<&str> {
     let fingerprint = tail.strip_suffix("/measure")?;
-    let is_lowercase_hex = fingerprint
-        .bytes()
-        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
-    (fingerprint.len() == 64 && is_lowercase_hex).then_some(fingerprint)
+    is_fingerprint(fingerprint).then_some(fingerprint)
 }
 
 /// Every peer in the registry, beside whatever was last measured -- and no network.
@@ -1083,6 +1091,111 @@ async fn api_federation_peers(
         .map(|peer| peer_report(peer, measurements.get(&peer.fingerprint), NOT_MEASURED_REASON))
         .collect();
     axum::Json(serde_json::json!({ "peers": reports })).into_response()
+}
+
+/// The body of `POST /api/federation/peers`.
+///
+/// There is deliberately no `fingerprint` field: `peers::add_peer` derives it from
+/// `signingKey`, and a caller who could supply it could register a key under a name that
+/// does not hash to it -- exactly the lie the registry refuses to load. Every field is
+/// defaulted so a missing one reaches validation and is refused by name, rather than
+/// becoming a deserialisation error that names nothing a caller can fix.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NewPeerBody {
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    signing_key: String,
+    #[serde(default)]
+    transport_key: String,
+    #[serde(default)]
+    endpoint: Option<String>,
+    #[serde(default)]
+    level: Option<String>,
+}
+
+/// Register a peer from the console. The route is a thin wrapper over `peers::add_peer`:
+/// validation, fingerprinting and the atomic write all live there, so the CLI step that
+/// follows calls the same function instead of a second implementation.
+async fn api_federation_add_peer(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    axum::Json(body): axum::Json<NewPeerBody>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    // The default applies when the request omits a level, and only then: an explicit level
+    // is the operator's decision, and an existing peer's level is its own record.
+    let default_level = state.settings.read().await.federation_default_level.clone();
+    let request = peers::NewPeer {
+        label: body.label,
+        signing_key: body.signing_key,
+        transport_key: body.transport_key,
+        endpoint: body.endpoint,
+        level: body.level.unwrap_or(default_level),
+    };
+
+    match peers::add_peer(&state.data_dir.join("peers"), &request) {
+        Ok(peer) => {
+            let report = peer_report(&peer, None, NOT_MEASURED_REASON);
+            (axum::http::StatusCode::CREATED, axum::Json(report)).into_response()
+        }
+        Err(error @ peers::AddError::Invalid { .. }) => (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+        Err(error @ peers::AddError::AlreadyExists { .. }) => (
+            axum::http::StatusCode::CONFLICT,
+            axum::Json(serde_json::json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+        Err(error) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// Remove a registered peer. The other half of the same operation: a console that can add
+/// and never remove leaves a peer trusted until someone edits the data directory by hand.
+async fn api_federation_remove_peer(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    axum::extract::Path(fingerprint): axum::extract::Path<String>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    // Refused by shape before any path is built. The segment is what a traversal spelling
+    // would arrive as, and a fingerprint is the only thing this route may name.
+    if !is_fingerprint(&fingerprint) {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "a fingerprint is 64 lowercase hex characters" })),
+        )
+            .into_response();
+    }
+
+    let dir = state.data_dir.join("peers").join(&fingerprint);
+    match fs::remove_dir_all(&dir).await {
+        Ok(()) => {
+            // The measurement belongs to the peer that was just removed. Keeping it would
+            // let a peer registered again under the same key inherit a fact about the old
+            // one, which is the stale state this cache is kept in memory to avoid.
+            state.measurements.lock().await.remove(&fingerprint);
+            axum::http::StatusCode::NO_CONTENT.into_response()
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (
+            axum::http::StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({ "error": format!("no peer with fingerprint {fingerprint} is registered") })),
+        )
+            .into_response(),
+        Err(error) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": format!("cannot remove peer {fingerprint}: {error}") })),
+        )
+            .into_response(),
+    }
 }
 
 /// This daemon's own identity, for the settings panel.
@@ -1245,15 +1358,18 @@ fn local_router(state: AppState) -> Router {
         .route("/api/devices/{device_id}", delete(revoke_device))
         .route("/api/devices/{device_id}/disconnect", post(disconnect_device))
         .route("/api/settings", get(get_settings).put(put_settings))
-        // The console's own view of the federation registry: it lists without measuring and
-        // measures one peer on request. The signed `/federation/peers` on the federation
-        // listener stays the way peers are introduced; this is the way an operator looks.
-        .route("/api/federation/peers", get(api_federation_peers))
+        // The console's own view of the federation registry: it lists without measuring,
+        // measures one peer on request, and registers or removes a peer. The signed
+        // `/federation/peers` on the federation listener stays the way peers are introduced;
+        // this is the way an operator looks and enrols.
+        .route("/api/federation/peers", get(api_federation_peers).post(api_federation_add_peer))
         .route("/api/federation/identity", get(api_federation_identity))
         // The tail is taken whole, not as one segment, because `../../etc` is a traversal
         // spelling the router would otherwise refuse at match time with a 405 that names
-        // nothing. Taken whole it reaches the handler and is refused by its shape.
-        .route("/api/federation/peers/{*tail}", post(api_federation_measure))
+        // nothing. Taken whole it reaches the handler and is refused by its shape. Delete
+        // shares the pattern because a single-segment route cannot coexist with a catch-all
+        // in axum's matcher; its handler accepts a whole tail only when it is a fingerprint.
+        .route("/api/federation/peers/{*tail}", post(api_federation_measure).delete(api_federation_remove_peer))
         .route("/api/shutdown", post(shutdown_daemon))
         .route("/ws/browser", get(browser_ws))
         .route("/ws/bridge/{session_id}", get(bridge_ws))

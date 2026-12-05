@@ -27,6 +27,7 @@
 //! written by hand. The parallel is exact: the nftables rules listed UIDs by hand
 //! and the fourth agent was born unaudited.
 
+use crate::config::FEDERATION_LEVELS;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -93,6 +94,194 @@ pub struct Peer {
     pub meta: PeerMeta,
 }
 
+/// A peer to register. There is deliberately no fingerprint field: the name of a peer
+/// is derived from its signing key, so a caller cannot register a key under a name that
+/// does not hash to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewPeer {
+    pub label: String,
+    pub signing_key: String,
+    pub transport_key: String,
+    pub endpoint: Option<String>,
+    pub level: String,
+}
+
+/// Why a peer could not be registered.
+///
+/// `Invalid` names the request field so the console can point at the one to fix, and
+/// `AlreadyExists` names the fingerprint because that is the peer's identity: overwriting
+/// a registered peer would be a silent trust change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AddError {
+    Invalid { field: &'static str, reason: String },
+    AlreadyExists { fingerprint: String },
+    Write { message: String },
+}
+
+impl std::fmt::Display for AddError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid { field, reason } => write!(formatter, "{field}: {reason}"),
+            Self::AlreadyExists { fingerprint } => {
+                write!(formatter, "peer {fingerprint} is already registered")
+            }
+            Self::Write { message } => write!(formatter, "{message}"),
+        }
+    }
+}
+
+impl std::error::Error for AddError {}
+
+fn invalid(field: &'static str, reason: impl Into<String>) -> AddError {
+    AddError::Invalid { field, reason: reason.into() }
+}
+
+/// A signing key for a new peer: 64 lowercase hex characters that decode to 32 bytes.
+///
+/// Lowercase is enforced here, though the fingerprint itself would accept either case.
+/// The registry reads a key in either case, so accepting capitals on write would store a
+/// spelling that is not the one this daemon writes, and the console would show what the
+/// caller typed rather than what the registry uses.
+fn validate_new_signing_key(raw: &str) -> Result<String, AddError> {
+    let key = raw.trim();
+    if key.starts_with("nodekey:") {
+        return Err(invalid(
+            "signingKey",
+            "a signing key has no nodekey: prefix; that is a transportKey and it belongs in transportKey",
+        ));
+    }
+    if key.len() != 64 {
+        return Err(invalid(
+            "signingKey",
+            format!("a signing key is 64 lowercase hex characters, found {}", key.len()),
+        ));
+    }
+    if !key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(invalid("signingKey", "a signing key is hex"));
+    }
+    if key.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        return Err(invalid(
+            "signingKey",
+            "a signing key is lowercase hex, found uppercase characters",
+        ));
+    }
+    decode_signing_key(key).map_err(|reason| invalid("signingKey", reason))?;
+    Ok(key.to_string())
+}
+
+/// A transport key for a new peer: `nodekey:` followed by 64 hex characters.
+fn validate_new_transport_key(raw: &str) -> Result<String, AddError> {
+    let key = raw.trim();
+    let hex = key
+        .strip_prefix("nodekey:")
+        .ok_or_else(|| invalid("transportKey", "expected a transport key of the form nodekey:<64 hex>"))?;
+    if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(invalid(
+            "transportKey",
+            format!("a transport key is nodekey: followed by 64 hex characters, found {}", hex.len()),
+        ));
+    }
+    Ok(key.to_string())
+}
+
+fn write_peer_file(path: &Path, contents: &[u8]) -> Result<(), AddError> {
+    use std::io::Write;
+
+    let mut file = std::fs::File::create(path)
+        .map_err(|error| AddError::Write { message: format!("cannot write {}: {error}", path.display()) })?;
+    file.write_all(contents)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| AddError::Write { message: format!("cannot write {}: {error}", path.display()) })
+}
+
+fn write_peer_files(
+    dir: &Path,
+    signing_key: &str,
+    transport_key: &str,
+    meta: &PeerMeta,
+) -> Result<(), AddError> {
+    std::fs::create_dir(dir)
+        .map_err(|error| AddError::Write { message: format!("cannot create {}: {error}", dir.display()) })?;
+    write_peer_file(&dir.join("signing.key"), signing_key.as_bytes())?;
+    write_peer_file(&dir.join("transport.key"), transport_key.as_bytes())?;
+    let meta_json = serde_json::to_vec_pretty(meta)
+        .map_err(|error| AddError::Write { message: format!("cannot serialise peer metadata: {error}") })?;
+    write_peer_file(&dir.join("meta.json"), &meta_json)
+}
+
+/// Register a peer, writing its three files under the fingerprint of its signing key.
+///
+/// This is the single writer of a peer directory. The fingerprint is computed here and
+/// never taken from the caller: a directory named by anything else is a key registered
+/// under a name that lies about who it is, which `list_peers` refuses to load.
+///
+/// The files are written in a staging directory and renamed into place. A crash mid-write
+/// then leaves either no peer or a complete one, never a half peer that would make the
+/// whole registry unreadable. The staging name starts with `.`, and `list_peers` skips
+/// those names, so a crash between create and rename is invisible to the registry too.
+pub fn add_peer(peers_dir: &Path, request: &NewPeer) -> Result<Peer, AddError> {
+    let label = request.label.trim();
+    if label.is_empty() {
+        return Err(invalid(
+            "label",
+            "a peer needs a label; a peer with no name is a peer nobody recognises",
+        ));
+    }
+    let signing_key = validate_new_signing_key(&request.signing_key)?;
+    let transport_key = validate_new_transport_key(&request.transport_key)?;
+    if !FEDERATION_LEVELS.contains(&request.level.as_str()) {
+        return Err(invalid(
+            "level",
+            format!("must be \"read\" or \"write\", found {:?}", request.level),
+        ));
+    }
+
+    let fingerprint = fingerprint(&signing_key).map_err(|reason| invalid("signingKey", reason))?;
+    let target = peers_dir.join(&fingerprint);
+    if target.exists() {
+        return Err(AddError::AlreadyExists { fingerprint });
+    }
+
+    let endpoint = request
+        .endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|endpoint| !endpoint.is_empty())
+        .map(str::to_string);
+    let meta = PeerMeta {
+        label: label.to_string(),
+        added_at: chrono::Utc::now().date_naive().to_string(),
+        level: request.level.clone(),
+        last_seen: None,
+        endpoint,
+    };
+
+    std::fs::create_dir_all(peers_dir)
+        .map_err(|error| AddError::Write { message: format!("cannot create {}: {error}", peers_dir.display()) })?;
+    let staging = peers_dir.join(format!(
+        ".tmp-{fingerprint}-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    if let Err(error) = write_peer_files(&staging, &signing_key, &transport_key, &meta) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&staging, &target) {
+        let _ = std::fs::remove_dir_all(&staging);
+        // A peer registered in the window between the existence check and the rename is
+        // still a conflict, not an overwrite.
+        if target.exists() {
+            return Err(AddError::AlreadyExists { fingerprint });
+        }
+        return Err(AddError::Write {
+            message: format!("cannot move the peer into {}: {error}", target.display()),
+        });
+    }
+
+    Ok(Peer { fingerprint, dir: target, transport_key, signing_key, meta })
+}
+
 /// A transport key is `nodekey:` followed by 64 hex characters, the shape the
 /// existing tailcat tests pass through `--allow`.
 fn parse_transport_key(raw: &str, path: &Path) -> Result<String, String> {
@@ -154,6 +343,13 @@ pub fn list_peers(peers_dir: &Path) -> Result<Vec<Peer>, String> {
         if !dir.is_dir() {
             continue;
         }
+        let dir_name = entry.file_name().to_string_lossy().into_owned();
+        // `add_peer` stages writes as `.tmp-<fingerprint>-...` before renaming them into
+        // place. A staging directory left by a crash is not a peer and must not make the
+        // registry unreadable; it is also never a name a fingerprint can have.
+        if dir_name.starts_with('.') {
+            continue;
+        }
 
         let signing_path = dir.join("signing.key");
         let signing_raw = std::fs::read_to_string(&signing_path)
@@ -161,7 +357,6 @@ pub fn list_peers(peers_dir: &Path) -> Result<Vec<Peer>, String> {
         let signing_key = parse_signing_key(&signing_raw, &signing_path)?;
         let expected = fingerprint(&signing_key)?;
 
-        let dir_name = entry.file_name().to_string_lossy().into_owned();
         if expected != dir_name {
             return Err(format!(
                 "{}: directory is named {dir_name} but this signing key's fingerprint is \

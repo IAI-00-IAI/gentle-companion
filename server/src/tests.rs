@@ -1887,6 +1887,310 @@ async fn an_unmeasured_peer_is_unknown_not_offline() {
     let _ = fs::remove_dir_all(&console.temp_root).await;
 }
 
+// ---- enrolling a peer -----------------------------------------------------------
+//
+// Registering a peer used to mean writing three files by hand, and nothing in the daemon
+// wrote them. These pin the one operation that does: the directory is named by the key's
+// fingerprint, a caller cannot choose it, and a refusal leaves the registry untouched.
+
+fn peer_signing(fill: char) -> String {
+    fill.to_string().repeat(64)
+}
+
+fn peer_transport(fill: char) -> String {
+    format!("nodekey:{}", fill.to_string().repeat(64))
+}
+
+fn new_peer_body(label: &str, signing_key: &str, transport_key: &str) -> Value {
+    json!({
+        "label": label,
+        "signingKey": signing_key,
+        "transportKey": transport_key,
+        "endpoint": "http://127.0.0.1:43724",
+        "level": "read",
+    })
+}
+
+fn peer_directory(state: &AppState, signing_key: &str) -> PathBuf {
+    state
+        .data_dir
+        .join("peers")
+        .join(peers::fingerprint(signing_key).expect("a well-formed signing key"))
+}
+
+fn peer_directories(state: &AppState) -> Vec<String> {
+    match std::fs::read_dir(state.data_dir.join("peers")) {
+        Ok(entries) => entries
+            .map(|entry| entry.expect("an entry").file_name().to_string_lossy().into_owned())
+            .collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => panic!("cannot read the peers directory: {error}"),
+    }
+}
+
+async fn remove_console_scratch(state: &AppState) {
+    let _ = fs::remove_dir_all(&state.temp_root).await;
+    let _ = fs::remove_dir_all(&state.data_dir).await;
+}
+
+#[tokio::test]
+async fn a_new_peer_lands_under_the_fingerprint_of_its_key() {
+    let console = test_state();
+    let router = local_router(console.clone());
+    let signing_key = peer_signing('a');
+    let expected = peers::fingerprint(&signing_key).expect("fingerprint");
+
+    let (status, body) = call(
+        &router,
+        post_json(
+            "/api/federation/peers",
+            Some(CONSOLE_ORIGIN),
+            new_peer_body("portatil", &signing_key, &peer_transport('b')),
+        ),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let peer: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(peer["fingerprint"], expected.as_str(), "{body}");
+    assert_eq!(peer["label"], "portatil", "{body}");
+    assert_eq!(peer["level"], "read", "{body}");
+    assert_eq!(peer["last_seen"], Value::Null, "{body}");
+
+    let dir = peer_directory(&console, &signing_key);
+    assert_eq!(
+        dir.file_name().and_then(|name| name.to_str()),
+        Some(expected.as_str()),
+        "the directory is named by the fingerprint of the key, not by the label"
+    );
+    assert!(
+        dir.join("signing.key").is_file()
+            && dir.join("transport.key").is_file()
+            && dir.join("meta.json").is_file(),
+        "a peer is the three files, found: {:?}",
+        std::fs::read_dir(&dir).map(|entries| entries
+            .map(|entry| entry.expect("entry").file_name())
+            .collect::<Vec<_>>())
+    );
+
+    let listed = peers::list_peers(&console.data_dir.join("peers")).expect("the registry loads");
+    assert_eq!(listed.len(), 1, "{body}");
+    assert_eq!(listed[0].fingerprint, expected, "{body}");
+    assert_eq!(listed[0].meta.label, "portatil", "{body}");
+    remove_console_scratch(&console).await;
+}
+
+#[tokio::test]
+async fn a_fingerprint_from_the_caller_is_not_used() {
+    let console = test_state();
+    let router = local_router(console.clone());
+    let signing_key = peer_signing('c');
+    let expected = peers::fingerprint(&signing_key).expect("fingerprint");
+
+    let (status, body) = call(
+        &router,
+        post_json(
+            "/api/federation/peers",
+            Some(CONSOLE_ORIGIN),
+            new_peer_body("first", &signing_key, &peer_transport('b')),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // No fingerprint field is sent, because there is none to send. The same key under a
+    // different label is the same peer, and the second attempt is a conflict, not a row.
+    let (status, body) = call(
+        &router,
+        post_json(
+            "/api/federation/peers",
+            Some(CONSOLE_ORIGIN),
+            new_peer_body("second", &signing_key, &peer_transport('d')),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.contains(&expected), "the conflict names the fingerprint: {body}");
+    assert_eq!(
+        peer_directories(&console).len(),
+        1,
+        "the same key twice is one peer, not two: {body}"
+    );
+    remove_console_scratch(&console).await;
+}
+
+#[tokio::test]
+async fn a_malformed_key_is_refused_and_writes_nothing() {
+    let console = test_state();
+    let router = local_router(console.clone());
+    let valid_transport = peer_transport('b');
+    let short = peer_signing('a').chars().take(63).collect::<String>();
+    let uppercase = peer_signing('a').to_uppercase();
+    let malformed = [
+        ("a short key", short),
+        ("an uppercase key", uppercase),
+        ("a transport key in the signing slot", valid_transport.clone()),
+    ];
+
+    for (what, signing_key) in &malformed {
+        let (status, body) = call(
+            &router,
+            post_json(
+                "/api/federation/peers",
+                Some(CONSOLE_ORIGIN),
+                new_peer_body("portatil", signing_key, &valid_transport),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{what} must be refused: {body}");
+        assert!(
+            body.contains("signingKey"),
+            "{what} must be refused by naming the field: {body}"
+        );
+        assert!(
+            peer_directories(&console).is_empty(),
+            "{what} wrote a directory: {body}"
+        );
+    }
+    remove_console_scratch(&console).await;
+}
+
+#[tokio::test]
+async fn an_existing_peer_is_not_overwritten() {
+    let console = test_state();
+    let router = local_router(console.clone());
+    let signing_key = peer_signing('d');
+    let fingerprint = peers::fingerprint(&signing_key).expect("fingerprint");
+
+    let (status, body) = call(
+        &router,
+        post_json(
+            "/api/federation/peers",
+            Some(CONSOLE_ORIGIN),
+            new_peer_body("first", &signing_key, &peer_transport('b')),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let mut second = new_peer_body("second", &signing_key, &peer_transport('e'));
+    second["level"] = json!("write");
+    let (status, body) = call(
+        &router,
+        post_json("/api/federation/peers", Some(CONSOLE_ORIGIN), second),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.contains(&fingerprint), "the conflict names the fingerprint: {body}");
+
+    let meta_raw = std::fs::read_to_string(peer_directory(&console, &signing_key).join("meta.json"))
+        .expect("meta.json on disk");
+    let meta: peers::PeerMeta = serde_json::from_str(&meta_raw).expect("meta json");
+    assert_eq!(meta.label, "first", "the existing label must survive: {meta_raw}");
+    assert_eq!(meta.level, "read", "the existing grant must survive: {meta_raw}");
+    remove_console_scratch(&console).await;
+}
+
+#[tokio::test]
+async fn the_default_level_applies_to_a_new_peer_only() {
+    let console = test_state();
+    let router = local_router(console.clone());
+
+    let (status, body) = call(
+        &router,
+        put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({ "federationDefaultLevel": "write" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let first_key = peer_signing('e');
+    let mut first_body = new_peer_body("first", &first_key, &peer_transport('f'));
+    first_body.as_object_mut().expect("object").remove("level");
+    let (status, body) = call(
+        &router,
+        post_json("/api/federation/peers", Some(CONSOLE_ORIGIN), first_body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let first: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(first["level"], "write", "an omitted level takes the configured default: {body}");
+
+    let (status, body) = call(
+        &router,
+        put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({ "federationDefaultLevel": "read" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = call(&router, get("/api/federation/peers", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let report: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(
+        report["peers"][0]["level"], "write",
+        "changing the default rewrote a registered peer's grant: {body}"
+    );
+
+    let second_key = peer_signing('1');
+    let mut second_body = new_peer_body("second", &second_key, &peer_transport('2'));
+    second_body.as_object_mut().expect("object").remove("level");
+    let (status, body) = call(
+        &router,
+        post_json("/api/federation/peers", Some(CONSOLE_ORIGIN), second_body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let second: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(second["level"], "read", "the changed default applies to the next new peer: {body}");
+    remove_console_scratch(&console).await;
+}
+
+#[tokio::test]
+async fn removing_a_peer_removes_its_directory_and_404s_next_time() {
+    let console = test_state();
+    let router = local_router(console.clone());
+    let signing_key = peer_signing('9');
+    let fingerprint = peers::fingerprint(&signing_key).expect("fingerprint");
+
+    let (status, body) = call(
+        &router,
+        post_json(
+            "/api/federation/peers",
+            Some(CONSOLE_ORIGIN),
+            new_peer_body("portatil", &signing_key, &peer_transport('8')),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(peer_directory(&console, &signing_key).is_dir());
+
+    let path = format!("/api/federation/peers/{fingerprint}");
+    let (status, body) = call(
+        &router,
+        request("DELETE", &path, Some(CONSOLE_ORIGIN), None).body(Body::empty()).expect("request"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "removing a registered peer: {body}");
+    assert!(
+        !peer_directory(&console, &signing_key).exists(),
+        "the peer directory must be gone"
+    );
+    assert!(
+        peers::list_peers(&console.data_dir.join("peers"))
+            .expect("the registry loads")
+            .is_empty(),
+        "the removed peer must not still be listed"
+    );
+
+    let (status, body) = call(
+        &router,
+        request("DELETE", &path, Some(CONSOLE_ORIGIN), None).body(Body::empty()).expect("request"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "a peer that is not there: {body}");
+    assert!(body.contains(&fingerprint), "the 404 names the fingerprint: {body}");
+    remove_console_scratch(&console).await;
+}
+
 // ---- two real processes ------------------------------------------------------------
 //
 // Everything above runs two routers in one process. That proves the protocol, not the

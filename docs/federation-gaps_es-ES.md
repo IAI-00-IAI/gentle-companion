@@ -65,35 +65,44 @@ Meter las dos cosas en una misma pantalla hace que confiar parezca una preferenc
 que ninguna de las dos es un interruptor que falte: cada una necesita su pantalla o su
 comando propios, y por eso el hueco 1 de abajo sigue siendo un hueco y no una casilla.
 
-**Y el interruptor `federationEnabled` de la v1 no apaga el listener.** Medido: la
-superficie de federación se enlaza incondicionalmente al arrancar (`main.rs:558-562`,
-sin ninguna condición alrededor de `TcpListener::bind`), y no existe `federation_enabled`
-en ningún sitio del árbol. Desenlazar en caliente no está implementado, así que el panel
-dirá «requiere reinicio» en vez de dar a entender que el interruptor cierra un puerto.
-Eso es una decisión de v1, no un defecto que se arregle luego con un flag: un interruptor
-que parece apagar un socket y no lo apaga es peor que no tener interruptor.
+**Y el interruptor `federationEnabled` no apaga el listener.** La superficie se enlaza
+incondicionalmente al arrancar (`main.rs:558-562`, sin condición alrededor de
+`TcpListener::bind`), y la propia configuración lo dice en el comentario del campo:
+apagarlo no desenlaza un listener ya enlazado (`config.rs:90-94`).
+
+La consola informa la discrepancia en vez de esconderla: `restartRequired` es
+`!enabled && listening` (`main.rs:1232`), así que un interruptor apagado mientras el
+puerto sigue contestando dice «requiere reinicio» y está diciendo la verdad. Un reinicio
+hace que el ajuste y el estado coincidan.
+
+*Corrección, registrada porque la afirmación anterior ya es falsa:* esta sección decía
+que `federation_enabled` no aparecía en ningún sitio del árbol. Eso estaba medido y era
+cierto cuando se escribió, y dejó de serlo cuando el interruptor llegó. El comportamiento
+del listener no cambió; el reporte sí.
 
 ---
 
-## Hueco 1 — no hay forma de añadir un peer
+## Hueco 1 — cerrado: un peer se puede dar de alta y de baja
 
-**Medido:**
+**Era el hueco que bloqueaba a los otros tres:** sin forma de presentar dos máquinas, los
+huecos 2, 3 y 4 no se podían ejercitar fuera de `cargo test`, porque un ayudante de test
+puede escribir ficheros y un operador no.
+
+**Cerrado en `0f613e9`.** Medido ahora en el árbol:
 
 ```
-grep -rniE 'fn (add_peer|enrol|register_peer)' server/src/*.rs
-  -> solo tests.rs:1524 y tests.rs:1533, los dos ayudantes de test
+peers.rs:222                pub fn add_peer(peers_dir, &NewPeer) -> Result<Peer, AddError>
+peers.rs:234                escribe "level" en meta.json
+main.rs:1121                api_federation_add_peer   POST /api/federation/peers
+main.rs:1163                api_federation_remove_peer DELETE /api/federation/peers/{*tail}
+ui/src/routes/federation/+page.svelte       la pantalla
 ```
 
-Hoy el operador crea `peers/<huella>/` a mano: dos ficheros de clave y un `meta.json`.
-`peers.rs` define y valida el formato; nada del binario que se entrega lo escribe.
-
-**Qué bloquea: todo lo demás.** Sin esto dos máquinas no se pueden presentar, así que
-los huecos 2, 3 y 4 no se pueden ejercitar fuera de `cargo test`. El test de dos
-procesos funciona porque un ayudante de test puede escribir ficheros; un operador no.
-
-**No es un ajuste.** Salió del panel de ajustes de la v1 a propósito (ver arriba), lo
-cual no lo hace más pequeño: es el hueco que bloquea a los otros tres, y necesita su
-propia pantalla o comando.
+*Corrección, registrada porque la afirmación anterior ya es falsa:* esta sección decía
+que nada del binario escribía el registro y que el operador construía `peers/<huella>/`
+a mano. Eso estaba medido y era cierto al escribirse; el trabajo de alta lo volvió falso.
+El hueco se conserva en vez de borrarse para que el registro muestre que se cerró, y con
+qué.
 
 **Por qué no es un atajo disfrazado.** El emparejamiento inicial es fuera de banda a
 propósito: `whoami` exige firma, y un desconocido no puede firmar. Un peer no puede
@@ -139,8 +148,11 @@ Las dos lecturas son para mostrar. Ninguna ruta consulta el nivel antes de hacer
 
 **Qué bloquea: el sentido mismo de tener niveles.** Un peer registrado como `read` hoy
 puede llamar a todo lo que la superficie expone; la etiqueta describe una intención que
-nada aplica. **Un nivel que solo filtra la UI no es un nivel**: es un comentario
-renderizado en otro sitio.
+nada aplica. `add_peer` ahora escribe el nivel, lo que afila la afirmación en vez de
+suavizarla: **un nivel que se escribe y nunca se comprueba no es una promesa, es una
+etiqueta con formato — y eso es peor que no tenerlo, porque el operador que lo pone cree
+que ha restringido algo.** Un nivel que solo filtra la UI no es un nivel: es un
+comentario renderizado en otro sitio.
 
 **Por qué va después del hueco 1.** Aplicar un nivel exige que exista un peer y que un
 humano haya elegido ese nivel. Hoy no hay forma de crear ninguna de las dos cosas, así
@@ -172,24 +184,86 @@ tiene sitio previsto. El coste está escrito arriba: un peer que regenera su cla
 
 **Por qué va último.** El remedio del estado actual es el hueco 1 hecho dos veces:
 quitar la entrada vieja, añadir la nueva. La rotación es una comodidad encima de una
-herramienta que todavía no existe.
+herramienta que ahora sí existe (`peers::add_peer` más la ruta de baja), y por eso el
+remedio son dos llamadas y no un hueco propio.
+
+---
+
+## Un hueco que no es de federación, y está aquí porque la escondió
+
+**Cerrado en `41036cb`.** Se conserva en el documento porque es el ejemplo más claro del
+fallo del que trata todo esto, y porque borrar una sección cerrada es la forma más rápida
+de que alguien la vuelva a escribir como pendiente.
+
+**Medido cuando estaba abierto:**
+
+```
+server/src/assets.rs:19-20   #[derive(RustEmbed)] #[folder = "web-dist/"]
+server/build.rs              no existía
+rerun-if-changed             sin coincidencias en server/ fuera de target/
+```
+
+`RustEmbed` embebe los assets al compilar y nada le decía a Cargo que reconstruyera
+cuando cambiaba `web-dist/`. `npm run ui:build` escribía un bundle nuevo, `cargo build`
+informaba `Finished` sin recompilar, y el daemon seguía sirviendo los bytes que embebió la
+última vez que se reconstruyó el crate.
+
+**Lo que costó:** la carpeta estaba fechada `2026-11-29 19:24` mientras el daemon corría
+el `2026-12-05` — seis días sirviendo un bundle anterior al trabajo de federación, con la
+página cargando y sin ningún error en ningún sitio. Un 200 con una single-page app es
+indistinguible de un 200 con la página que acabás de construir.
+
+**El arreglo, y la parte fácil de equivocar.** `server/build.rs` ahora nombra cada fichero
+de `web-dist` en vez del directorio:
+
+```
+rerun-if-changed sobre el directorio solo compara el mtime de esa ruta,
+y el mtime de un directorio cambia cuando se añade o se quita una entrada
+-- no cuando se reescribe un fichero dentro en el sitio, que es lo que un
+rebuild hace a casi todos.
+```
+
+Verificado en los dos sentidos: tocar un fichero convierte `Finished` en `Compiling`, y no
+tocarlo mantiene el build incremental. La segunda mitad es la que importa — un arreglo que
+volviera completo cada build se cambiaría de vuelta enseguida.
+
+**Una secuencia, con las horas, porque es el argumento del arreglo.** Las horas son de la
+sesión de ORQ, no medidas acá:
+
+```
+15:00  el hueco del RustEmbed se escribe en este documento
+15:01  se reconstruye web-dist (el remedio del touch)
+15:15  POST a la ruta de alta contra el daemon en marcha: 405 -- binario viejo
+16:0x  llega build.rs, se reinicia el daemon, la misma llamada responde 400:
+       {"error":"label: a peer needs a label; a peer with no name is a peer nobody recognises"}
+```
+
+**El 400 es la prueba de que la ruta funciona:** un endpoint roto no valida que `label`
+esté presente. Dos horas antes, la misma llamada era indistinguible de una ruta que no
+existe.
+
+**El remedio del `touch` ya no hace falta.** Se queda en este párrafo porque es una
+memoria, no un remedio: la razón por la que hizo falta es la razón por la que existe el
+build script.
 
 ---
 
 ## La dependencia, en un dibujo
 
 ```
-   Hueco 1  añadir un peer  -------------------------+
-     |                                              |
-     +--> Hueco 2  OverTunnel -> dos máquinas       |
-     |                                              |
-     +--> Hueco 3  aplicar nivel -> un nivel        |
-     |            significa algo                    |
-     |                                              |
+   Hueco 1  alta y baja de un peer   CERRADO (0f613e9) ---+  la herramienta sobre la que construir
+                                                          |
+     +----------------------------------------------------+
+     |
+     +--> Hueco 2  OverTunnel -> federación entre dos máquinas
+     |
+     +--> Hueco 3  aplicar nivel -> un nivel significa algo
+     |
      +--> Hueco 4  rotar -> reemplazar sin editar a mano
 ```
 
-Sin el hueco 1, cada flecha de abajo apunta a algo que no se puede construir.
+Con el hueco 1 cerrado los otros tres dejan de ser hipotéticos: cada uno necesita la
+herramienta del operador que ahora existe, y ninguno tiene que inventarla.
 
 ---
 
