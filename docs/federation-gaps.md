@@ -50,6 +50,30 @@ unknown peer measures `unpaired`. `cargo test` runs 245 tests.
 
 ---
 
+## What belongs in a settings panel, and what does not
+
+Two items that a reader might expect in the v1 settings panel are deliberately out of
+it, decided by Ricardo and PINTO, and the reason is a distinction worth keeping:
+
+- **Adding and removing a peer.** It is CRUD with key validation, not a setting.
+- **Rotating this daemon's identity.** It breaks every existing pairing, and that does
+  not belong next to a toggle.
+
+**A settings panel says how I behave; adding a peer says who I trust.** Putting the two
+in one screen makes trusting look like a preference. So neither is a missing toggle:
+each needs its own screen or command, which is why gap 1 below is still a gap and not
+a checkbox.
+
+**And the `federationEnabled` switch in v1 does not stop the listener.** Measured: the
+federation surface binds unconditionally at startup (`main.rs:558-562`, no condition
+around `TcpListener::bind`), and there is no `federation_enabled` anywhere in the tree.
+Hot unbinding is not implemented, so the panel will say "requires restart" rather than
+imply the switch closes a port. That is a v1 decision, not a defect to be patched with
+a flag later — a switch that appears to turn off a listening socket and does not is
+worse than no switch.
+
+---
+
 ## Gap 1 — there is no way to add a peer
 
 **Measured:**
@@ -66,6 +90,10 @@ writes it.
 **What it blocks: everything else.** Without it, two machines cannot be introduced, so
 gaps 2, 3 and 4 cannot be exercised outside `cargo test`. The two-process test works
 because a test helper can write files; an operator cannot.
+
+**It is not a setting.** It left the v1 settings panel on purpose (see above), which
+does not make it smaller: it is the gap that blocks the other three, and it needs its
+own screen or command.
 
 **Why it is not a shortcut in disguise.** Bootstrap is out-of-band on purpose: `whoami`
 requires a signature, and a stranger cannot sign. A peer cannot introduce itself. What
@@ -138,6 +166,10 @@ until someone re-registers it by hand.
 registry by hand** — and, more importantly, it is the intended behaviour rather than a
 defect. Rotating a key is a trust decision, and a system that rotated automatically
 would let a machine replace itself without its peer agreeing.
+
+**Out of v1, with no date.** Rotation was excluded from the settings panel and has no
+scheduled home. The cost of that is written above: a peer that regenerates its key
+becomes `identity-mismatch` until a human re-registers it.
 
 **Why it is last.** The remedy for the current state is gap 1 done twice: remove the old
 entry, add the new one. Rotation is a convenience on top of a tool that does not exist

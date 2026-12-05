@@ -50,6 +50,31 @@ peer desconocido mide `unpaired`. `cargo test` corre 245 tests.
 
 ---
 
+## Qué va en un panel de ajustes y qué no
+
+Dos cosas que un lector podría esperar en el panel de ajustes de la v1 quedan fuera a
+propósito, decididas por Ricardo y PINTO, y la razón es una distinción que conviene
+conservar:
+
+- **Alta y baja de peers.** Es CRUD con validación de claves, no un ajuste.
+- **Rotar la identidad de este daemon.** Rompe todos los emparejamientos existentes, y
+  eso no va al lado de un interruptor.
+
+**Un panel de ajustes dice cómo me comporto; dar de alta un peer dice en quién confío.**
+Meter las dos cosas en una misma pantalla hace que confiar parezca una preferencia. Así
+que ninguna de las dos es un interruptor que falte: cada una necesita su pantalla o su
+comando propios, y por eso el hueco 1 de abajo sigue siendo un hueco y no una casilla.
+
+**Y el interruptor `federationEnabled` de la v1 no apaga el listener.** Medido: la
+superficie de federación se enlaza incondicionalmente al arrancar (`main.rs:558-562`,
+sin ninguna condición alrededor de `TcpListener::bind`), y no existe `federation_enabled`
+en ningún sitio del árbol. Desenlazar en caliente no está implementado, así que el panel
+dirá «requiere reinicio» en vez de dar a entender que el interruptor cierra un puerto.
+Eso es una decisión de v1, no un defecto que se arregle luego con un flag: un interruptor
+que parece apagar un socket y no lo apaga es peor que no tener interruptor.
+
+---
+
 ## Hueco 1 — no hay forma de añadir un peer
 
 **Medido:**
@@ -65,6 +90,10 @@ Hoy el operador crea `peers/<huella>/` a mano: dos ficheros de clave y un `meta.
 **Qué bloquea: todo lo demás.** Sin esto dos máquinas no se pueden presentar, así que
 los huecos 2, 3 y 4 no se pueden ejercitar fuera de `cargo test`. El test de dos
 procesos funciona porque un ayudante de test puede escribir ficheros; un operador no.
+
+**No es un ajuste.** Salió del panel de ajustes de la v1 a propósito (ver arriba), lo
+cual no lo hace más pequeño: es el hueco que bloquea a los otros tres, y necesita su
+propia pantalla o comando.
 
 **Por qué no es un atajo disfrazado.** El emparejamiento inicial es fuera de banda a
 propósito: `whoami` exige firma, y un desconocido no puede firmar. Un peer no puede
@@ -136,6 +165,10 @@ alguien lo vuelva a registrar a mano.
 mano** — y, más importante, **es el comportamiento buscado, no un defecto.** Rotar una
 clave es una decisión de confianza, y un sistema que rotara solo permitiría que una
 máquina se reemplazara a sí misma sin que su peer esté de acuerdo.
+
+**Fuera de la v1, y sin fecha.** La rotación quedó excluida del panel de ajustes y no
+tiene sitio previsto. El coste está escrito arriba: un peer que regenera su clave pasa a
+`identity-mismatch` hasta que un humano lo vuelva a registrar.
 
 **Por qué va último.** El remedio del estado actual es el hueco 1 hecho dos veces:
 quitar la entrada vieja, añadir la nueva. La rotación es una comodidad encima de una
