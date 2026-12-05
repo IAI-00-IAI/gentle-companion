@@ -190,34 +190,59 @@ than a gap of its own.
 
 ## A gap that is not federation, and is here because it hid it
 
-**Measured in the tree:**
+**Closed by `41036cb`.** Kept in the document because it is the clearest example of the
+failure this whole document is about, and because deleting a closed section is the
+fastest way to have someone write it again as pending.
+
+**Measured when it was open:**
 
 ```
 server/src/assets.rs:19-20   #[derive(RustEmbed)] #[folder = "web-dist/"]
-server/build.rs              does not exist
+server/build.rs              did not exist
 rerun-if-changed             no match in server/ outside target/
 ```
 
-`RustEmbed` embeds the assets at compile time and nothing tells Cargo to rebuild when
-`web-dist/` changes. So `npm run ui:build` writes a new bundle and `cargo build` does
-nothing: it reports `Finished` without recompiling, and the daemon keeps serving the
-bytes it embedded the last time the crate was rebuilt.
+`RustEmbed` embeds the assets at compile time and nothing told Cargo to rebuild when
+`web-dist/` changed. `npm run ui:build` wrote a new bundle, `cargo build` reported
+`Finished` without recompiling, and the daemon served the bytes it embedded the last
+time the crate was rebuilt.
 
 **What it cost:** the folder was dated `2026-11-29 19:24` while the daemon ran on
 `2026-12-05` — six days serving a bundle from before the federation work, with the page
 loading and no error anywhere. A 200 carrying a single-page app is indistinguishable
 from a 200 carrying the page you just built.
 
-**State at the time of writing:** `web-dist` was rebuilt on `2026-12-05 15:01`, so the
-folder is current again. **The gap is not** — there is still no `build.rs`, so the next
-`npm run ui:build` followed by `cargo build` reproduces it exactly.
+**The fix, and the part that is easy to get wrong.** `server/build.rs` now names every
+file in `web-dist` instead of the directory:
 
-**Workaround, measured:** `touch server/src/assets.rs && cargo build` forces the crate
-to rebuild and re-embeds the folder.
+```
+rerun-if-changed on the directory alone compares the mtime of that path,
+and a directory's mtime changes when an entry is added or removed --
+not when a file inside is rewritten in place, which is what a rebuild
+does to most files.
+```
 
-**The fix is not written:** a `build.rs` emitting `cargo:rerun-if-changed=web-dist`
-would close it. Until then the workaround is a thing a person has to remember, which is
-the shape of every other gap in this document.
+Verified in both directions: touching one file turns `Finished` into `Compiling`, and
+not touching it keeps the build incremental. The second half is the one that matters —
+a fix that made every build full would be traded back immediately.
+
+**One sequence, with the hours, because it is the argument for the fix.** Times are from
+ORQ's session, not measured here:
+
+```
+15:00  the RustEmbed gap is written into this document
+15:01  web-dist is rebuilt (the touch workaround)
+15:15  POST to the enrolment route against the running daemon: 405 -- old binary
+16:0x  build.rs lands, daemon restarted, the same call answers 400:
+       {"error":"label: a peer needs a label; a peer with no name is a peer nobody recognises"}
+```
+
+**The 400 is the proof the route works:** a broken endpoint does not validate that
+`label` is present. Two hours earlier the same call was indistinguishable from a route
+that does not exist.
+
+**The `touch` workaround is no longer needed.** It stays in this paragraph because it is
+a memory, not a remedy: the reason it was needed is the reason the build script exists.
 
 ---
 

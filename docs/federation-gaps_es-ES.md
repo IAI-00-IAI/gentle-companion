@@ -191,34 +191,60 @@ remedio son dos llamadas y no un hueco propio.
 
 ## Un hueco que no es de federación, y está aquí porque la escondió
 
-**Medido en el árbol:**
+**Cerrado en `41036cb`.** Se conserva en el documento porque es el ejemplo más claro del
+fallo del que trata todo esto, y porque borrar una sección cerrada es la forma más rápida
+de que alguien la vuelva a escribir como pendiente.
+
+**Medido cuando estaba abierto:**
 
 ```
 server/src/assets.rs:19-20   #[derive(RustEmbed)] #[folder = "web-dist/"]
-server/build.rs              no existe
+server/build.rs              no existía
 rerun-if-changed             sin coincidencias en server/ fuera de target/
 ```
 
-`RustEmbed` embebe los assets al compilar y nada le dice a Cargo que reconstruya cuando
-cambia `web-dist/`. Así que `npm run ui:build` escribe un bundle nuevo y `cargo build` no
-hace nada: informa `Finished` sin recompilar, y el daemon sigue sirviendo los bytes que
-embebió la última vez que se reconstruyó el crate.
+`RustEmbed` embebe los assets al compilar y nada le decía a Cargo que reconstruyera
+cuando cambiaba `web-dist/`. `npm run ui:build` escribía un bundle nuevo, `cargo build`
+informaba `Finished` sin recompilar, y el daemon seguía sirviendo los bytes que embebió la
+última vez que se reconstruyó el crate.
 
 **Lo que costó:** la carpeta estaba fechada `2026-11-29 19:24` mientras el daemon corría
 el `2026-12-05` — seis días sirviendo un bundle anterior al trabajo de federación, con la
 página cargando y sin ningún error en ningún sitio. Un 200 con una single-page app es
 indistinguible de un 200 con la página que acabás de construir.
 
-**Estado al escribir esto:** `web-dist` se reconstruyó el `2026-12-05 15:01`, así que la
-carpeta volvió a estar al día. **El hueco no**: sigue sin haber `build.rs`, así que el
-próximo `npm run ui:build` seguido de `cargo build` lo reproduce igual.
+**El arreglo, y la parte fácil de equivocar.** `server/build.rs` ahora nombra cada fichero
+de `web-dist` en vez del directorio:
 
-**Remedio provisional, medido:** `touch server/src/assets.rs && cargo build` fuerza la
-reconstrucción del crate y vuelve a embeber la carpeta.
+```
+rerun-if-changed sobre el directorio solo compara el mtime de esa ruta,
+y el mtime de un directorio cambia cuando se añade o se quita una entrada
+-- no cuando se reescribe un fichero dentro en el sitio, que es lo que un
+rebuild hace a casi todos.
+```
 
-**El arreglo no está escrito:** un `build.rs` que emita
-`cargo:rerun-if-changed=web-dist` lo cerraría. Mientras tanto el remedio es algo que una
-persona tiene que recordar, que es la forma de todos los demás huecos de este documento.
+Verificado en los dos sentidos: tocar un fichero convierte `Finished` en `Compiling`, y no
+tocarlo mantiene el build incremental. La segunda mitad es la que importa — un arreglo que
+volviera completo cada build se cambiaría de vuelta enseguida.
+
+**Una secuencia, con las horas, porque es el argumento del arreglo.** Las horas son de la
+sesión de ORQ, no medidas acá:
+
+```
+15:00  el hueco del RustEmbed se escribe en este documento
+15:01  se reconstruye web-dist (el remedio del touch)
+15:15  POST a la ruta de alta contra el daemon en marcha: 405 -- binario viejo
+16:0x  llega build.rs, se reinicia el daemon, la misma llamada responde 400:
+       {"error":"label: a peer needs a label; a peer with no name is a peer nobody recognises"}
+```
+
+**El 400 es la prueba de que la ruta funciona:** un endpoint roto no valida que `label`
+esté presente. Dos horas antes, la misma llamada era indistinguible de una ruta que no
+existe.
+
+**El remedio del `touch` ya no hace falta.** Se queda en este párrafo porque es una
+memoria, no un remedio: la razón por la que hizo falta es la razón por la que existe el
+build script.
 
 ---
 
