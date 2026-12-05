@@ -1,0 +1,533 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import PageHero from '#lib/PageHero.svelte';
+  import Icon from '#lib/Icon.svelte';
+  import clayIcon from '../../assets/clay/chat-bubble.webp';
+  import { companion } from '#lib/companion.svelte.ts';
+  import { relativeTime } from '#lib/format.ts';
+  import { errorMessage } from '#lib/toast.svelte.ts';
+  import { t, langStore } from '#lib/i18n.svelte.ts';
+  import {
+    isNeverMeasured,
+    measuredAtMs,
+    peersIn,
+    stateLabelKey,
+    summarise,
+    type GroupId,
+    type Peer
+  } from '#lib/federation-peers.ts';
+
+  // The five filters come from `GROUP_ORDER`, but their words live in the catalog. This
+  // record is the one place that maps a filter id to its key, so a new group cannot be
+  // shown without naming it (spec S11: every label goes through `t()`).
+  const COUNTER_LABELS: Record<GroupId, string> = {
+    all: 'federation.counter.all',
+    action: 'federation.counter.action',
+    ready: 'federation.counter.ready',
+    unanswered: 'federation.counter.unanswered',
+    unmeasured: 'federation.counter.unmeasured'
+  };
+
+  let peers = $state<Peer[]>([]);
+  let loading = $state(true);
+  let error = $state('');
+  // When the console read the registry. This is deliberately NOT a measurement time:
+  // spec S13 only accepts freshness from the backend's `measured_at`, so this stamp is
+  // labelled as "the list loaded", never as "measured".
+  let loadedAt = $state<number | null>(null);
+  let active = $state<GroupId>('all');
+
+  // All the grouping rules live in `federation-peers.ts` and are covered by its tests.
+  // The page reads them; it never re-derives a group or a state word on its own.
+  const summary = $derived(summarise(peers));
+  const visible = $derived(peersIn(peers, active));
+  const activeLabel = $derived(t(COUNTER_LABELS[active]));
+
+  async function load() {
+    loading = true;
+    error = '';
+    try {
+      // Cached registry only: the backend does not probe the network on this route, so
+      // opening the screen cannot stall on an unreachable peer.
+      peers = (await companion.request<{ peers: Peer[] }>('/api/federation/peers')).peers;
+      loadedAt = Date.now();
+    } catch (cause) {
+      error = errorMessage(cause);
+      throw cause;
+    } finally {
+      loading = false;
+    }
+  }
+
+  onMount(() => {
+    void load().catch(() => {});
+  });
+
+  // The level is the only field this page colours, and it says how much a peer may do,
+  // not how healthy it is. An unrecognised code is shown raw instead of renamed into a
+  // level this console does not know.
+  function levelText(level: string | null): string {
+    if (level === null) return t('federation.level.none');
+    if (level === 'read') return t('federation.level.read');
+    if (level === 'write') return t('federation.level.write');
+    return level;
+  }
+
+  $effect(() => { $langStore; });
+</script>
+
+<svelte:head><title>{t('federation.title')} · Gentle Companion</title></svelte:head>
+
+<div class="page">
+  <PageHero icon={clayIcon} eyebrow={t('federation.eyebrow')} title={t('federation.title')} subtitle={t('federation.subtitle')} />
+
+  {#if error}
+    <div class="card empty" role="alert">
+      <span class="empty-icon"><Icon name="alert" /></span>
+      <h2>{t('federation.error.title')}</h2>
+      <p>{t('federation.error.body')}</p>
+      <!-- The daemon's own message, untranslated: it is technical data the reader may
+           need to search for, like `hint` and `reason` below (spec S8). -->
+      <code class="error-detail mono">{error}</code>
+      <button class="btn btn-primary" onclick={() => void load().catch(() => {})}>{t('federation.retry')}</button>
+    </div>
+  {:else if loading}
+    <div class="card empty" role="status">
+      <p>{t('federation.loading')}</p>
+    </div>
+  {:else}
+    <!-- The summary is a menu made of numbers, not a search bar: each counter filters
+         the list under it, and every counter is always rendered (spec S2). -->
+    <section class="card summary" aria-labelledby="federation-summary">
+      <h2 id="federation-summary">{t('federation.summary.title')}</h2>
+      <div class="counters" role="group" aria-label={t('federation.summary.aria')}>
+        {#each summary.groups as group (group.id)}
+          <div class="counter-item">
+            <button
+              class="counter"
+              class:active={active === group.id}
+              aria-pressed={active === group.id}
+              aria-label={t('federation.counter.aria', {
+                label: t(COUNTER_LABELS[group.id]),
+                count: group.count,
+                total: summary.total
+              })}
+              onclick={() => (active = group.id)}
+            >
+              <!-- A zero is a result and is rendered like any other number: it says
+                   "checked, and there are none". Hiding it would say the opposite --
+                   that this concept does not exist (spec S2). -->
+              <span class="counter-value" class:zero={group.count === 0}>{group.count}</span>
+              <span class="counter-label">{t(COUNTER_LABELS[group.id])}</span>
+            </button>
+            {#if group.id === 'action'}
+              <!-- The filter groups these peers, but the difference must survive the
+                   grouping: `blocked` and `unpaired` wait on their owner, while an
+                   `identity-mismatch` needs the reader to investigate (spec S3). -->
+              <p class="breakdown">
+                <span>{t('federation.action.owner', { count: summary.action.waitingOnOwner })}</span>
+                <span>{t('federation.action.investigate', { count: summary.action.needsInvestigation })}</span>
+              </p>
+            {/if}
+          </div>
+        {/each}
+      </div>
+      <p class="showing subtle">{t('federation.showing', { shown: visible.length, total: summary.total, filter: activeLabel })}</p>
+    </section>
+
+    <section class="card list-card" aria-labelledby="federation-peers">
+      <div class="card-head">
+        <h2 id="federation-peers">{t('federation.list.title')}</h2>
+      </div>
+
+      {#if visible.length === 0}
+        <!-- Empty because of a filter, not because there is nothing to show: the
+             counters above stay visible on purpose, since they are the proof the list
+             loaded (spec S4). -->
+        <div class="empty">
+          <span class="empty-icon"><Icon name={summary.total === 0 ? 'link' : 'search'} /></span>
+          {#if summary.total === 0}
+            <h3>{t('federation.empty.none.title')}</h3>
+            <p>{t('federation.empty.none.body')}</p>
+          {:else}
+            <h3>{t('federation.empty.title', { filter: activeLabel })}</h3>
+            <p>{t('federation.empty.body')}</p>
+            <button class="btn" onclick={() => (active = 'all')}>{t('federation.empty.showAll')}</button>
+          {/if}
+          {#if loadedAt !== null}
+            <p class="subtle loaded">{t('federation.loaded', { when: relativeTime(loadedAt) })}</p>
+          {/if}
+        </div>
+      {:else}
+        <ul class="peers" aria-label={t('federation.list.aria')}>
+          {#each visible as peer (peer.fingerprint)}
+            {@const stateKey = stateLabelKey(peer)}
+            {@const measured = measuredAtMs(peer)}
+            <li class="peer">
+              <div class="peer-head">
+                <h3 class="peer-label">{peer.label}</h3>
+                <!-- State is a word plus its raw code. Never a colour: a coloured row
+                     would claim a health verdict this console did not measure, and colour
+                     is reserved for the level (spec S5). -->
+                <p class="state">
+                  {#if isNeverMeasured(peer)}
+                    <!-- `state: null` is "never measured", not `unknown`: rendering it
+                         as unknown would report a measurement nobody took (spec S10). -->
+                    <span class="state-word">{t('federation.neverMeasured')}</span>
+                  {:else if stateKey !== null}
+                    <span class="state-word">{t(stateKey)}</span>
+                    <code class="chip mono">{peer.state}</code>
+                  {:else}
+                    <!-- A seventh code this console does not know. It keeps its raw code
+                         and says so; inventing a label would hide a contract change (spec S9). -->
+                    <code class="chip mono">{peer.state}</code>
+                    <span class="state-word">{t('federation.state.unrecognised', { code: peer.state })}</span>
+                  {/if}
+                </p>
+                <p class="level">
+                  <span class="level-label subtle">{t('federation.level')}</span>
+                  {#if peer.level === null}
+                    <span class="level-none">{t('federation.level.none')}</span>
+                  {:else}
+                    <span class="badge level" class:write={peer.level === 'write'}>{levelText(peer.level)}</span>
+                  {/if}
+                </p>
+              </div>
+
+              <dl class="fingerprints">
+                <div class="fingerprint">
+                  <dt class="subtle">{t('federation.fingerprint.expected')}</dt>
+                  <dd><code class="mono">{peer.fingerprint}</code></dd>
+                </div>
+                {#if peer.state === 'identity-mismatch'}
+                  <!-- Both fingerprints, in full and side by side: comparing them by eye
+                       is the whole job of an identity mismatch, and a truncated key
+                       cannot be compared (spec S6). -->
+                  <div class="fingerprint answered">
+                    <dt class="subtle">{t('federation.fingerprint.seen')}</dt>
+                    <dd>
+                      {#if peer.seen_fingerprint !== null}
+                        <code class="mono">{peer.seen_fingerprint}</code>
+                      {:else}
+                        <span class="subtle">{t('federation.fingerprint.seen.none')}</span>
+                      {/if}
+                    </dd>
+                  </div>
+                {/if}
+              </dl>
+
+              {#if isNeverMeasured(peer)}
+                <p class="never-measured subtle">{t('federation.neverMeasured.body')}</p>
+              {/if}
+
+              {#if peer.hint !== null}
+                <!-- Rendered exactly as it arrived, in English: it is the daemon's own
+                     sentence about a transport or protocol problem. Translating it would
+                     detach the reader from the text they can search in the logs (spec S8). -->
+                <p class="note hint mono">{peer.hint}</p>
+              {/if}
+
+              {#if peer.reason !== null}
+                <!-- Same rule as `hint`, and shown even when the peer is ready: a ready
+                     peer can still carry a reason, and hiding it would be the UI editing
+                     what the backend reported (spec S8). -->
+                <p class="note reason mono">{peer.reason}</p>
+              {/if}
+
+              {#if measured !== null}
+                <!-- Freshness comes from `measured_at` only. `last_seen` says when the
+                     peer was last heard from, which is a different fact: using it here
+                     would claim a measurement time the backend never recorded (spec S13). -->
+                <p class="measured subtle">{t('federation.measured', { when: relativeTime(measured) })}</p>
+              {/if}
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </section>
+  {/if}
+</div>
+
+<style>
+  .summary {
+    display: grid;
+    gap: 14px;
+    padding: 20px;
+  }
+
+  .summary h2 {
+    font-size: 0.95rem;
+  }
+
+  .counters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+
+  .counter-item {
+    flex: 1 1 150px;
+    min-width: 0;
+    display: grid;
+    align-content: start;
+    gap: 8px;
+  }
+
+  .counter {
+    display: grid;
+    gap: 2px;
+    justify-items: start;
+    padding: 12px 14px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface-2);
+    color: var(--text-2);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    box-shadow: var(--clay-soft);
+    transition: background-color 160ms var(--ease), color 160ms var(--ease),
+      border-color 160ms var(--ease), box-shadow 160ms var(--ease);
+  }
+
+  .counter:hover {
+    color: var(--text);
+    border-color: var(--border-strong);
+  }
+
+  .counter.active {
+    border-color: var(--accent-line);
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    box-shadow: var(--clay-pressed);
+  }
+
+  /* The counter is the filter control, so its focus ring must never be lost. */
+  .counter:focus-visible {
+    outline: 3px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  .counter-value {
+    font-size: 1.6rem;
+    font-weight: 800;
+    line-height: 1.05;
+    font-variant-numeric: tabular-nums;
+    color: var(--text);
+  }
+
+  /* A zero is still a result and is still rendered; it is only muted so the eye
+     finds the non-zero counters first. It stays at --text-2 rather than --text-3
+     because the numeral is the information: --text-3 is 2.9:1 on --surface, and a
+     zero nobody can read is a zero that looks hidden. */
+  .counter-value.zero {
+    color: var(--text-2);
+  }
+
+  .counter.active .counter-value {
+    color: var(--accent-text);
+  }
+
+  .counter-label {
+    font-size: 0.82rem;
+    font-weight: 600;
+  }
+
+  .breakdown {
+    display: grid;
+    gap: 2px;
+    margin: 0;
+    padding: 0 2px;
+    font-size: 0.76rem;
+    color: var(--text-2);
+  }
+
+  .showing {
+    font-size: 0.82rem;
+  }
+
+  .list-card {
+    overflow: hidden;
+  }
+
+  .peers {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+
+  .peer {
+    display: grid;
+    gap: 10px;
+    padding: 16px 20px;
+    border-top: 1px solid var(--border);
+  }
+
+  .peer:first-child {
+    border-top: 0;
+  }
+
+  .peer-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .peer-label {
+    margin: 0;
+    font-size: 0.98rem;
+  }
+
+  .state {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 0;
+    flex-wrap: wrap;
+  }
+
+  .state-word {
+    font-weight: 600;
+  }
+
+  .level {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0 0 0 auto;
+    font-size: 0.82rem;
+  }
+
+  .level-label {
+    font-size: 0.78rem;
+  }
+
+  /* The one colour with a job on this page: `write` may change the other side,
+     `read` may not. It is not a health signal, so nothing else is coloured, and it
+     uses the accent the approved artboard uses rather than a caution amber: amber
+     reads as "this peer is in trouble", which is the state word's job, not the
+     level's. */
+  .badge.level.write {
+    color: var(--accent-text);
+    background: var(--accent-soft);
+    border-color: var(--accent-line);
+  }
+
+  .level-none {
+    color: var(--text-2);
+  }
+
+  .fingerprints {
+    display: grid;
+    gap: 6px;
+    margin: 0;
+  }
+
+  .fingerprint {
+    display: grid;
+    grid-template-columns: 92px minmax(0, 1fr);
+    align-items: baseline;
+    gap: 10px;
+  }
+
+  .fingerprint dt {
+    font-size: 0.76rem;
+  }
+
+  .fingerprint dd {
+    margin: 0;
+    min-width: 0;
+  }
+
+  /* Both fingerprints are shown in full and wrap instead of truncating: a shortened
+     key cannot be compared by eye (spec S6). */
+  .fingerprint code {
+    font-size: 0.76rem;
+    overflow-wrap: anywhere;
+    user-select: all;
+  }
+
+  /* The fingerprint that answered is the surprising one, so it is the one marked:
+     the expected one is the baseline the reader arrived with. */
+  .fingerprint.answered dd code {
+    display: inline-block;
+    padding: 2px 6px;
+    border-left: 2px solid var(--accent);
+    border-radius: 4px;
+    background: var(--accent-soft);
+    color: var(--accent-text);
+  }
+
+  /* Backend sentences, in English on purpose, so they read as data attached to the
+     row and not as something this console is saying. */
+  .note {
+    margin: 0;
+    padding-left: 10px;
+    border-left: 2px solid var(--border-strong);
+    color: var(--text-2);
+    font-size: 0.76rem;
+    overflow-wrap: anywhere;
+  }
+
+  .reason {
+    border-left-color: var(--border);
+  }
+
+  .never-measured {
+    margin: 0;
+    max-width: 70ch;
+    font-size: 0.85rem;
+  }
+
+  .measured,
+  .loaded {
+    margin: 0;
+    font-size: 0.78rem;
+  }
+
+  .empty h3 {
+    margin: 0;
+    color: var(--text);
+    font-size: 1rem;
+  }
+
+  .error-detail {
+    display: block;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--code-bg);
+    color: var(--text-2);
+    font-size: 0.78rem;
+    overflow-wrap: anywhere;
+  }
+
+  @media (max-width: 760px) {
+    .summary {
+      padding: 16px;
+    }
+
+    .counter-item {
+      flex: 1 1 calc(50% - 10px);
+    }
+
+    .peer {
+      padding: 14px 16px;
+    }
+
+    .fingerprint {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 2px;
+    }
+
+    .level {
+      margin-left: 0;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .counter {
+      transition: none;
+    }
+  }
+</style>
