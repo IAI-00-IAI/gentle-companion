@@ -1264,10 +1264,26 @@ fn peer_report(
         None => (None, None, None, None, None, None, Some(unmeasured_reason)),
     };
 
+    // Whether a tunnel path exists at all. The address itself is a secret -- `tailcat --help` says
+    // so -- and the console has no use for its value: it needs to know whether the tunnel is a
+    // route for this peer, and a peer without one is reachable over direct HTTP only. Saying that
+    // out loud is the difference between "not reachable" and "not reachable this way".
+    let has_address = peer.meta.address.as_deref().is_some_and(|address| !address.is_empty());
+    // Two absences, and they are not the same absence. The reason keeps saying which question is
+    // open -- "not measured yet" -- because that is what was measured; whether a tunnel exists is a
+    // different fact, reported beside it rather than folded in. Folding them would make one answer
+    // stand for two questions, and the operator would fix the wrong one.
+    let reason = reason;
+
     serde_json::json!({
         "fingerprint": peer.fingerprint,
         "label": peer.meta.label,
         "level": peer.meta.level,
+        "has_address": has_address,
+        // Said separately, because it is a different fact: whether a tunnel is a route at all is
+        // not an answer to whether anyone has measured, and a peer can be both unmeasured and
+        // without an address.
+        "tunnel_route": has_address,
         "last_seen": peer.meta.last_seen,
         "state": state,
         "hint": hint,
