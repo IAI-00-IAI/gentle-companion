@@ -1116,6 +1116,8 @@ struct NewPeerBody {
     #[serde(default)]
     endpoint: Option<String>,
     #[serde(default)]
+    address: Option<String>,
+    #[serde(default)]
     level: Option<String>,
 }
 
@@ -1136,6 +1138,7 @@ async fn api_federation_add_peer(
         signing_key: body.signing_key,
         transport_key: body.transport_key,
         endpoint: body.endpoint,
+        address: body.address,
         level: body.level.unwrap_or(default_level),
     };
 

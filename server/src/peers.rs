@@ -78,6 +78,9 @@ pub struct PeerMeta {
     /// is reported as such.
     #[serde(default)]
     pub endpoint: Option<String>,
+    /// Tailcat's tunnel address. This is distinct from `transport.key` and is secret.
+    #[serde(default)]
+    pub address: Option<String>,
 }
 
 /// A peer read from the registry.
@@ -103,6 +106,7 @@ pub struct NewPeer {
     pub signing_key: String,
     pub transport_key: String,
     pub endpoint: Option<String>,
+    pub address: Option<String>,
     pub level: String,
 }
 
@@ -169,6 +173,22 @@ fn validate_new_signing_key(raw: &str) -> Result<String, AddError> {
     Ok(key.to_string())
 }
 
+/// A tailcat address is a non-empty `tcp` value with no path characters.
+fn validate_new_address(raw: &str) -> Result<String, AddError> {
+    let address = raw.trim();
+    if !address.starts_with("tcp")
+        || !address.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Err(invalid(
+            "address",
+            format!(
+                r#"a tailcat address starts with "tcp" and holds only letters, digits, "-" and "_", found "{address}"; a nodekey is not an address"#
+            ),
+        ));
+    }
+    Ok(address.to_string())
+}
+
 /// A transport key for a new peer: `nodekey:` followed by 64 hex characters.
 fn validate_new_transport_key(raw: &str) -> Result<String, AddError> {
     let key = raw.trim();
@@ -194,6 +214,20 @@ fn write_peer_file(path: &Path, contents: &[u8]) -> Result<(), AddError> {
         .map_err(|error| AddError::Write { message: format!("cannot write {}: {error}", path.display()) })
 }
 
+fn write_private_peer_file(path: &Path, contents: &[u8]) -> Result<(), AddError> {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|error| AddError::Write { message: format!("cannot write {}: {error}", path.display()) })?;
+    file.write_all(contents)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| AddError::Write { message: format!("cannot write {}: {error}", path.display()) })
+}
+
 fn write_peer_files(
     dir: &Path,
     signing_key: &str,
@@ -206,7 +240,7 @@ fn write_peer_files(
     write_peer_file(&dir.join("transport.key"), transport_key.as_bytes())?;
     let meta_json = serde_json::to_vec_pretty(meta)
         .map_err(|error| AddError::Write { message: format!("cannot serialise peer metadata: {error}") })?;
-    write_peer_file(&dir.join("meta.json"), &meta_json)
+    write_private_peer_file(&dir.join("meta.json"), &meta_json)
 }
 
 /// Register a peer, writing its three files under the fingerprint of its signing key.
@@ -229,6 +263,11 @@ pub fn add_peer(peers_dir: &Path, request: &NewPeer) -> Result<Peer, AddError> {
     }
     let signing_key = validate_new_signing_key(&request.signing_key)?;
     let transport_key = validate_new_transport_key(&request.transport_key)?;
+    let address = request
+        .address
+        .as_deref()
+        .map(validate_new_address)
+        .transpose()?;
     if !FEDERATION_LEVELS.contains(&request.level.as_str()) {
         return Err(invalid(
             "level",
@@ -254,6 +293,7 @@ pub fn add_peer(peers_dir: &Path, request: &NewPeer) -> Result<Peer, AddError> {
         level: request.level.clone(),
         last_seen: None,
         endpoint,
+        address,
     };
 
     std::fs::create_dir_all(peers_dir)
@@ -372,6 +412,18 @@ pub fn list_peers(peers_dir: &Path) -> Result<Vec<Peer>, String> {
         let transport_key = parse_transport_key(&transport_raw, &transport_path)?;
 
         let meta_path = dir.join("meta.json");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&meta_path)
+                .map_err(|error| format!("cannot read {}: {error}", meta_path.display()))?
+                .permissions()
+                .mode();
+            if mode & 0o077 != 0 {
+                std::fs::set_permissions(&meta_path, std::fs::Permissions::from_mode(0o600))
+                    .map_err(|error| format!("cannot set permissions on {}: {error}", meta_path.display()))?;
+            }
+        }
         let meta_raw = std::fs::read_to_string(&meta_path)
             .map_err(|error| format!("cannot read {}: {error}", meta_path.display()))?;
         let meta: PeerMeta = serde_json::from_str(&meta_raw)

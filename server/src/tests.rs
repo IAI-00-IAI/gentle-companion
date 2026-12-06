@@ -2226,6 +2226,143 @@ async fn remove_console_scratch(state: &AppState) {
 }
 
 #[tokio::test]
+async fn a_peer_can_carry_its_tunnel_address() {
+    let console = test_state();
+    let signing_key = peer_signing('a');
+    let mut body = new_peer_body("portatil", &signing_key, &peer_transport('b'));
+    body["address"] = json!("tcpGFwWCDexampleTunnelAddress");
+
+    let (status, response) = call(
+        &local_router(console.clone()),
+        post_json("/api/federation/peers", Some(CONSOLE_ORIGIN), body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{response}");
+
+    let listed = peers::list_peers(&console.data_dir.join("peers")).expect("registry");
+    assert_eq!(listed.len(), 1);
+    let listed_meta = serde_json::to_value(&listed[0].meta).expect("listed metadata");
+    assert_eq!(listed_meta["address"], "tcpGFwWCDexampleTunnelAddress");
+    let meta_path = peer_directory(&console, &signing_key).join("meta.json");
+    let meta: Value = serde_json::from_slice(&std::fs::read(meta_path).expect("meta on disk")).unwrap();
+    assert_eq!(meta["address"], "tcpGFwWCDexampleTunnelAddress");
+    remove_console_scratch(&console).await;
+}
+
+#[tokio::test]
+async fn a_peer_without_an_address_is_still_valid() {
+    let console = test_state();
+    let signing_key = peer_signing('c');
+    let (status, response) = call(
+        &local_router(console.clone()),
+        post_json(
+            "/api/federation/peers",
+            Some(CONSOLE_ORIGIN),
+            new_peer_body("portatil", &signing_key, &peer_transport('d')),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{response}");
+
+    let meta_path = peer_directory(&console, &signing_key).join("meta.json");
+    let meta: Value = serde_json::from_slice(&std::fs::read(meta_path).expect("meta on disk")).unwrap();
+    assert_eq!(meta["address"], Value::Null);
+    assert_eq!(peers::list_peers(&console.data_dir.join("peers")).unwrap().len(), 1);
+    remove_console_scratch(&console).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_registry_meta_is_not_readable_by_the_group() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let console = test_state();
+    let signing_key = peer_signing('e');
+    let (status, response) = call(
+        &local_router(console.clone()),
+        post_json(
+            "/api/federation/peers",
+            Some(CONSOLE_ORIGIN),
+            new_peer_body("portatil", &signing_key, &peer_transport('f')),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{response}");
+
+    let mode = std::fs::metadata(peer_directory(&console, &signing_key).join("meta.json"))
+        .expect("meta file exists")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o077, 0, "the file on disk must not be group/world accessible: {mode:o}");
+    remove_console_scratch(&console).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_existing_loose_meta_is_tightened_on_load() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let console = test_state();
+    let signing_key = peer_signing('1');
+    let peers_dir = console.data_dir.join("peers");
+    let dir = peer_directory(&console, &signing_key);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("signing.key"), &signing_key).unwrap();
+    std::fs::write(dir.join("transport.key"), peer_transport('2')).unwrap();
+    let meta_path = dir.join("meta.json");
+    std::fs::write(&meta_path, r#"{"label":"portatil","added_at":"2026-12-03","level":"read"}"#).unwrap();
+    std::fs::set_permissions(&meta_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    peers::list_peers(&peers_dir).expect("loose legacy metadata loads");
+    let mode = std::fs::metadata(&meta_path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o077, 0, "loading tightens legacy metadata: {mode:o}");
+    remove_console_scratch(&console).await;
+}
+
+#[tokio::test]
+async fn a_nodekey_in_the_address_field_is_refused() {
+    let console = test_state();
+    let signing_key = peer_signing('3');
+    let mut body = new_peer_body("portatil", &signing_key, &peer_transport('4'));
+    let address = peer_transport('5');
+    body["address"] = json!(address);
+
+    let (status, response) = call(
+        &local_router(console.clone()),
+        post_json("/api/federation/peers", Some(CONSOLE_ORIGIN), body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        serde_json::from_str::<Value>(&response).unwrap()["error"],
+        format!(r#"address: a tailcat address starts with "tcp" and holds only letters, digits, "-" and "_", found "{address}"; a nodekey is not an address"#)
+    );
+    assert!(peer_directories(&console).is_empty(), "invalid address must not write a peer");
+    remove_console_scratch(&console).await;
+}
+
+#[tokio::test]
+async fn an_address_with_a_slash_is_refused() {
+    let console = test_state();
+    let signing_key = peer_signing('6');
+    let mut body = new_peer_body("portatil", &signing_key, &peer_transport('7'));
+    let address = "tcpGFwWCD/example";
+    body["address"] = json!(address);
+
+    let (status, response) = call(
+        &local_router(console.clone()),
+        post_json("/api/federation/peers", Some(CONSOLE_ORIGIN), body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        serde_json::from_str::<Value>(&response).unwrap()["error"],
+        format!(r#"address: a tailcat address starts with "tcp" and holds only letters, digits, "-" and "_", found "{address}"; a nodekey is not an address"#)
+    );
+    assert!(peer_directories(&console).is_empty(), "invalid address must not write a peer");
+    remove_console_scratch(&console).await;
+}
+
+#[tokio::test]
 async fn a_new_peer_lands_under_the_fingerprint_of_its_key() {
     let console = test_state();
     let router = local_router(console.clone());
