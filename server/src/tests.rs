@@ -4062,8 +4062,18 @@ async fn an_invitation_from_a_daemon_with_a_tunnel_carries_the_four_values() {
     let key_dir = state.data_dir.join("tailcat");
     std::fs::create_dir_all(&key_dir).expect("key dir");
     let node_key = format!("nodekey:{}", "ab".repeat(32));
-    std::fs::write(key_dir.join("default.private.json"), json!({ "nodeKey": node_key }).to_string())
-        .expect("tunnel key");
+    // The real shape `tailcat` writes. Using the real one is what makes this test able to fail: with
+    // an invented shape it passed while the handler read an empty key from a file that never has that
+    // field.
+    std::fs::write(
+        key_dir.join("default.private.json"),
+        json!({
+            "Private": format!("privkey:{}", "cd".repeat(32)),
+            "Public": { "ServerPublic": node_key },
+        })
+        .to_string(),
+    )
+    .expect("tunnel key");
 
     let (status, body) = call(&local_router(state.clone()), get(INVITE_PATH, None, None)).await;
     assert_eq!(status, StatusCode::OK, "a daemon with a tunnel: {body}");
@@ -4083,5 +4093,11 @@ async fn an_invitation_from_a_daemon_with_a_tunnel_carries_the_four_values() {
     // And the document it hands out is one it would itself accept, which is the property that makes
     // it worth sending: a rendered invitation that fails its own parser is a broken document that
     // would only be discovered on the other machine.
+    // Through the same validator `add_peer` uses, not only the parser: an invitation that parses but
+    // would be refused at import time is a document that fails on the other machine.
     peers::parse_invite(&document, chrono::Utc::now()).expect("its own invitation must parse");
+    assert_eq!(
+        document["transportKey"], node_key.as_str(),
+        "the public half, with its prefix: a bare hex would be refused at import: {body}"
+    );
 }

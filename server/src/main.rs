@@ -1070,13 +1070,23 @@ async fn api_federation_invite(
         let address = (!address.is_empty()).then(|| address.to_string());
         drop(tailcat);
         let key_path = state.data_dir.join("tailcat").join("default.private.json");
+        // The file `tailcat` writes holds `{ "Private": "privkey:<hex>", "Public": {
+        // "ServerPublic": "nodekey:<hex>" } }`. What a registry needs is `Public.ServerPublic` --
+        // the public half, already prefixed -- and never `Private`: an invitation carrying the
+        // private key would hand out the tunnel.
+        //
+        // Read by its real shape, not by a guess. The first version looked for `nodeKey`, which the
+        // file does not have, so every invitation would have carried an empty key and been refused on
+        // the other machine -- while the test passed, because a document with an empty field still
+        // parses.
         let node_key = std::fs::read_to_string(&key_path)
             .ok()
             .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
             .and_then(|document| {
                 document
-                    .get("nodeKey")
-                    .or_else(|| document.get("privateKey"))
+                    .get("Public")
+                    .and_then(|public| public.get("ServerPublic"))
+                    .or_else(|| document.get("Public"))
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_string)
             })
