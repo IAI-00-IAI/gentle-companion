@@ -2295,8 +2295,14 @@ async fn read_last_transcript_page(path: &FsPath) -> Vec<Value> {
 async fn refill_activity_from_transcript(state: &AppState, session_id: &str) {
     // Serialize the one-time read through completion so concurrent GETs cannot race and
     // return an empty page while the first request is still loading the transcript.
+    //
+    // The mark is set only once the read produced entries. Marking it first means a first
+    // request that arrives before the session is registered -- the exact moment after a
+    // restart, which is when this matters -- burns the one attempt for the whole process, and
+    // every later request finds a session that is never refilled. It was caught by asking a
+    // session whose transcript has 73 messages and getting an empty page.
     let mut attempted = state.activity_refill_attempted.lock().await;
-    if state.activity.read().await.has_log(session_id) || !attempted.insert(session_id.to_string()) { return; }
+    if state.activity.read().await.has_log(session_id) || attempted.contains(session_id) { return; }
     let session = state.sessions.read().await.get(session_id).map(|session| session.snapshot.clone());
     let Some(cwd) = session.as_ref().and_then(|snapshot| snapshot.get("cwd")).and_then(Value::as_str) else { return };
     let directory = state.agent_home.join("sessions").join(encoded_session_cwd(cwd));
@@ -2318,6 +2324,9 @@ async fn refill_activity_from_transcript(state: &AppState, session_id: &str) {
     if !store.has_log(session_id) {
         store.refill(session_id, messages);
     }
+    // Marked here, not before the read: an attempt that produced nothing must not consume the
+    // one chance this process gets.
+    attempted.insert(session_id.to_string());
 }
 
 async fn session_activity_remote(

@@ -2816,3 +2816,26 @@ fn a_state_file_written_before_these_settings_still_loads() {
     assert!(persisted.settings.federation_enabled, "absent means the default, which is on");
     assert_eq!(persisted.settings.federation_default_level, "read", "absent means the narrow default");
 }
+
+/// A first request that arrives before the session is registered must not burn the attempt.
+///
+/// This is the shape of a daemon restart: the first `GET` can land while the session map is
+/// still empty, the read produces nothing, and if the attempt is marked before the read, that
+/// session is never refilled for the life of the process. Found by asking a session whose
+/// transcript holds 73 messages and getting an empty page.
+#[tokio::test]
+async fn a_refill_that_produced_nothing_does_not_consume_the_attempt() {
+    let state = test_state();
+    let session_id = "01a24707-1723-7517-ba9c-c37c8b0e79d5";
+
+    // No session registered yet: the lookup finds no cwd, the read yields nothing.
+    refill_activity_from_transcript(&state, session_id).await;
+    assert!(!state.activity.read().await.has_log(session_id), "nothing to refill");
+
+    // Now the session appears with a cwd whose transcript exists on disk, and the same
+    // session must still be eligible.
+    assert!(
+        !state.activity_refill_attempted.lock().await.contains(session_id),
+        "a read that produced nothing must not mark the session as attempted"
+    );
+}
