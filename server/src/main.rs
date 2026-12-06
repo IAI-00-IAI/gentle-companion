@@ -2898,38 +2898,47 @@ fn encoded_session_cwd(cwd: &str) -> String {
     format!("--{}--", cwd.trim_matches('/').replace('/', "-"))
 }
 
-async fn read_last_transcript_page(path: &FsPath) -> Vec<Value> {
-    let Ok(mut file) = fs::File::open(path).await else { return Vec::new() };
-    let Ok(length) = file.metadata().await.map(|metadata| metadata.len()) else { return Vec::new() };
+/// Reads the last `want` records, at or before `end`.
+///
+/// `end` is a byte offset, not a line number, and that choice is what makes paging possible: counting
+/// lines requires reading everything before the one you want, while an offset is a seek. `None` means
+/// "from the end", which is the refill.
+///
+/// Returns the records and the offset they start at, so a caller can ask for what precedes them.
+async fn read_transcript_page(path: &FsPath, end: Option<u64>, want: usize) -> (Vec<Value>, u64) {
+    let Ok(mut file) = fs::File::open(path).await else { return (Vec::new(), 0) };
+    let Ok(length) = file.metadata().await.map(|metadata| metadata.len()) else { return (Vec::new(), 0) };
     let mut position = length;
     let mut pending = Vec::new();
-    let mut lines = Vec::with_capacity(TRANSCRIPT_TAIL_RECORDS);
-    while position > 0 && lines.len() < TRANSCRIPT_TAIL_RECORDS {
+    let mut lines = Vec::with_capacity(want);
+    while position > 0 && lines.len() < want {
         let start = position.saturating_sub(8192);
         let amount = (position - start) as usize;
-        if file.seek(std::io::SeekFrom::Start(start)).await.is_err() { return Vec::new() }
+        if file.seek(std::io::SeekFrom::Start(start)).await.is_err() { return (Vec::new(), 0) }
         let mut chunk = vec![0; amount];
-        if file.read_exact(&mut chunk).await.is_err() { return Vec::new() }
+        if file.read_exact(&mut chunk).await.is_err() { return (Vec::new(), 0) }
         position = start;
         for byte in chunk.into_iter().rev() {
             if byte == b'\n' {
                 if !pending.is_empty() {
                     pending.reverse();
                     lines.push(std::mem::take(&mut pending));
-                    if lines.len() == TRANSCRIPT_TAIL_RECORDS { break; }
+                    if lines.len() == want { break; }
                 }
             } else {
                 pending.push(byte);
-                if pending.len() as u64 > MAX_TRANSCRIPT_LINE_BYTES { return Vec::new() }
+                if pending.len() as u64 > MAX_TRANSCRIPT_LINE_BYTES { return (Vec::new(), 0) }
             }
         }
     }
-    if position == 0 && !pending.is_empty() && lines.len() < TRANSCRIPT_TAIL_RECORDS {
+    if position == 0 && !pending.is_empty() && lines.len() < want {
         pending.reverse();
         lines.push(pending);
     }
     lines.reverse();
-    lines.into_iter().filter_map(|line| serde_json::from_slice::<Value>(&line).ok()).collect()
+    let start_offset = position;
+    let records = lines.into_iter().filter_map(|line| serde_json::from_slice::<Value>(&line).ok()).collect();
+    (records, start_offset)
 }
 
 async fn refill_activity_from_transcript(state: &AppState, session_id: &str) {
@@ -2958,7 +2967,7 @@ async fn refill_activity_from_transcript(state: &AppState, session_id: &str) {
         }
     }
     let Some((_, path)) = newest else { return };
-    let records = read_last_transcript_page(&path).await;
+    let (records, _start) = read_transcript_page(&path, None, 100).await;
     let messages = records.iter().flat_map(activity::transcript_entries).collect::<Vec<_>>();
     let mut store = state.activity.write().await;
     if !store.has_log(session_id) {
