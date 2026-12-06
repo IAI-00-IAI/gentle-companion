@@ -15,7 +15,7 @@
   --deep-pink: #C96AA2;
   --warning: #F2B86D;
   --danger: #FF718F;
-  --selection: #28121E;
+  --selection: #F095C8;
   --tool-pending-bg: #100A0F;
 }
 
@@ -30,7 +30,7 @@
   --accent: #E0C15A;
   --accent-ink: #232A40;
   --warning: #DEBA87;
-  --selection: #232A40;
+  --selection: #E0C15A;
   --tool-pending-bg: #0d0f14;
 }
 
@@ -47,6 +47,6 @@
   --deep-pink: #BF0F50;
   --warning: #F2B86D;
   --danger: #FF718F;
-  --selection: #28121E;
+  --selection: #F43888;
   --tool-pending-bg: #100A0F;
 }

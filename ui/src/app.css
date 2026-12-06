@@ -55,7 +55,12 @@
   --warning-soft: rgb(224 194 122 / 0.14);
   --accent-soft: rgb(240 149 200 / 0.12);
   --accent-line: rgb(240 149 200 / 0.38);
-  --selection: #28121E;
+  /* Selection BACKGROUND. It used to hold #28121E -- the same value as --accent-ink, which
+     is the text colour, not the fill -- so nothing consumed it: painting text with it was
+     already --accent-ink's job, and painting a background with it was invisible. It is the
+     accent here because an opaque accent clears 3:1 against the surface and 4.5:1 for the
+     text on top in every theme we ship. */
+  --selection: #F095C8;
   --tool-pending-bg: #100A0F;
   --ok: #b4e7c7;
   --ok-soft: rgb(180 231 199 / 0.14);
@@ -98,6 +103,7 @@
   --accent: #C96AA2;
   --accent-hover: #F095C8;
   --accent-ink: #28121E;
+  --selection: #A8517E;
   --accent-text: #A8517E;
   --accent-soft: rgb(201 106 162 / 0.14);
   --accent-line: rgb(201 106 162 / 0.4);
@@ -229,8 +235,29 @@ pre,
   border-radius: 6px;
 }
 
+/* Selection must be visible, not merely present. `--accent-soft` is the accent at 12%,
+   which composites to #392532 on the dark surface: 1.24:1 against the background, and
+   1.17:1 in light. Nothing is "subtle" there -- it is indistinguishable, which is why the
+   owner reported that you cannot see what is selected.
+
+   The system already carried the answer: `--selection` exists in app.css and in all three
+   catalogue blocks and nothing consumed it. Point the rule at it instead of inventing a
+   value. The value is opaque on purpose: a translucent tint cannot reach 3:1 against the
+   surface without becoming nearly opaque, and at that point opacity is the honest spelling.
+
+   Opaque means the selected text changes colour, which is what a browser does anyway; the
+   measured pairs hold at 8.23:1 (dark) and 5.07:1 (light) for the text, and above 3:1
+   against the surface for the selection itself, in every catalogue. */
 ::selection {
-  background: var(--accent-soft);
+  background: var(--selection);
+  color: var(--accent-ink);
+}
+
+/* The ink is per theme because `--accent-ink` is #28121E everywhere -- a dark ink chosen to
+   sit on the dark accent. On the light selection (#A8517E) that ink gives 3.47:1 and white
+   gives 5.07:1, so only the light theme overrides it. */
+[data-theme='light'] ::selection {
+  color: #ffffff;
 }
 
 /* ✿ petal brand glyph, placed next to the logo in the brand marks. */
