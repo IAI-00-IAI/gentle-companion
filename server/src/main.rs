@@ -39,7 +39,7 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use qrcode::{render::svg, QrCode};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::{
     fs,
@@ -2852,6 +2852,11 @@ async fn list_files(
 /// response carries a single `hasMore`, which cannot mean both. Preferring one silently
 /// would leave the client believing it asked for the other.
 ///
+/// `before_offset` is a cursor in the transcript itself, counted in bytes, and it is a new
+/// parameter beside `before` rather than a repurposing of it: `before` still means "older than
+/// this `seq`". Two cursors that can disagree is the bug this whole change exists to avoid, so a
+/// request that carries both is refused and told which one is redundant.
+///
 /// `bounds` is checked only once the caller is known to be allowed to ask: after the session
 /// exists on the console route, and after the device is authorized on the remote one. A
 /// contradictory query must not answer for a session that does not exist (that would send the
@@ -2861,18 +2866,37 @@ async fn list_files(
 struct ActivityQuery {
     since: Option<u64>,
     before: Option<u64>,
+    before_offset: Option<u64>,
     limit: Option<usize>,
 }
 
 impl ActivityQuery {
-    fn bounds(&self) -> ApiResult<(Option<u64>, Option<u64>, Option<usize>)> {
+    fn bounds(&self) -> ApiResult<(Option<u64>, Option<u64>, Option<u64>, Option<usize>)> {
         if self.since.is_some() && self.before.is_some() {
             return Err((
                 StatusCode::BAD_REQUEST,
                 "Use either `since` or `before`, not both: they page in opposite directions.".into(),
             ));
         }
-        Ok((self.since, self.before, self.limit))
+        // A caller who sends both cursors mistook one for the other, so it needs to be told which
+        // one its change meant. "These conflict" would leave it guessing.
+        if self.before.is_some() && self.before_offset.is_some() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "before and before_offset are two cursors for the same question; \
+                 drop before_offset to walk by seq, or before to walk by file offset."
+                    .into(),
+            ));
+        }
+        if self.since.is_some() && self.before_offset.is_some() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "since and before_offset point in opposite directions; \
+                 drop before_offset to walk forward by seq, or since to page the archive by file offset."
+                    .into(),
+            ));
+        }
+        Ok((self.since, self.before, self.before_offset, self.limit))
     }
 }
 
@@ -2885,9 +2909,9 @@ async fn session_activity(
     if !state.sessions.read().await.contains_key(&session_id) {
         return Err((StatusCode::NOT_FOUND, "Session not found.".into()));
     }
-    let (since, before, limit) = query.bounds()?;
+    let (since, before, before_offset, limit) = query.bounds()?;
     refill_activity_from_transcript(&state, &session_id).await;
-    Ok(Json(state.activity.read().await.page(&session_id, since, before, limit)))
+    Ok(Json(activity_page(&state, &session_id, since, before, before_offset, limit).await))
 }
 
 const TRANSCRIPT_TAIL_RECORDS: usize = 100;
@@ -2898,38 +2922,99 @@ fn encoded_session_cwd(cwd: &str) -> String {
     format!("--{}--", cwd.trim_matches('/').replace('/', "-"))
 }
 
-async fn read_last_transcript_page(path: &FsPath) -> Vec<Value> {
-    let Ok(mut file) = fs::File::open(path).await else { return Vec::new() };
-    let Ok(length) = file.metadata().await.map(|metadata| metadata.len()) else { return Vec::new() };
-    let mut position = length;
+/// Where a page read from the transcript begins and ends, and what it holds.
+///
+/// `page_offset` is the byte where the page **begins** and `read_to` is the byte it was read up to
+/// (`None` meaning the end of the file). Both are needed to tell the two answers apart: a walk that
+/// arrives at byte 0 of the file has nothing older, while a walk that is asked for byte 0 has nothing
+/// older *that can be answered* -- the same bytes, but only the first is a fact about the archive.
+struct TranscriptPage {
+    records: Vec<Value>,
+    page_offset: u64,
+    read_to: Option<u64>,
+}
+
+/// Reads the last `want` records, at or before `end`.
+///
+/// `end` is a byte offset, not a line number, and that choice is what makes paging possible: counting
+/// lines requires reading everything before the one you want, while an offset is a seek. `None` means
+/// "from the end", which is the refill.
+///
+/// The page begins where its first record's byte offset is, which is exact: the loop walks absolute
+/// positions, and a line begins one byte after the newline that ends the line before it. Records that
+/// do not parse are dropped, so the cursor never points at a record nobody can read -- which would
+/// otherwise answer the same unreadable page forever.
+async fn read_transcript_page(path: &FsPath, end: Option<u64>, want: usize) -> TranscriptPage {
+    let fallback = TranscriptPage { records: Vec::new(), page_offset: end.unwrap_or(0), read_to: end };
+    let Ok(mut file) = fs::File::open(path).await else { return fallback };
+    let Ok(length) = file.metadata().await.map(|metadata| metadata.len()) else { return fallback };
+    // Clamped to the length: the archive only grows, so a cursor past the end would read nothing
+    // anyway, and one measured against a longer file must not be trusted past what exists.
+    let stop = end.unwrap_or(length).min(length);
+    let mut position = stop;
     let mut pending = Vec::new();
-    let mut lines = Vec::with_capacity(TRANSCRIPT_TAIL_RECORDS);
-    while position > 0 && lines.len() < TRANSCRIPT_TAIL_RECORDS {
+    let mut lines: Vec<(u64, Vec<u8>)> = Vec::with_capacity(want);
+    while position > 0 && lines.len() < want {
         let start = position.saturating_sub(8192);
         let amount = (position - start) as usize;
-        if file.seek(std::io::SeekFrom::Start(start)).await.is_err() { return Vec::new() }
+        if file.seek(std::io::SeekFrom::Start(start)).await.is_err() { return fallback }
         let mut chunk = vec![0; amount];
-        if file.read_exact(&mut chunk).await.is_err() { return Vec::new() }
+        if file.read_exact(&mut chunk).await.is_err() { return fallback }
         position = start;
-        for byte in chunk.into_iter().rev() {
-            if byte == b'\n' {
+        for index in (0..chunk.len()).rev() {
+            let at = start + index as u64;
+            if chunk[index] == b'\n' {
                 if !pending.is_empty() {
-                    pending.reverse();
-                    lines.push(std::mem::take(&mut pending));
-                    if lines.len() == TRANSCRIPT_TAIL_RECORDS { break; }
+                    lines.push((at + 1, pending.iter().rev().copied().collect()));
+                    pending.clear();
+                    if lines.len() == want { break; }
                 }
             } else {
-                pending.push(byte);
-                if pending.len() as u64 > MAX_TRANSCRIPT_LINE_BYTES { return Vec::new() }
+                pending.push(chunk[index]);
+                if pending.len() as u64 > MAX_TRANSCRIPT_LINE_BYTES { return fallback }
             }
         }
     }
-    if position == 0 && !pending.is_empty() && lines.len() < TRANSCRIPT_TAIL_RECORDS {
-        pending.reverse();
-        lines.push(pending);
+    // The first line of the file has no newline before it, so it is flushed once the walk reaches 0.
+    // `lines` is in reverse file order, so its last element is where this page begins.
+    let page_offset = if position == 0 && !pending.is_empty() && lines.len() < want {
+        lines.push((0, pending.iter().rev().copied().collect()));
+        0
+    } else {
+        lines.last().map(|(offset, _)| *offset).unwrap_or(stop)
+    };
+    let mut parsed = lines
+        .into_iter()
+        .filter_map(|(_, line)| serde_json::from_slice::<Value>(&line).ok())
+        .collect::<Vec<_>>();
+    parsed.reverse();
+    TranscriptPage { records: parsed, page_offset, read_to: end }
+}
+
+/// The newest transcript Pi wrote for this session, or `None` when there is none to read.
+///
+/// Both the refill and the file-backed page ask here rather than looking on their own: two lookups
+/// could pick two files, and then the frontier would describe one archive while the pages came from
+/// another.
+async fn transcript_path(state: &AppState, session_id: &str) -> Option<PathBuf> {
+    let cwd = {
+        let sessions = state.sessions.read().await;
+        let snapshot = sessions.get(session_id).map(|session| session.snapshot.clone());
+        snapshot.as_ref().and_then(|snapshot| snapshot.get("cwd")).and_then(Value::as_str).map(str::to_string)
+    }?;
+    let directory = state.sessions_home.join("sessions").join(encoded_session_cwd(&cwd));
+    let Ok(mut entries) = fs::read_dir(directory).await else { return None };
+    let mut newest = None;
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("jsonl")
+            || path.file_stem().and_then(|stem| stem.to_str()).is_none_or(|stem| !stem.ends_with(&format!("_{session_id}"))) { continue; }
+        let modified = entry.metadata().await.ok().and_then(|metadata| metadata.modified().ok());
+        if newest.as_ref().is_none_or(|(time, _): &(Option<SystemTime>, PathBuf)| modified > *time) {
+            newest = Some((modified, path));
+        }
     }
-    lines.reverse();
-    lines.into_iter().filter_map(|line| serde_json::from_slice::<Value>(&line).ok()).collect()
+    newest.map(|(_, path)| path)
 }
 
 async fn refill_activity_from_transcript(state: &AppState, session_id: &str) {
@@ -2943,31 +3028,178 @@ async fn refill_activity_from_transcript(state: &AppState, session_id: &str) {
     // session whose transcript has 73 messages and getting an empty page.
     let mut attempted = state.activity_refill_attempted.lock().await;
     if state.activity.read().await.has_log(session_id) || attempted.contains(session_id) { return; }
-    let session = state.sessions.read().await.get(session_id).map(|session| session.snapshot.clone());
-    let Some(cwd) = session.as_ref().and_then(|snapshot| snapshot.get("cwd")).and_then(Value::as_str) else { return };
-    let directory = state.sessions_home.join("sessions").join(encoded_session_cwd(cwd));
-    let Ok(mut entries) = fs::read_dir(directory).await else { return };
-    let mut newest = None;
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let path = entry.path();
-        if path.extension().and_then(|extension| extension.to_str()) != Some("jsonl")
-            || path.file_stem().and_then(|stem| stem.to_str()).is_none_or(|stem| !stem.ends_with(&format!("_{session_id}"))) { continue; }
-        let modified = entry.metadata().await.ok().and_then(|metadata| metadata.modified().ok());
-        if newest.as_ref().is_none_or(|(time, _): &(Option<SystemTime>, PathBuf)| modified > *time) {
-            newest = Some((modified, path));
-        }
-    }
-    let Some((_, path)) = newest else { return };
-    let records = read_last_transcript_page(&path).await;
-    let messages = records.iter().flat_map(activity::transcript_entries).collect::<Vec<_>>();
+    let Some(path) = transcript_path(state, session_id).await else { return };
+    let page = read_transcript_page(&path, None, TRANSCRIPT_TAIL_RECORDS).await;
+    let messages = page.records.iter().flat_map(activity::transcript_entries).collect::<Vec<_>>();
     let mut store = state.activity.write().await;
     if !store.has_log(session_id) {
         store.refill(session_id, messages);
+        // The frontier: the earliest byte this window covers, so a page that begins here holds
+        // nothing older. It is set in the same write as the entries, which is what keeps the two
+        // from disagreeing about which refill happened. A read that produced no entries leaves it
+        // unset rather than claiming offset 0, because 0 would read as "the whole file is in
+        // memory" and hide the archive behind a cache that holds none of it.
+        if page.records.is_empty() {
+            return;
+        }
+        store.set_archive_offset(session_id, page.page_offset);
     }
     // Marked here, not before the read: an attempt that produced nothing must not consume the
     // one chance this process gets.
     attempted.insert(session_id.to_string());
 }
+
+async fn archive_offset(state: &AppState, session_id: &str) -> Option<u64> {
+    state.activity.read().await.archive_offset(session_id)
+}
+
+/// One page of the activity feed, from the side that owns the answer.
+///
+/// The frontier (`ActivityLog::archive_offset`) is the byte offset where the in-memory window begins,
+/// and it is what says which side answers. Without it nothing is known about the archive, which is
+/// exactly the previous behaviour: the store answers and nothing claims more.
+///
+///   no cursor            the store, as before: the refill's tail, the page the client opens with
+///   `before=<seq>`       the store, unless it would take the store's whole window and that window
+///                        starts at the frontier: then the answer is the page before it, from the file
+///   `before_offset=<byte>` the file, whether or not the store holds anything at all
+///
+/// The second case needs both signals to be safe. Walking the archive means repeating the store's
+/// whole window is possible; refusing it means a cursor the store cannot satisfy costs the client the
+/// walk. A cursor *below* the frontier can never be a continuation -- the walk's next cursor is always
+/// exactly the frontier -- so it is taken as a misapplied one and answered from the frontier, losing
+/// no history. A cursor *above* the frontier with a short answer hands back the cursor to resume from,
+/// so a short-but-not-full page needs no guessing.
+///
+/// Reading old history never grows the store. It is a cache of the tail, and copying the archive into
+/// it would let `MAX_MESSAGES` evict exactly the entries the reader is looking at: the memory problem
+/// this change was asked not to create, caused by its own fix.
+///
+/// The end of the file is not a failure: `want` records asked for with 12 remaining answers 12 records
+/// and `hasMore: false`. An empty page that claims `hasMore: true` is reserved for a real fault, and
+/// answering it here would be the easiest way to produce one by accident.
+async fn activity_page(
+    state: &AppState,
+    session_id: &str,
+    since: Option<u64>,
+    before: Option<u64>,
+    before_offset: Option<u64>,
+    limit: Option<usize>,
+) -> Value {
+    // Forward paging is the store's question only: entries newer than `since` are, by definition,
+    // what arrived since this process started, and the archive holds no forward pages.
+    if since.is_some() {
+        return state.activity.read().await.page(session_id, since, None, limit);
+    }
+    let frontier = archive_offset(state, session_id).await;
+    if let Some(offset) = before_offset {
+        // The caller brought its own cursor, so it is walking the archive whether or not this process
+        // remembers one. Nothing about the store can make that request unanswerable.
+        return archive_page(state, session_id, offset, limit.unwrap_or(TRANSCRIPT_TAIL_RECORDS).max(1)).await;
+    }
+    let Some(frontier) = frontier else {
+        return state.activity.read().await.page(session_id, None, before, limit);
+    };
+    if frontier == 0 {
+        // The refill read the whole file, so there is no archive behind this window: the store is the
+        // whole history and answers every question about it.
+        return with_cursor(state.activity.read().await.page(session_id, None, before, limit), 0);
+    }
+    let Some(size) = limit else {
+        return with_cursor(state.activity.read().await.page(session_id, None, before, None), frontier);
+    };
+    let want = size.max(1);
+    let stored = state.activity.read().await.page(session_id, None, before, Some(want));
+    let stored_len = stored["messages"].as_array().map(Vec::len).unwrap_or(0);
+    if stored_len == want {
+        // A page the store can answer in full. Its entries are the live ones, and the cursor that goes
+        // with them is the frontier, where the archive begins.
+        return with_cursor(stored, frontier);
+    }
+    // The store could not answer a full page, and it is a window over an archive that has more: this
+    // is the request that used to stop at the ceiling. It is either a legacy walk whose cursor reached
+    // the start of the window (`before`), or the tail itself being shorter than the page.
+    archive_page(state, session_id, frontier, want).await
+}
+
+/// Add the two fields the client reads to keep its walk contiguous, without touching the rest of the
+/// `first_seq` is present on a store page and absent on an archive page.
+///
+/// The archive has no `seq` to report: `seq` is stamped by `ActivityLog::record` as an entry enters
+/// memory, and a transcript record carries `type, id, parentId, timestamp, message` and nothing else.
+///
+/// The first version inserted `first_seq: 0` for archive pages. Zero is a plausible number, and the
+/// continuity check this field exists for would have compared against it and passed on data it could
+/// not check -- worse than having no check. **A field that cannot be filled with the truth is absent,
+/// not zero:** the same rule as `tunnel_route` and `federationEnabled`.
+///
+/// Continuity across the frontier is carried by `next_before_offset`, which is exact by construction:
+/// the byte where this page begins, in a file that does not rewrite lines.
+fn with_cursor(mut page: Value, offset: u64) -> Value {
+    let first_seq = page["messages"]
+        .as_array()
+        .and_then(|messages| messages.first())
+        .and_then(|first| first["seq"].as_u64());
+    if let Some(object) = page.as_object_mut() {
+        object.insert("next_before_offset".into(), json!(offset));
+        match first_seq {
+            Some(seq) => {
+                object.insert("first_seq".into(), json!(seq));
+            }
+            None => {
+                object.remove("first_seq");
+            }
+        }
+    }
+    page
+}
+
+/// One page read from the transcript file, shaped like the store's page.
+///
+/// The offset a page returns is the file's, never the `seq` of its first entry. `seq` is the store's
+/// bookkeeping and `ActivityLog::merge_delta` renumbers it, so a cursor spelled as a `seq` moves under
+/// the reader and the next page silently repeats or skips an entry. The offset describes a file Pi
+/// only appends to, and an append does not move what came before it.
+///
+/// The read takes longer than one from memory, and a reader who scrolls back down has work in flight
+/// that is no longer wanted. Cancellation saves the **next** request, not this one: once a request has
+/// reached the daemon it reads its page, by design, because abandoning a read halfway would answer
+/// with a page nobody can place. So do not measure this read and conclude cancellation does not work:
+/// what it stops is the page after it being launched at all.
+async fn archive_page(state: &AppState, session_id: &str, cursor: u64, want: usize) -> Value {
+    let seq = state.activity.read().await.seq(session_id);
+    let Some(path) = transcript_path(state, session_id).await else {
+        // No archive to read: the session may exist and simply have no transcript. An empty page that
+        // claims more exists would be the silent-lie pattern, so this one claims nothing.
+        // No `first_seq`, for the same reason as every other archive page: there is no entry and
+        // therefore no seq. The first version kept a 0 here -- the error path, where nobody looks and
+        // where a field with two meanings survives longest.
+        return json!({ "seq": seq, "messages": [], "hasMore": false, "oldestSeq": 0, "next_before_offset": 0 });
+    };
+    let page = read_transcript_page(&path, Some(cursor), want).await;
+    // Two signals, because one of them lies. An offset above 0 means the file has something before
+    // this page, even when the store holds nothing. An offset of 0 means the walk reached the start of
+    // the file; a page that begins at 0 while more was asked for has nothing further to answer.
+    // Reporting either as "more exists" would promise a page that cannot be produced, and
+    // `{messages: [], hasMore: true}` is the shape the client treats as a fault.
+    let has_more = page.page_offset > 0 && page.read_to.is_some_and(|asked_for| page.page_offset < asked_for);
+    let messages = page.records.iter().flat_map(activity::transcript_entries).collect::<Vec<_>>();
+    // `first_seq` is the `seq` of this page's first entry, and the archive does not carry one: `seq`
+    // is stamped by the store as an entry enters memory, so a record read from the transcript has no
+    // such value to report.
+    //
+    // **`first_seq` is absent here, not zero.** Zero is a plausible number, and a client comparing
+    // against it would pass a continuity check on data nobody can check -- worse than having no check.
+    // It was 0 in the first version; this route and `with_cursor` now say the same thing.
+    json!({
+        "seq": seq,
+        "messages": messages,
+        "hasMore": has_more,
+        "oldestSeq": 0,
+        "next_before_offset": page.page_offset,
+    })
+}
+
 
 async fn session_activity_remote(
     State(state): State<AppState>,
@@ -2977,10 +3209,10 @@ async fn session_activity_remote(
 ) -> ApiResult<Json<Value>> {
     // Authorization first: the query's own rules must not reach an unauthorized caller.
     authorize_device(&state, bearer_token(&headers)?).await?;
-    let (since, before, limit) = query.bounds()?;
+    let (since, before, before_offset, limit) = query.bounds()?;
     require_remote_session(&state, &session_id).await?;
     refill_activity_from_transcript(&state, &session_id).await;
-    Ok(Json(state.activity.read().await.page(&session_id, since, before, limit)))
+    Ok(Json(activity_page(&state, &session_id, since, before, before_offset, limit).await))
 }
 
 async fn list_files_remote(

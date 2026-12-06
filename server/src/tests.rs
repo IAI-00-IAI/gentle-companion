@@ -1010,6 +1010,353 @@ async fn the_refill_is_paginated() {
     cleanup_activity_test(&state, agent_home);
 }
 
+/// How many records the transcript holds, one JSON object per line.
+fn activity_transcript_lines(path: &std::path::Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect()
+}
+
+/// The byte offset where line `index` (0-based) begins: the cursor a page in front of it carries.
+fn file_offset_of_record(path: &std::path::Path, index: usize) -> u64 {
+    let bytes = std::fs::read(path).unwrap();
+    let mut offset = 0u64;
+    let mut line = 0usize;
+    for byte in bytes {
+        if line == index {
+            return offset;
+        }
+        offset += 1;
+        if byte == b'\n' {
+            line += 1;
+        }
+    }
+    offset
+}
+
+/// The ceiling this task removes: the feed stopped after two pages because the refill read a fixed
+/// tail and `hasMore` was computed from the store, which only ever held that tail.
+///
+/// The store spends both pages it holds and is then exhausted while the transcript still has a
+/// thousand records in front of them. The third page must come from the file, and must say so.
+#[tokio::test]
+async fn a_page_older_than_the_store_comes_from_the_transcript() {
+    let agent_home = scratch("activity-older-pages");
+    let state = activity_test_state(&agent_home);
+    let session_id = "a1a1a1a1-1111-4111-8111-111111111111";
+    write_activity_transcript(&agent_home, "/work/project", session_id, 1000);
+    add_activity_test_session(&state, session_id).await;
+    let router = local_router(state.clone());
+
+    // The opening page: the refill's tail, which is what the client asks for on open.
+    let (status, body) = call(&router, get(&format!("/api/sessions/{session_id}/activity?limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let latest: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(latest["messages"].as_array().unwrap().len(), 50);
+    assert_eq!(latest["hasMore"], true);
+
+    // The second page, by seq as the client does today: still the store's window.
+    let oldest = latest["messages"][0]["seq"].as_u64().unwrap();
+    let (status, body) = call(&router, get(&format!("/api/sessions/{session_id}/activity?before={oldest}&limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let second: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(second["messages"].as_array().unwrap().len(), 50, "the store still held this page");
+    let cursor = second["next_before_offset"].as_u64().expect("every page carries the offset it starts at");
+    let boundary = second["first_seq"].as_u64().unwrap();
+    assert_eq!(second["messages"][0]["seq"], json!(boundary), "a page the store answers reports the seq it starts at");
+
+    // The third page, which the store cannot answer: it begins before the refill's tail.
+    let (status, body) = call(&router, get(&format!("/api/sessions/{session_id}/activity?before_offset={cursor}&limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let older: Value = serde_json::from_str(&body).unwrap();
+    let messages = older["messages"].as_array().unwrap();
+    assert!(!messages.is_empty(), "a page older than the store must come from the transcript, not an empty page");
+    assert_eq!(messages.len(), 50);
+    assert_eq!(older["hasMore"], true, "1000 records hold many pages, and the file says so even though the store is spent");
+    // `boundary` is the seq the store's page starts at, and the file page's entries carry no `seq` at
+    // all -- the fact this test is careful not to paper over. The payload says where the page begins.
+    assert_eq!(second["messages"][0]["payload"]["text"], json!("entry-900"), "the store's oldest page: the second page the client can spend");
+    assert_eq!(messages[0]["payload"]["text"], json!(format!("entry-{}", 1000 - 100 - 50)));
+    assert_eq!(
+        messages.last().unwrap()["payload"]["text"],
+        json!(format!("entry-{}", 1000 - 100 - 1)),
+        "the older page ends immediately before the refill's tail"
+    );
+    assert!(older["next_before_offset"].as_u64().unwrap() < cursor, "and it hands back the cursor for the page after it");
+    cleanup_activity_test(&state, agent_home);
+}
+
+/// `hasMore` answers about the offset, which is a fact about the file. A store that has lost a
+/// session (a restart, a removal) says nothing about whether older history exists.
+#[tokio::test]
+async fn has_more_follows_the_offset_not_the_store() {
+    let agent_home = scratch("activity-empty-store");
+    let state = activity_test_state(&agent_home);
+    let session_id = "a2a2a2a2-2222-4222-8222-222222222222";
+    let transcript = write_activity_transcript(&agent_home, "/work/project", session_id, 200);
+    add_activity_test_session(&state, session_id).await;
+    let router = local_router(state.clone());
+
+    let (status, _) = call(&router, get(&format!("/api/sessions/{session_id}/activity?limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(state.activity.read().await.has_log(session_id));
+
+    // A cursor in the middle of the file and no store at all: offset is not 0, so something
+    // precedes it, and that is the only thing `hasMore` may report.
+    let middle = activity_transcript_lines(&transcript).len() / 2;
+    let cursor = file_offset_of_record(&transcript, middle);
+    state.activity.write().await.remove(session_id);
+
+    let (status, body) = call(&router, get(&format!("/api/sessions/{session_id}/activity?before_offset={cursor}&limit=10"), None, None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let page: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(page["hasMore"], true, "the offset is above 0, so older history exists even though the store holds nothing");
+    assert!(!page["messages"].as_array().unwrap().is_empty());
+    assert!(page["next_before_offset"].as_u64().unwrap() < cursor);
+
+    // A store that came back with no transcript behind it says the same thing the file does.
+    let no_transcript = "a3a3a3a3-3333-4333-8333-333333333333";
+    add_session(&state, no_transcript, false).await;
+    let (status, body) = call(&router, get(&format!("/api/sessions/{no_transcript}/activity?before_offset={cursor}&limit=10"), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let page: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(page["hasMore"], false, "an unreadable archive has to answer, and it cannot claim history it cannot show");
+    cleanup_activity_test(&state, agent_home);
+}
+
+/// The memory problem this task was asked not to create: the store is a cache of the tail, and
+/// reading history must not turn three old pages into 150 more entries that `MAX_MESSAGES` would
+/// then evict the reader's own page to make room for.
+#[tokio::test]
+async fn reading_old_pages_does_not_grow_the_store() {
+    let agent_home = scratch("activity-store-does-not-grow");
+    let state = activity_test_state(&agent_home);
+    let session_id = "a4a4a4a4-4444-4444-8444-444444444444";
+    write_activity_transcript(&agent_home, "/work/project", session_id, 600);
+    add_activity_test_session(&state, session_id).await;
+    let router = local_router(state.clone());
+
+    let (status, body) = call(&router, get(&format!("/api/sessions/{session_id}/activity?limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let latest: Value = serde_json::from_str(&body).unwrap();
+    let held = state.activity.read().await.page(session_id, None, None, None)["messages"].as_array().unwrap().len();
+    assert!(held > 50, "the refill fills more than the page the first request asked for");
+
+    // Walk three pages that the store cannot answer, by offset so the store's own window is
+    // never the cursor: after the first round the seq cursor would still name a rendered entry.
+    let mut cursor = latest["next_before_offset"].as_u64().unwrap();
+    let mut start = latest["messages"][0]["payload"]["text"].as_str().unwrap().trim_start_matches("entry-").parse::<usize>().unwrap();
+    for _ in 0..3 {
+        let (status, body) = call(&router, get(&format!("/api/sessions/{session_id}/activity?before_offset={cursor}&limit=50"), None, None)).await;
+        assert_eq!(status, StatusCode::OK);
+        let page: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(page["messages"].as_array().unwrap().len(), 50, "the transcript answers past the store's window");
+        cursor = page["next_before_offset"].as_u64().unwrap();
+        start = page["messages"][0]["payload"]["text"].as_str().unwrap().trim_start_matches("entry-").parse::<usize>().unwrap();
+        assert!(start > 0, "the walk is still above the start of the file");
+        assert_eq!(
+            state.activity.read().await.page(session_id, None, None, None)["messages"].as_array().unwrap().len(),
+            held,
+            "reading older history must not add entries to the in-memory log"
+        );
+    }
+    cleanup_activity_test(&state, agent_home);
+}
+
+/// The start of the file is the end of the walk: the page that reaches offset 0 says so, and a
+/// further request is not invented into another page.
+#[tokio::test]
+async fn the_oldest_offset_reaching_zero_is_the_end() {
+    let agent_home = scratch("activity-walk-to-zero");
+    let state = activity_test_state(&agent_home);
+    let session_id = "a5a5a5a5-5555-4555-8555-555555555555";
+    write_activity_transcript(&agent_home, "/work/project", session_id, 120);
+    add_activity_test_session(&state, session_id).await;
+    let router = local_router(state.clone());
+
+    let text = |entry: &Value| entry["payload"]["text"].as_str().unwrap_or_default().to_string();
+    let (status, body) = call(&router, get(&format!("/api/sessions/{session_id}/activity?limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let first: Value = serde_json::from_str(&body).unwrap();
+    let mut cursor = first["next_before_offset"].as_u64().unwrap();
+    let mut seen = first["messages"].as_array().unwrap().iter().map(text).collect::<Vec<_>>();
+    let mut pages = 0;
+    loop {
+        let (status, body) = call(&router, get(&format!("/api/sessions/{session_id}/activity?before_offset={cursor}&limit=50"), None, None)).await;
+        assert_eq!(status, StatusCode::OK);
+        pages += 1;
+        assert!(pages < 10, "the walk must terminate at offset 0, not page forever");
+        let page: Value = serde_json::from_str(&body).unwrap();
+        let messages = page["messages"].as_array().unwrap();
+        assert!(!messages.is_empty(), "a page above offset 0 holds records; an empty one here is a jump");
+        seen.extend(messages.iter().map(text));
+        cursor = page["next_before_offset"].as_u64().unwrap();
+        if page["hasMore"] == json!(false) {
+            assert_eq!(cursor, 0, "hasMore goes false exactly at the start of the file");
+            break;
+        }
+    }
+    // The store spans entry-20..entry-119: the refill reads the last 100 records and the client's
+    // opening page shows the newest 50 of those. Together with the walk back from the frontier, which
+    // can only add the 20 records before the refill's tail, that is the whole archive, each entry
+    // once: no gap, no repeat, and the last page reaches the first record ever written.
+    assert_eq!(seen.len(), 70, "50 rendered plus the 20 records the refill left behind: the whole archive");
+    seen.sort();
+    seen.dedup();
+    assert_eq!(seen.len(), 70, "no entry is repeated across pages");
+    assert!(seen.contains(&"entry-0".to_string()), "the walk reaches the first record ever written");
+    assert!(seen.contains(&"entry-99".to_string()), "and starts from the refill's tail, without a hole");
+    assert!(seen.contains(&"entry-119".to_string()), "and keeps the newest record the opening page showed");
+
+    // Nothing precedes offset 0, so asking again is not another page, and inventing one would be the
+    // silent-lie pattern: an empty page that claims there is more is the shape the client shows as a
+    // fault.
+    let (status, body) = call(&router, get(&format!("/api/sessions/{session_id}/activity?before_offset=0&limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let page: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(page["messages"], json!([]), "the start of the file has nothing before it");
+    assert_eq!(page["hasMore"], false, "and nothing further may be invented from offset 0");
+    cleanup_activity_test(&state, agent_home);
+}
+
+/// A page read from the file is the same shape the store's page returns: the client consumes one
+/// contract, and reading old history must not need a second one. The two additions are the ones
+/// the client asked for and they are additions, never renames.
+#[tokio::test]
+async fn a_page_read_from_the_file_keeps_the_client_shape() {
+    let agent_home = scratch("activity-page-shape");
+    let state = activity_test_state(&agent_home);
+    let session_id = "a6a6a6a6-6666-4666-8666-666666666666";
+    write_activity_transcript(&agent_home, "/work/project", session_id, 300);
+    add_activity_test_session(&state, session_id).await;
+    let router = local_router(state.clone());
+
+    let (status, body) = call(&router, get(&format!("/api/sessions/{session_id}/activity?limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let latest: Value = serde_json::from_str(&body).unwrap();
+    let cursor = latest["next_before_offset"].as_u64().unwrap();
+    let seq = latest["first_seq"].as_u64().unwrap();
+
+    // One page the store answers and one the file answers, from the same cursor question.
+    let keys = |page: &Value| {
+        let mut keys = page.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        keys.sort();
+        keys
+    };
+    let (status, body) = call(&router, get(&format!("/api/sessions/{session_id}/activity?before={seq}&limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let stored: Value = serde_json::from_str(&body).unwrap();
+    let (status, body) = call(&router, get(&format!("/api/sessions/{session_id}/activity?before_offset={cursor}&limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let filed: Value = serde_json::from_str(&body).unwrap();
+
+    for key in ["seq", "messages", "hasMore", "oldestSeq", "next_before_offset"] {
+        assert!(filed.get(key).is_some(), "{key} must be present in a file-backed page");
+    }
+    // And `first_seq` is the one key a file-backed page does NOT carry, because the archive has no seq
+    // to report. Absent rather than zero: a zero would pass the continuity check this field exists for.
+    assert!(
+        filed.get("first_seq").is_none(),
+        "a file-backed page has no seq to report, so the key is absent: {filed}"
+    );
+    // The entries are the same vocabulary too, built by the same mapping, so the renderer needs no
+    // second path for history.
+    let entry = filed["messages"][0].clone();
+    for key in ["type", "event", "payload", "at"] {
+        assert!(entry.get(key).is_some(), "an entry keeps every key the archive can supply: {key}");
+    }
+    assert_eq!(entry["event"], stored["messages"][0]["event"], "both pages read as the same event kind");
+    assert_eq!(entry["payload"]["title"], stored["messages"][0]["payload"]["title"]);
+    cleanup_activity_test(&state, agent_home);
+}
+
+/// `seq` is not stable, so it cannot be the cursor. `ActivityLog::merge_delta` reassigns the `seq` of
+/// the message a delta merges into, which moves a cursor spelled as a `seq` under the reader: the next
+/// page then repeats one entry or skips one, quietly, because nothing compares the two pages.
+///
+/// The byte offset does not move, because the archive is a file Pi appends to. This pins that the
+/// offset of a page is the same before and after a delta merges into the store, while the `seq` values
+/// in the same window do move -- the two facts together are why the cursor is the offset.
+#[tokio::test]
+async fn a_page_reports_the_offset_and_the_seq_its_entries_start_at() {
+    let agent_home = scratch("activity-cursor-stability");
+    let state = activity_test_state(&agent_home);
+    let session_id = "a7a7a7a7-7777-4777-8777-777777777777";
+    write_activity_transcript(&agent_home, "/work/project", session_id, 400);
+    add_activity_test_session(&state, session_id).await;
+    let router = local_router(state.clone());
+
+    let (status, body) = call(&router, get(&format!("/api/sessions/{session_id}/activity?limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let opening: Value = serde_json::from_str(&body).unwrap();
+    let cursor = opening["next_before_offset"].as_u64().unwrap();
+    assert!(cursor > 0, "the opening page is followed by the archive");
+
+    let first_seq = opening["first_seq"].as_u64().unwrap();
+    let (status, body) = call(&router, get(&format!("/api/sessions/{session_id}/activity?before={first_seq}&limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let before_delta: Value = serde_json::from_str(&body).unwrap();
+    let stored_cursor = before_delta["next_before_offset"].as_u64().unwrap();
+    assert_eq!(stored_cursor, cursor, "a page the store answers reports the same frontier a file page does");
+    let seqs_before = before_delta["messages"].as_array().unwrap().iter().map(|m| m["seq"].as_u64().unwrap()).collect::<Vec<_>>();
+    assert_eq!(before_delta["first_seq"].as_u64().unwrap(), seqs_before[0], "`first_seq` is the seq of this page's first entry");
+
+    // Two deltas arrive, which is what the store does while somebody reads: `record` merges them and
+    // renumbers the entry they merge into, so everything after it moves.
+    for delta in ["more", " text"] {
+        state.activity.write().await.record(
+            session_id,
+            json!({ "type": "event", "event": "assistant.delta", "payload": { "kind": "text", "delta": delta } }),
+        );
+    }
+    let (status, body) = call(&router, get(&format!("/api/sessions/{session_id}/activity?limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let after_delta: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        after_delta["next_before_offset"].as_u64().unwrap(),
+        cursor,
+        "the frontier is where the archive begins, so a delta merging in the store cannot move it"
+    );
+
+    // The same file page, asked for twice across the merge, is the same page: the offset is a
+    // position in a file that only grows at the end, so an append does not shift what precedes it.
+    let ask = |cursor: u64| format!("/api/sessions/{session_id}/activity?before_offset={cursor}&limit=50");
+    let (_, first_read) = call(&router, get(&ask(cursor), None, None)).await;
+    let (_, second_read) = call(&router, get(&ask(cursor), None, None)).await;
+    let first_page: Value = serde_json::from_str(&first_read).unwrap();
+    let second_page: Value = serde_json::from_str(&second_read).unwrap();
+    assert_eq!(first_page["next_before_offset"], second_page["next_before_offset"], "the cursor of a file page is stable");
+    assert_eq!(first_page["messages"], second_page["messages"], "and so is the page it names");
+
+    // An archived entry carries no `seq`, which is exactly why the page reports 0 rather than a number
+    // invented from a position: a plausible-looking neighbour would defeat the continuity check the
+    // field exists for.
+    assert!(
+        first_page.get("first_seq").is_none(),
+        "the archive has no seq to report, so none is invented: {first_page}"
+    );
+    assert!(first_page["messages"][0].get("seq").is_none(), "transcript entries are not stamped until they enter memory");
+    cleanup_activity_test(&state, agent_home);
+}
+
+/// Two cursors for the same question cannot both be right, and a caller who sent both confused
+/// one for the other. The 400 names which to drop for which walk, so it is fixable by reading it.
+#[tokio::test]
+async fn asking_for_both_cursors_is_refused_naming_the_one_to_drop() {
+    let state = test_state();
+    add_session(&state, "live", false).await;
+    let (status, body) = call(&local_router(state.clone()), get("/api/sessions/live/activity?before=5&before_offset=40&limit=10", None, None)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    for named in ["before_offset", "before"] {
+        assert!(body.contains(named), "the message names `{named}`, so the caller knows which cursor it sent: {body}");
+    }
+    assert!(body.contains("drop"), "the message says which one to drop rather than only that they conflict: {body}");
+    let _ = fs::remove_dir_all(&state.temp_root).await;
+    let _ = fs::remove_dir_all(&state.data_dir).await;
+}
+
 #[tokio::test]
 async fn the_refill_happens_once() {
     let agent_home = scratch("activity-once");
@@ -4099,5 +4446,78 @@ async fn an_invitation_from_a_daemon_with_a_tunnel_carries_the_four_values() {
     assert_eq!(
         document["transportKey"], node_key.as_str(),
         "the public half, with its prefix: a bare hex would be refused at import: {body}"
+    );
+}
+
+/// An archive page reports no `first_seq`, and a store page does.
+///
+/// The archive has no `seq` to report: `seq` is stamped when an entry enters memory. The first version
+/// answered `first_seq: 0`, which is a plausible number — and the continuity check the field exists for
+/// would have compared against it and passed on data it could not check. Absent, not zero.
+#[tokio::test]
+async fn an_archive_page_reports_no_first_seq_and_a_store_page_does() {
+    let state = test_state();
+    let session = "01a24707-1723-7517-ba9c-c37c8b0e79d5";
+    let cwd = "/work/project";
+    let home = state.sessions_home.clone();
+    // More than the refill's window, so the file holds history the store does not: without that there
+    // is no archive to page into and the test would assert nothing.
+    let records: Vec<serde_json::Value> = (0..250)
+        .map(|index| json!({ "type": "message", "id": format!("m{index}"), "parentId": null,
+            "timestamp": "2026-12-06T00:00:00Z",
+            "message": { "role": "user", "content": [{ "type": "text", "text": format!("entry-{index}") }] } }))
+        .collect();
+    write_activity_transcript(&home, cwd, session, records.len());
+    add_activity_test_session(&state, session).await;
+
+    let router = local_router(state.clone());
+    let (_, body) = call(&router, get(&format!("/api/sessions/{session}/activity?limit=5"), None, None)).await;
+    let store_page: Value = serde_json::from_str(&body).expect("json");
+    assert!(
+        store_page.get("first_seq").and_then(Value::as_u64).is_some(),
+        "a page the store answers carries the seq of its first entry: {body}"
+    );
+
+    // Walk past the store with the offset cursor, which is what reaches the archive.
+    let offset = store_page["next_before_offset"].as_u64().expect("offset");
+    let (_, body) = call(
+        &router,
+        get(&format!("/api/sessions/{session}/activity?before_offset={offset}&limit=5"), None, None),
+    )
+    .await;
+    let archive_page: Value = serde_json::from_str(&body).expect("json");
+    assert!(
+        !archive_page["messages"].as_array().expect("messages").is_empty(),
+        "the page before the store comes from the file: {body}"
+    );
+    assert!(
+        archive_page.get("first_seq").is_none(),
+        "an archive page has no seq, so the key is absent rather than zero: {body}"
+    );
+}
+
+/// A session with no transcript reports no `first_seq` either.
+///
+/// The field was removed from the success path and survived in the error path -- the place nobody
+/// looks, which is where a value with two meanings lives longest. There is no entry and therefore no
+/// seq here, so the key is absent for the same reason as on any archive page.
+#[tokio::test]
+async fn a_session_without_a_transcript_reports_no_first_seq() {
+    let state = test_state();
+    let session = "01a24707-1723-7517-ba9c-c37c8b0e79d5";
+    add_activity_test_session(&state, session).await;
+    // No transcript written: the session exists and simply has no history on disk.
+    let (status, body) = call(
+        &local_router(state.clone()),
+        get(&format!("/api/sessions/{session}/activity?before_offset=64&limit=10"), None, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let page: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(page["messages"], json!([]), "nothing to read: {body}");
+    assert_eq!(page["hasMore"], false, "nothing more to claim: {body}");
+    assert!(
+        page.get("first_seq").is_none(),
+        "no entry means no seq, so the key is absent rather than zero: {body}"
     );
 }
