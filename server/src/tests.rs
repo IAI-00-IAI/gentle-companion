@@ -38,6 +38,51 @@ pub(crate) use CONSOLE_ORIGIN as LOCAL_ORIGIN;
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+/// Serialises every test that touches the process environment, and restores on drop.
+///
+/// `std::env::set_var` is unsafe in Rust 2024 because the environment belongs to the whole
+/// process: `cargo test` runs tests on several threads, so a test that sets a variable while
+/// another reads it makes the second answer for the first. The window is the test's duration,
+/// and nothing bounds it.
+///
+/// The guard exists because restoration has to survive a panic. A test that fails is doing its
+/// job; leaving the environment poisoned turns one failure into several, and the extra ones
+/// point at whatever ran next.
+///
+/// Ten lines, no dependency, and it covers every `set_var` in this file rather than the one
+/// that happened to be noticed.
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) struct EnvGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl EnvGuard {
+    /// Takes the lock and remembers every listed variable's current value.
+    pub(crate) fn lock(names: &[&'static str]) -> Self {
+        // A poisoned lock means another test panicked while holding it. The environment is
+        // still restored by that test's Drop, so the guard is usable; ignoring the poison
+        // keeps one failure from cascading into every later test in the file.
+        let lock = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = names.iter().map(|name| (*name, std::env::var_os(name))).collect();
+        Self { _lock: lock, previous }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (name, value) in &self.previous {
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
+}
+
 fn scratch(label: &str) -> PathBuf {
     std::env::temp_dir().join(format!("pi-companion-test-{label}-{}", Uuid::new_v4().simple()))
 }
@@ -912,7 +957,7 @@ async fn a_session_missing_from_the_configured_home_is_not_sought_in_the_default
     // would pass for a reason that has nothing to do with the rule it names. With it, the
     // global points at the home that does hold the transcript, so any path that consults the
     // global finds it and the assertion fails.
-    let previous = std::env::var_os("GENTLE_PI_AGENT_HOME");
+    let _env = EnvGuard::lock(&["GENTLE_PI_AGENT_HOME"]);
     unsafe { std::env::set_var("GENTLE_PI_AGENT_HOME", &default_home) };
 
     let resolved_home = config::resolve_sessions_home(Some(configured_home.clone()), None, default_home.clone());
@@ -935,10 +980,7 @@ async fn a_session_missing_from_the_configured_home_is_not_sought_in_the_default
     assert_eq!(page["hasMore"], false);
     cleanup_activity_test(&state, configured_home);
     let _ = std::fs::remove_dir_all(default_home);
-    match previous {
-        Some(value) => unsafe { std::env::set_var("GENTLE_PI_AGENT_HOME", value) },
-        None => unsafe { std::env::remove_var("GENTLE_PI_AGENT_HOME") },
-    }
+    // Restored by `_env` on drop, so a failing assertion cannot leave the variable set.
 }
 
 #[tokio::test]
@@ -1319,6 +1361,7 @@ async fn remote_bind_addr_prefers_explicit_device_addr_and_lan_public_url() {
     let state = test_state();
 
     // An explicit device address always wins over the public URL.
+    let _env = EnvGuard::lock(&["PI_COMPANION_DEVICE_ADDR"]);
     unsafe { std::env::set_var("PI_COMPANION_DEVICE_ADDR", "192.168.2.20:43722"); }
     assert_eq!(remote_bind_addr(&state).await, "192.168.2.20:43722", "explicit device address wins");
 
@@ -1378,6 +1421,7 @@ async fn tailcat_tunnel_serves_the_device_surface_on_loopback() {
     state.settings.write().await.tailcat_enabled = true;
     let port = free_test_port().await;
     // A non-loopback primary bind, as remote_bind_addr produces for an IP public_url.
+    let _env = EnvGuard::lock(&["PI_COMPANION_DEVICE_ADDR"]);
     unsafe { std::env::set_var("PI_COMPANION_DEVICE_ADDR", format!("192.168.1.10:{port}")); }
     start_tunnel_listener(&state).await;
     unsafe { std::env::remove_var("PI_COMPANION_DEVICE_ADDR"); }
@@ -1458,6 +1502,7 @@ async fn tunnel_listener_skips_a_taken_loopback_port_instead_of_failing() {
     state.settings.write().await.tailcat_enabled = true;
     let port = free_test_port().await;
     let occupied = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    let _env = EnvGuard::lock(&["PI_COMPANION_DEVICE_ADDR"]);
     unsafe { std::env::set_var("PI_COMPANION_DEVICE_ADDR", format!("192.168.1.10:{port}")); }
     start_tunnel_listener(&state).await;
     unsafe { std::env::remove_var("PI_COMPANION_DEVICE_ADDR"); }
