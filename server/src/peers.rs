@@ -196,7 +196,7 @@ fn invalid(field: &'static str, reason: impl Into<String>) -> AddError {
 /// The registry reads a key in either case, so accepting capitals on write would store a
 /// spelling that is not the one this daemon writes, and the console would show what the
 /// caller typed rather than what the registry uses.
-fn validate_new_signing_key(raw: &str) -> Result<String, AddError> {
+pub(crate) fn validate_new_signing_key(raw: &str) -> Result<String, AddError> {
     let key = raw.trim();
     if key.starts_with("nodekey:") {
         return Err(invalid(
@@ -370,6 +370,131 @@ pub fn add_peer(peers_dir: &Path, request: &NewPeer) -> Result<Peer, AddError> {
     }
 
     Ok(Peer { fingerprint, dir: target, transport_key, signing_key, meta })
+}
+
+/// Why a rotated signing key was refused.
+///
+/// Separate causes rather than one string, because each is a different answer to the console: a
+/// malformed key points at the field, a mismatch points at two fingerprints, and a failed write is
+/// neither of those.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RotateError {
+    Invalid { field: &'static str, reason: String },
+    /// The supplied key does not hash to the fingerprint that answered.
+    ///
+    /// `identity-mismatch` says only that the reply did not match expectation: it does not carry
+    /// the new key. So the caller supplies the key and this checks it against the fingerprint the
+    /// report already carries. Accepting an uncorrelated key would replace one identity with
+    /// another, which is worse than having no remedy at all.
+    FingerprintMismatch { seen: String, supplied: String },
+    /// The registry no longer holds the peer the rotation names.
+    Absent { fingerprint: String },
+    /// The registry could not be read.
+    Registry(String),
+    /// A directory could not be written, moved or removed.
+    Write(String),
+}
+
+impl std::fmt::Display for RotateError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid { field, reason } => write!(formatter, "{field}: {reason}"),
+            Self::FingerprintMismatch { seen, supplied } => write!(
+                formatter,
+                "signingKey: this key's fingerprint is {supplied}, but the peer answered as {seen}; \
+                 accepting it would replace one identity with another"
+            ),
+            Self::Absent { fingerprint } => {
+                write!(formatter, "no peer with fingerprint {fingerprint} is registered")
+            }
+            Self::Registry(message) | Self::Write(message) => write!(formatter, "{message}"),
+        }
+    }
+}
+
+impl std::error::Error for RotateError {}
+
+/// Accept a rotated signing key for a peer that is already registered.
+///
+/// A peer **is** its directory name, and that name is verified against the key rather than
+/// supplied. So accepting a rotation is renaming the directory and rewriting the key, never
+/// updating a field: the identity and the folder cannot disagree.
+///
+/// The order is the safety: [`add_peer`] stages the new directory, writes it and renames it into
+/// place (a peer named by a key that does not hash to it cannot be written, because the name is
+/// derived and not passed in), the result is read back through [`list_peers`] -- which is where the
+/// name-against-key check lives -- and only then is the old directory removed. A rotation that
+/// fails anywhere before that leaves the old peer working.
+///
+/// Everything the record says about the peer that is not its key is carried across: label, level,
+/// endpoint, address and transport key. They are facts about the peer, and losing them is what
+/// makes remove-and-re-add the bad remedy this replaces.
+///
+/// `seen_fingerprint` is the fingerprint that actually answered. It is the one value a caller
+/// cannot supply, because it comes from the measurement that put the peer in `identity-mismatch`.
+pub fn rotate_signing_key(
+    peers_dir: &Path,
+    fingerprint: &str,
+    new_signing_key: &str,
+    seen_fingerprint: &str,
+) -> Result<Peer, RotateError> {
+    let peer = get(peers_dir, fingerprint)
+        .map_err(RotateError::Registry)?
+        .ok_or_else(|| RotateError::Absent { fingerprint: fingerprint.to_string() })?;
+
+    let supplied = self::fingerprint(new_signing_key)
+        .map_err(|reason| RotateError::Invalid { field: "signingKey", reason })?;
+    if supplied != seen_fingerprint {
+        return Err(RotateError::FingerprintMismatch {
+            seen: seen_fingerprint.to_string(),
+            supplied,
+        });
+    }
+
+    let request = NewPeer {
+        label: peer.meta.label.clone(),
+        signing_key: new_signing_key.to_string(),
+        transport_key: peer.transport_key.clone(),
+        endpoint: peer.meta.endpoint.clone(),
+        address: peer.meta.address.clone(),
+        level: peer.meta.level.clone(),
+    };
+    let written = add_peer(peers_dir, &request).map_err(|error| match error {
+        AddError::Invalid { field, reason } => RotateError::Invalid { field, reason },
+        AddError::AlreadyExists { fingerprint } => RotateError::Write(format!(
+            "peer {fingerprint} from the request is already registered"
+        )),
+        AddError::Write { message } => RotateError::Write(message),
+    })?;
+
+    // Verified through the single reader before anything is removed. `list_peers` is what checks
+    // that a directory is named by the fingerprint of the key it holds, so a read back is the
+    // check, not a second copy of it.
+    let verified = match get(peers_dir, &supplied) {
+        Ok(Some(verified)) => verified,
+        Ok(None) => {
+            let _ = std::fs::remove_dir_all(&written.dir);
+            return Err(RotateError::Write(format!(
+                "the new directory {} did not read back as a peer, so the old one was left alone",
+                written.dir.display()
+            )));
+        }
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&written.dir);
+            return Err(RotateError::Registry(error));
+        }
+    };
+
+    // The old directory goes last, and only now that the new one is a readable peer.
+    if let Err(error) = std::fs::remove_dir_all(&peer.dir) {
+        return Err(RotateError::Write(format!(
+            "the new key is registered as {supplied}, but the old directory {} could not be \
+             removed: {error}",
+            peer.dir.display()
+        )));
+    }
+
+    Ok(verified)
 }
 
 /// A transport key is `nodekey:` followed by 64 hex characters, the shape the
