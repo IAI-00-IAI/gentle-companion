@@ -2884,6 +2884,462 @@ async fn removing_a_peer_removes_its_directory_and_404s_next_time() {
     remove_console_scratch(&console).await;
 }
 
+// ---- accepting a rotated key ----------------------------------------------------
+//
+// A peer that regenerates its signing key becomes `identity-mismatch`: something answered and
+// it is not who we registered. The only remedy used to be remove-and-re-add, which loses the
+// label, the level and the address. Accepting the key is a rename of the directory, so the peer
+// keeps everything that was never a fact about its key.
+
+/// Why a peer that has no state is refused, spelled once. The console groups `state: null` as
+/// `unmeasured`, and a refusal that said "not identity-mismatch" without saying what it is would
+/// leave the operator to open the row and guess.
+const UNMEASURED_CODE: &str = "unmeasured";
+
+/// The reason a `200` carries: the measurement belongs to the key that was just replaced.
+const KEY_ACCEPTED_REASON: &str = "a new signing key was accepted; measure the peer again to see \
+     whether it answers as itself now";
+
+/// A peer registered at a full record: label, level, endpoint and tunnel address. Every field is
+/// one the rotation has to carry across, so a test that registers the minimum could not notice
+/// losing them.
+fn registered_peer(console: &AppState, signing_key: &str, transport_fill: char) -> String {
+    let mut body = new_peer_body("portatil", signing_key, &peer_transport(transport_fill));
+    body["level"] = json!("write");
+    body["address"] = json!("tcpGFwWCDexampleTunnelAddress");
+    let request = serde_json::from_value::<NewPeerBody>(body).expect("a peer body");
+    peers::add_peer(
+        &console.data_dir.join("peers"),
+        &peers::NewPeer {
+            label: request.label,
+            signing_key: request.signing_key,
+            transport_key: request.transport_key,
+            endpoint: request.endpoint,
+            address: request.address,
+            level: request.level.expect("a level"),
+        },
+    )
+    .expect("the peer is registered")
+    .fingerprint
+}
+
+/// What a measurement of this peer stored, without a socket: `identity-mismatch` is one rung of a
+/// ladder, and the rung that matters here is the fingerprint that answered.
+async fn pretend_measured(
+    console: &AppState,
+    fingerprint: &str,
+    state: federation_states::PeerState,
+    seen: Option<&str>,
+) {
+    console.measurements.lock().await.insert(
+        fingerprint.to_string(),
+        Measurement {
+            state,
+            version: Some("0.0.0-test".to_string()),
+            seen_fingerprint: seen.map(str::to_string),
+            measured_at: measured_at_now(),
+        },
+    );
+}
+
+/// A peer in `identity-mismatch` with a fingerprint recorded that answered instead of the
+/// registered one: the pair the accept route has to check the supplied key against.
+///
+/// The fingerprint that answered is derived from the rotation's own new key by default, because
+/// that is the only key a caller can legitimately supply -- the answered machine holds it. A test
+/// that needs the two to disagree calls the same fixture with a different key.
+async fn mismatched_peer(console: &AppState, signing_key: &str, answered: &str) -> (String, String) {
+    let registered = registered_peer(console, signing_key, 'd');
+    let answered = peers::fingerprint(answered).expect("fingerprint");
+    pretend_measured(console, &registered, federation_states::PeerState::IdentityMismatch, Some(&answered))
+        .await;
+    (registered, answered)
+}
+
+fn accept_key_body(signing_key: &str) -> Value {
+    json!({ "signingKey": signing_key })
+}
+
+fn accept_key_path(fingerprint: &str) -> String {
+    format!("/api/federation/peers/{fingerprint}/accept-key")
+}
+
+/// Accepting a rotation renames the directory and keeps everything that is not the key.
+#[tokio::test]
+async fn accepting_a_rotated_key_renames_the_directory_and_keeps_the_rest() {
+    let console = test_state();
+    let router = local_router(console.clone());
+    let new_key = peer_signing('e');
+    let new_fingerprint = peers::fingerprint(&new_key).expect("fingerprint");
+    let old_key = peer_signing('b');
+    let (old_fingerprint, answered) = mismatched_peer(&console, &old_key, &new_key).await;
+    let transport = peer_transport('d');
+
+    let (status, body) = call(
+        &router,
+        post_json(&accept_key_path(&old_fingerprint), Some(CONSOLE_ORIGIN), accept_key_body(&new_key)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "the rotation was accepted: {body}");
+
+    let peer: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(peer["fingerprint"], new_fingerprint.as_str(), "{body}");
+    assert_eq!(peer["label"], "portatil", "the label is a fact about the peer, not its key: {body}");
+    assert_eq!(peer["level"], "write", "the grant survives the rename: {body}");
+    assert_eq!(peer["tunnel_route"], true, "the address survives the rename: {body}");
+    assert_eq!(peer["last_seen"], Value::Null, "{body}");
+    // The measurement belongs to the key that was just replaced, so the honest answer is the one
+    // the list gives a peer nobody asked about. Reporting `identity-mismatch` here would show the
+    // operator the failure they just fixed.
+    assert_eq!(peer["state"], Value::Null, "a stale state must not be reported: {body}");
+    assert_eq!(peer["measured_at"], Value::Null, "{body}");
+    assert_eq!(peer["seen_fingerprint"], Value::Null, "{body}");
+    assert_eq!(peer["reason"], KEY_ACCEPTED_REASON, "{body}");
+
+    // The directory is the identity: the old name is gone, the new one is the fingerprint of the
+    // key it holds, and the record inside is the same record with a different key.
+    let old_dir = console.data_dir.join("peers").join(&old_fingerprint);
+    let new_dir = console.data_dir.join("peers").join(&new_fingerprint);
+    assert!(!old_dir.exists(), "the directory named by the old key must be gone");
+    assert!(new_dir.is_dir(), "the directory named by the new key must exist");
+    assert_eq!(
+        std::fs::read_to_string(new_dir.join(federation_auth::SIGNING_KEY_FILE)).expect("signing key"),
+        new_key,
+        "the new key is what the directory now holds"
+    );
+    assert_eq!(
+        std::fs::read_to_string(new_dir.join("transport.key")).expect("transport key"),
+        transport,
+        "how to reach the peer is not a fact about its signing key"
+    );
+    assert_eq!(peer_directories(&console).len(), 1, "one peer, renamed: {:?}", peer_directories(&console));
+    assert_ne!(
+        answered, old_fingerprint,
+        "the fixture must not pass by coincidence: the answered key is a different key"
+    );
+
+    let listed = peers::list_peers(&console.data_dir.join("peers")).expect("the registry loads");
+    assert_eq!(listed.len(), 1, "{body}");
+    assert_eq!(listed[0].fingerprint, new_fingerprint, "{body}");
+    assert_eq!(listed[0].meta.label, "portatil", "{body}");
+    assert_eq!(listed[0].meta.level, "write", "{body}");
+    assert_eq!(
+        listed[0].meta.address.as_deref(),
+        Some("tcpGFwWCDexampleTunnelAddress"),
+        "the tunnel address survives the rename"
+    );
+    assert_eq!(listed[0].meta.endpoint.as_deref(), Some("http://127.0.0.1:43724"), "{body}");
+
+    // The cached measurement was about the old key. Kept, the next list would report
+    // `identity-mismatch` about a peer that is already fixed and the button would be pressed twice.
+    assert!(
+        console.measurements.lock().await.get(&old_fingerprint).is_none(),
+        "the measurement of the replaced key must be dropped"
+    );
+    let (status, body) = call(&router, get("/api/federation/peers", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let report: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(report["peers"][0]["fingerprint"], new_fingerprint.as_str(), "{body}");
+    assert_ne!(
+        report["peers"][0]["state"], "identity-mismatch",
+        "the list reports the failure the rotation just fixed: {body}"
+    );
+    remove_console_scratch(&console).await;
+}
+
+/// A key that hashes to neither name is refused, and says which two fingerprints disagree.
+///
+/// `identity-mismatch` carries the fingerprint that answered but not the key that produced it, so
+/// the caller supplies the key and this checks it. Accepting an uncorrelated key would replace one
+/// identity with another, which is worse than leaving the peer broken.
+#[tokio::test]
+async fn a_key_that_does_not_hash_to_the_seen_fingerprint_is_refused_naming_both() {
+    let console = test_state();
+    let router = local_router(console.clone());
+    let (old_fingerprint, answered) = mismatched_peer(&console, &peer_signing('b'), &peer_signing('e')).await;
+    let uncorrelated = peer_signing('f');
+    let uncorrelated_fingerprint = peers::fingerprint(&uncorrelated).expect("fingerprint");
+
+    let (status, body) = call(
+        &router,
+        post_json(&accept_key_path(&old_fingerprint), Some(CONSOLE_ORIGIN), accept_key_body(&uncorrelated)),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "an uncorrelated key: {body}");
+    // The exact refusal, both fingerprints and the field: a message that named one of the two would
+    // leave the operator unable to tell which side to look at.
+    assert_eq!(
+        body,
+        format!(
+            r#"{{"error":"signingKey: this key's fingerprint is {uncorrelated_fingerprint}, but the peer answered as {answered}; accepting it would replace one identity with another"}}"#
+        ),
+        "the refusal must name both fingerprints and the field"
+    );
+
+    // Nothing was destroyed to find that out (S2): the old peer is still a peer, unchanged, and
+    // no directory was written under the rejected key.
+    let old_dir = console.data_dir.join("peers").join(&old_fingerprint);
+    assert!(old_dir.is_dir(), "the old peer must still be there");
+    assert!(
+        !console.data_dir.join("peers").join(&uncorrelated_fingerprint).exists(),
+        "a refused key must not be registered"
+    );
+    let listed = peers::list_peers(&console.data_dir.join("peers")).expect("the registry loads");
+    assert_eq!(listed.len(), 1, "{body}");
+    assert_eq!(listed[0].fingerprint, old_fingerprint, "{body}");
+    assert_eq!(listed[0].meta.label, "portatil", "{body}");
+    assert_eq!(listed[0].meta.level, "write", "{body}");
+    assert_eq!(peer_directories(&console), vec![old_fingerprint.clone()], "{body}");
+
+    // And the cache still says what it said: a refusal is not a measurement.
+    let measurements = console.measurements.lock().await;
+    let stored = measurements.get(&old_fingerprint).expect("the measurement of the old peer");
+    assert_eq!(stored.state, federation_states::PeerState::IdentityMismatch, "{body}");
+    assert_eq!(stored.seen_fingerprint.as_deref(), Some(answered.as_str()), "{body}");
+    drop(measurements);
+    remove_console_scratch(&console).await;
+}
+
+/// A rotation is only accepted where the mismatch proves the key changed.
+///
+/// Not a general "replace the key" control: one available on any peer is one used by mistake the
+/// day somebody rotates on purpose, and it would let a caller overwrite a healthy identity.
+#[tokio::test]
+async fn a_peer_that_is_not_in_identity_mismatch_is_refused() {
+    let console = test_state();
+    let router = local_router(console.clone());
+    let signing_key = peer_signing('b');
+    let registered = registered_peer(&console, &signing_key, 'd');
+    let new_key = peer_signing('e');
+
+    // Measured and healthy: the fingerprint that answered is the registered one, so there is no
+    // rotation to accept and nothing that proves the key changed.
+    pretend_measured(&console, &registered, federation_states::PeerState::Ready, Some(&registered)).await;
+    let (status, body) = call(
+        &router,
+        post_json(&accept_key_path(&registered), Some(CONSOLE_ORIGIN), accept_key_body(&new_key)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "a ready peer: {body}");
+    // The state is the `code` the console already branches on, beside the sentence that says what
+    // is refused. Both, because a code alone reads as a puzzle and a sentence alone is a second
+    // vocabulary for a fact the codes already name.
+    assert_eq!(
+        body,
+        format!(
+            r#"{{"error":"peer {registered} is in ready, not identity-mismatch; a rotation is only accepted where the mismatch proves the key changed","state":"ready"}}"#
+        ),
+        "the 409 names the state as its code and says what was refused"
+    );
+
+    // Nobody asked: `state: null` is not `identity-mismatch` either, and a 422 could not name the
+    // second fingerprint by definition -- nothing measured one.
+    console.measurements.lock().await.remove(&registered);
+    let (status, body) = call(
+        &router,
+        post_json(&accept_key_path(&registered), Some(CONSOLE_ORIGIN), accept_key_body(&new_key)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "an unmeasured peer: {body}");
+    let refusal: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(refusal["state"], UNMEASURED_CODE, "{body}");
+
+    // A mismatch whose measurement carries no fingerprint is still not a rotation: a 422 that
+    // cannot name the second fingerprint cannot explain itself.
+    pretend_measured(&console, &registered, federation_states::PeerState::IdentityMismatch, None).await;
+    let (status, body) = call(
+        &router,
+        post_json(&accept_key_path(&registered), Some(CONSOLE_ORIGIN), accept_key_body(&new_key)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "a mismatch with nothing to compare against: {body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).expect("json")["state"],
+        "identity-mismatch",
+        "{body}"
+    );
+
+    // Whatever the answer was, it was not a write: the peer kept its key, its fields and its name.
+    assert_eq!(peer_directories(&console), vec![registered.clone()], "{body}");
+    let listed = peers::list_peers(&console.data_dir.join("peers")).expect("the registry loads");
+    assert_eq!(listed.len(), 1, "{body}");
+    assert_eq!(listed[0].fingerprint, registered, "{body}");
+    assert_eq!(listed[0].signing_key, signing_key, "{body}");
+    remove_console_scratch(&console).await;
+}
+
+/// A malformed key is refused by naming the field, and writes nothing.
+#[tokio::test]
+async fn a_malformed_rotated_key_is_refused_by_naming_the_field() {
+    let console = test_state();
+    let router = local_router(console.clone());
+    let (old_fingerprint, _) = mismatched_peer(&console, &peer_signing('b'), &peer_signing('e')).await;
+    let short = peer_signing('e').chars().take(63).collect::<String>();
+    let uppercase = peer_signing('e').to_uppercase();
+
+    for malformed in [short, uppercase, peer_transport('e')] {
+        let (status, body) = call(
+            &router,
+            post_json(&accept_key_path(&old_fingerprint), Some(CONSOLE_ORIGIN), accept_key_body(&malformed)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{malformed:?}: {body}");
+        assert!(body.contains("signingKey"), "the refusal names the field: {body}");
+        assert_eq!(peer_directories(&console), vec![old_fingerprint.clone()], "{body}");
+    }
+    remove_console_scratch(&console).await;
+}
+
+/// A peer nobody registered is a 404, whatever its state would have been.
+#[tokio::test]
+async fn accepting_a_key_for_an_unknown_peer_is_a_404() {
+    let console = test_state();
+    let router = local_router(console.clone());
+    let absent = "a".repeat(64);
+
+    let (status, body) = call(
+        &router,
+        post_json(&accept_key_path(&absent), Some(CONSOLE_ORIGIN), accept_key_body(&peer_signing('e'))),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(body.contains(&absent), "the 404 names the fingerprint: {body}");
+    assert!(peer_directories(&console).is_empty(), "{body}");
+
+    // A tail that is not a fingerprint is refused by its shape before the registry is read: a 404
+    // would say the request was well formed and the peer is missing, which is a different claim.
+    let (mismatched, _) = mismatched_peer(&console, &peer_signing('b'), &peer_signing('e')).await;
+    let uppercase = format!("/api/federation/peers/{}/accept-key", mismatched.to_ascii_uppercase());
+    let short = "/api/federation/peers/abc/accept-key".to_string();
+    let traversal = "/api/federation/peers/../../etc/accept-key".to_string();
+    for path in [uppercase, short, traversal] {
+        let (status, body) = call(
+            &router,
+            post_json(&path, Some(CONSOLE_ORIGIN), accept_key_body(&peer_signing('e'))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path} is not a fingerprint: {body}");
+        assert!(
+            !body.contains("registered") && !body.contains("identity-mismatch"),
+            "{path} was looked up instead of refused by its shape: {body}"
+        );
+    }
+    assert_eq!(peer_directories(&console), vec![mismatched.clone()], "a refused tail changed the registry");
+    remove_console_scratch(&console).await;
+}
+
+/// A rotation that cannot be written leaves the old peer working.
+///
+/// The order is the safety: the new directory is staged, written and read back as a peer before the
+/// old one is touched. A read-only peers directory makes the write fail, and the registry must
+/// still list the peer it listed before -- same name, same fields, same key.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_rotation_leaves_the_old_peer_intact() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let console = test_state();
+    let router = local_router(console.clone());
+    let old_key = peer_signing('b');
+    let new_key = peer_signing('e');
+    let (old_fingerprint, _) = mismatched_peer(&console, &old_key, &new_key).await;
+    let new_fingerprint = peers::fingerprint(&new_key).expect("fingerprint");
+    let peers_dir = console.data_dir.join("peers");
+
+    std::fs::set_permissions(&peers_dir, std::fs::Permissions::from_mode(0o555))
+        .expect("a read-only peers directory");
+    // The mode bits are the cause; running as root ignores them, and then nothing here fails. Said
+    // out loud rather than passed silently, because a green test that staged nothing proves nothing.
+    let probe = peers_dir.join(".writable-probe");
+    if std::fs::write(&probe, b"x").is_ok() {
+        let _ = std::fs::remove_file(&probe);
+        std::fs::set_permissions(&peers_dir, std::fs::Permissions::from_mode(0o755)).expect("restore");
+        eprintln!("skipped: this process may write a read-only directory, so the write cannot be failed");
+        remove_console_scratch(&console).await;
+        return;
+    }
+
+    let (status, body) = call(
+        &router,
+        post_json(&accept_key_path(&old_fingerprint), Some(CONSOLE_ORIGIN), accept_key_body(&new_key)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "a write that failed: {body}");
+    assert!(
+        !body.contains("accepted"),
+        "a failed rotation must not read as one: {body}"
+    );
+
+    let listed = peers::list_peers(&peers_dir).expect("the registry still loads");
+    assert_eq!(listed.len(), 1, "the old peer is still the only peer: {body}");
+    assert_eq!(listed[0].fingerprint, old_fingerprint, "{body}");
+    assert_eq!(listed[0].signing_key, old_key, "the old key must still be in place: {body}");
+    assert_eq!(listed[0].meta.label, "portatil", "{body}");
+    assert_eq!(listed[0].meta.level, "write", "{body}");
+    assert_eq!(
+        listed[0].meta.address.as_deref(),
+        Some("tcpGFwWCDexampleTunnelAddress"),
+        "{body}"
+    );
+    assert_eq!(
+        listed[0].meta.endpoint.as_deref(),
+        Some("http://127.0.0.1:43724"),
+        "{body}"
+    );
+    assert!(peer_directories(&console).is_empty() || peer_directories(&console) == vec![old_fingerprint.clone()]);
+    assert!(
+        !peers_dir.join(&new_fingerprint).exists(),
+        "a failed write must not leave a peer under the new name"
+    );
+    assert!(
+        peer_directories(&console).iter().all(|name| !name.starts_with('.')),
+        "a failed write must not leave staging behind: {:?}",
+        peer_directories(&console)
+    );
+
+    std::fs::set_permissions(&peers_dir, std::fs::Permissions::from_mode(0o755)).expect("restore");
+    remove_console_scratch(&console).await;
+}
+
+/// The new directory is named by the new key, which is the whole of S1: the fingerprint is the
+/// name, verified against the key rather than supplied by the caller.
+#[tokio::test]
+async fn the_new_directory_is_named_by_the_new_key() {
+    let console = test_state();
+    let router = local_router(console.clone());
+    let new_key = peer_signing('c');
+    let (old_fingerprint, _) = mismatched_peer(&console, &peer_signing('b'), &new_key).await;
+
+    let (status, body) = call(
+        &router,
+        post_json(&accept_key_path(&old_fingerprint), Some(CONSOLE_ORIGIN), accept_key_body(&new_key)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let expected = peers::fingerprint(&new_key).expect("fingerprint");
+    assert_eq!(
+        peer_directories(&console),
+        vec![expected.clone()],
+        "the only directory left must be named by the fingerprint of the key it holds"
+    );
+    let stored = std::fs::read_to_string(
+        console.data_dir.join("peers").join(&expected).join(federation_auth::SIGNING_KEY_FILE),
+    )
+    .expect("the signing key on disk");
+    assert_eq!(
+        peers::fingerprint(&stored).expect("fingerprint"),
+        expected,
+        "the name must be derived from the key, not from the caller"
+    );
+    // `list_peers` refuses a directory whose name is not its key's fingerprint, so a registry that
+    // loads is the check and not a second copy of it.
+    assert_eq!(peers::list_peers(&console.data_dir.join("peers")).expect("the registry loads").len(), 1);
+    remove_console_scratch(&console).await;
+}
+
 // ---- two real processes ------------------------------------------------------------
 //
 // Everything above runs two routers in one process. That proves the protocol, not the

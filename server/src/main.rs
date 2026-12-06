@@ -1061,6 +1061,20 @@ const NO_IDENTITY_REASON: &str = "this daemon has no federation identity";
 /// Why a peer has no state yet: nobody asked. It is not `offline`.
 const NOT_MEASURED_REASON: &str = "not measured yet";
 
+/// The code a peer without a measurement is refused under when its key would be rotated.
+///
+/// The console already groups `state: null` as `unmeasured`, and a refusal that named no state at
+/// all would leave the operator to open the row and work it out.
+const UNMEASURED_CODE_FOR_ROTATION: &str = "unmeasured";
+
+/// Why an accepted rotation answers `state: null` instead of the state it had a moment ago.
+///
+/// The measurement was of the key that was just replaced, so it says nothing about the peer that
+/// now holds a different one. Reporting `identity-mismatch` beside a peer whose identity was just
+/// accepted would show the operator the failure they had fixed.
+const KEY_ACCEPTED_REASON: &str =
+    "a new signing key was accepted; measure the peer again to see whether it answers as itself now";
+
 /// One measurement of one peer, kept so a list can be drawn without asking again.
 #[derive(Clone, Debug)]
 struct Measurement {
@@ -1460,6 +1474,187 @@ async fn api_federation_remove_peer(
     }
 }
 
+/// The body of `POST /api/federation/peers/{fingerprint}/accept-key`.
+///
+/// One field, and deliberately no fingerprint: `identity-mismatch` says only that the reply did not
+/// match expectation, so the caller supplies the key and the handler checks its hash against the
+/// fingerprint that answered. A caller who could name the peer would be choosing which identity to
+/// overwrite.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AcceptKeyBody {
+    #[serde(default)]
+    signing_key: String,
+}
+
+/// Why a peer's key may not be replaced now, as one refusal. `state` is the code and never a
+/// sentence: the console branches on codes elsewhere, and a sentence here would be a second
+/// vocabulary for the same fact.
+fn rotation_refused(
+    status: axum::http::StatusCode,
+    code: &str,
+    message: String,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    (status, axum::Json(serde_json::json!({ "error": message, "state": code }))).into_response()
+}
+
+/// Accept a rotated signing key from the console, next to the other federation console routes.
+///
+/// The remedy `identity-mismatch` never had. A peer that regenerates its signing key is that state
+/// by definition -- something answered and it is not who we registered -- and the only remedy used
+/// to be remove-and-re-add, which loses the label, the level and the address.
+///
+/// The route is a thin wrapper over `peers::rotate_signing_key`, which owns the order: stage, write,
+/// verify, rename, and only then remove. What lives here is the part only the daemon knows: which
+/// measurement put this peer in `identity-mismatch`, and what that measurement saw. That value is
+/// never taken from the caller, and the state is read before the write, not after.
+async fn api_federation_accept_key(
+    state: AppState,
+    fingerprint: &str,
+    payload: axum::body::Bytes,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    // The tail is taken whole -- one pattern per path in axum's matcher -- so the caller here has
+    // already taken the suffix off. A tail that is not a fingerprint is refused by its shape before
+    // the registry is read, exactly as `/measure` and `DELETE` are.
+    if !is_fingerprint(fingerprint) {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "a fingerprint is 64 lowercase hex characters, followed by /accept-key" })),
+        )
+            .into_response();
+    }
+    let fingerprint = fingerprint.to_string();
+
+    // A body that is not this shape names the field it could not read, rather than becoming an
+    // extractor rejection the caller can do nothing with.
+    let body = match serde_json::from_slice::<AcceptKeyBody>(&payload) {
+        Ok(body) => body,
+        Err(error) => {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({ "error": format!("signingKey: {error}") })),
+            )
+                .into_response();
+        }
+    };
+
+    // The key is validated against the route's field before the registry is read, so a malformed
+    // key is a 400 naming `signingKey` and not a state complaint about a request that never got as
+    // far as the state. This is the writer's own validator, not a second set of rules: a key this
+    // accepts is a key `add_peer` accepts.
+    if let Err(error) = peers::validate_new_signing_key(&body.signing_key) {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": error.to_string() })),
+        )
+            .into_response();
+    }
+
+    let registry = match peers::list_peers(&state.data_dir.join("peers")) {
+        Ok(registry) => registry,
+        Err(error) => return peer_registry_unreadable(&error),
+    };
+    if !registry.iter().any(|peer| peer.fingerprint == fingerprint) {
+        return (
+            axum::http::StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({ "error": format!("no peer with fingerprint {fingerprint} is registered") })),
+        )
+            .into_response();
+    }
+
+    // Read once and held: the check and the `seen_fingerprint` handed to the rotation must be the
+    // same measurement. Re-reading would let the pair change between the two, which is exactly the
+    // window in which a 422 would compare against the wrong value.
+    let measurement = state.measurements.lock().await.get(&fingerprint).cloned();
+    let (measured_state, seen) = match measurement.as_ref().map(|measurement| {
+        (measurement.state, measurement.seen_fingerprint.clone())
+    }) {
+        Some((federation_states::PeerState::IdentityMismatch, Some(seen))) => ("identity-mismatch", seen),
+        // A mismatch whose measurement carries no fingerprint is still not a rotation: a 422 that
+        // cannot name the second fingerprint cannot explain itself, so the state is the answer.
+        Some((state, _)) => (state.code(), String::new()),
+        None => (UNMEASURED_CODE_FOR_ROTATION, String::new()),
+    };
+    if measured_state != "identity-mismatch" || seen.is_empty() {
+        return rotation_refused(
+            axum::http::StatusCode::CONFLICT,
+            measured_state,
+            format!(
+                "peer {fingerprint} is in {measured_state}, not identity-mismatch; a rotation is only \
+                 accepted where the mismatch proves the key changed"
+            ),
+        );
+    }
+
+    let peers_dir = state.data_dir.join("peers");
+    let expected = seen.clone();
+    let key = body.signing_key.clone();
+    let target = fingerprint.clone();
+    let rotated = match tokio::task::spawn_blocking(move || {
+        peers::rotate_signing_key(&peers_dir, &target, &key, &expected)
+    })
+    .await
+    {
+        Ok(rotated) => rotated,
+        Err(error) => {
+            eprintln!("gentle-companion-server: accepting a rotated key did not finish ({error})");
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({ "error": "accepting the rotated key did not complete" })),
+            )
+                .into_response();
+        }
+    };
+
+    let peer = match rotated {
+        Ok(peer) => peer,
+        Err(error @ peers::RotateError::Invalid { .. }) => {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({ "error": error.to_string() })),
+            )
+                .into_response();
+        }
+        Err(error @ peers::RotateError::FingerprintMismatch { .. }) => {
+            return (
+                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                axum::Json(serde_json::json!({ "error": error.to_string() })),
+            )
+                .into_response();
+        }
+        Err(error @ peers::RotateError::Absent { .. }) => {
+            return (
+                axum::http::StatusCode::NOT_FOUND,
+                axum::Json(serde_json::json!({ "error": error.to_string() })),
+            )
+                .into_response();
+        }
+        Err(error @ (peers::RotateError::Registry(_) | peers::RotateError::Write(_))) => {
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({ "error": error.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    // The measurement was of the key that was just replaced, and it is filed under the fingerprint
+    // of that key. Kept, the next list would report `identity-mismatch` about a peer that is already
+    // fixed and the operator would press the button twice. Unmeasured is the honest answer:
+    // `state: null` and a reason, and the console already has a measure button. The new name is
+    // cleared too, so a peer that once held this key cannot inherit a fact about that life.
+    {
+        let mut measurements = state.measurements.lock().await;
+        measurements.remove(&fingerprint);
+        measurements.remove(&peer.fingerprint);
+    }
+
+    axum::Json(peer_report(&peer, None, KEY_ACCEPTED_REASON)).into_response()
+}
+
 /// This daemon's own identity, for the settings panel.
 ///
 /// The console cannot sign a federated request, and what the panel needs is who this machine
@@ -1507,8 +1702,16 @@ async fn api_federation_identity(
 async fn api_federation_measure(
     axum::extract::State(state): axum::extract::State<AppState>,
     axum::extract::Path(tail): axum::extract::Path<String>,
+    body: axum::body::Bytes,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
+
+    // One route pattern per path in axum's matcher, so every POST tail arrives here and the suffix
+    // decides. `accept-key` is a write and reads a body; a measure reads none and never looks at
+    // what was sent.
+    if let Some(fingerprint) = tail.strip_suffix("/accept-key") {
+        return api_federation_accept_key(state, fingerprint, body).await;
+    }
 
     let Some(fingerprint) = measured_fingerprint(&tail) else {
         // Before any lookup: a 404 would tell a caller the request was well formed and the
@@ -1676,7 +1879,8 @@ fn local_router(state: AppState) -> Router {
         // spelling the router would otherwise refuse at match time with a 405 that names
         // nothing. Taken whole it reaches the handler and is refused by its shape. Delete
         // shares the pattern because a single-segment route cannot coexist with a catch-all
-        // in axum's matcher; its handler accepts a whole tail only when it is a fingerprint.
+        // in axum's matcher; its handler accepts a whole tail only when it is a fingerprint,
+        // and so does `accept-key`.
         .route("/api/federation/peers/{*tail}", post(api_federation_measure).delete(api_federation_remove_peer))
         .route("/api/shutdown", post(shutdown_daemon))
         .route("/ws/browser", get(browser_ws))
