@@ -38,6 +38,51 @@ pub(crate) use CONSOLE_ORIGIN as LOCAL_ORIGIN;
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+/// Serialises every test that touches the process environment, and restores on drop.
+///
+/// `std::env::set_var` is unsafe in Rust 2024 because the environment belongs to the whole
+/// process: `cargo test` runs tests on several threads, so a test that sets a variable while
+/// another reads it makes the second answer for the first. The window is the test's duration,
+/// and nothing bounds it.
+///
+/// The guard exists because restoration has to survive a panic. A test that fails is doing its
+/// job; leaving the environment poisoned turns one failure into several, and the extra ones
+/// point at whatever ran next.
+///
+/// Ten lines, no dependency, and it covers every `set_var` in this file rather than the one
+/// that happened to be noticed.
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) struct EnvGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl EnvGuard {
+    /// Takes the lock and remembers every listed variable's current value.
+    pub(crate) fn lock(names: &[&'static str]) -> Self {
+        // A poisoned lock means another test panicked while holding it. The environment is
+        // still restored by that test's Drop, so the guard is usable; ignoring the poison
+        // keeps one failure from cascading into every later test in the file.
+        let lock = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = names.iter().map(|name| (*name, std::env::var_os(name))).collect();
+        Self { _lock: lock, previous }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (name, value) in &self.previous {
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
+}
+
 fn scratch(label: &str) -> PathBuf {
     std::env::temp_dir().join(format!("pi-companion-test-{label}-{}", Uuid::new_v4().simple()))
 }
@@ -865,9 +910,9 @@ fn write_activity_transcript(agent_home: &std::path::Path, cwd: &str, session_id
     path
 }
 
-fn activity_test_state(agent_home: &std::path::Path) -> AppState {
+fn activity_test_state(sessions_home: &std::path::Path) -> AppState {
     let mut state = test_state();
-    state.agent_home = agent_home.to_path_buf();
+    state.sessions_home = sessions_home.to_path_buf();
     state
 }
 
@@ -898,6 +943,44 @@ async fn a_restarted_daemon_refills_a_session_from_its_transcript() {
     assert_eq!(page["messages"][0]["payload"]["text"], "entry-0");
     assert_eq!(page["hasMore"], false, "a transcript shorter than one page is correct, not an incomplete page");
     cleanup_activity_test(&state, agent_home);
+}
+
+#[tokio::test]
+async fn a_session_missing_from_the_configured_home_is_not_sought_in_the_default_one() {
+    let configured_home = scratch("configured-agent-home");
+    let default_home = scratch("default-agent-home");
+    std::fs::create_dir_all(configured_home.join("sessions")).unwrap();
+
+    // Point the process's own environment at the default home for the duration of this test.
+    // Without this, a refill that ignored the state's home and called `config::sessions_home()`
+    // would land in *this machine's* agent home, which holds neither transcript -- and the test
+    // would pass for a reason that has nothing to do with the rule it names. With it, the
+    // global points at the home that does hold the transcript, so any path that consults the
+    // global finds it and the assertion fails.
+    let _env = EnvGuard::lock(&["GENTLE_PI_AGENT_HOME"]);
+    unsafe { std::env::set_var("GENTLE_PI_AGENT_HOME", &default_home) };
+
+    let resolved_home = config::resolve_sessions_home(Some(configured_home.clone()), None, default_home.clone());
+    assert_eq!(resolved_home, configured_home);
+    let state = activity_test_state(&resolved_home);
+    let session_a = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let session_b = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    write_activity_transcript(&configured_home, "/work/project", session_a, 1);
+    write_activity_transcript(&default_home, "/work/project", session_b, 1);
+    add_activity_test_session(&state, session_b).await;
+
+    let (status, body) = call(&local_router(state.clone()), get(&format!("/api/sessions/{session_b}/activity"), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let page: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        page["messages"],
+        json!([]),
+        "a session missing from the configured agent home must answer empty, not be sought in the default home"
+    );
+    assert_eq!(page["hasMore"], false);
+    cleanup_activity_test(&state, configured_home);
+    let _ = std::fs::remove_dir_all(default_home);
+    // Restored by `_env` on drop, so a failing assertion cannot leave the variable set.
 }
 
 #[tokio::test]
@@ -1155,6 +1238,46 @@ fn settings_validate_mime_patterns() {
 }
 
 #[test]
+fn the_state_directory_does_not_move_when_sessions_are_found_elsewhere() {
+    let home = scratch("state-home-isolation");
+    let gentle = home.join(".gentle-shell").join("agent");
+    let pi = home.join(".pi").join("agent");
+    std::fs::create_dir_all(gentle.join("sessions")).unwrap();
+    std::fs::create_dir_all(pi.join("sessions")).unwrap();
+
+    let explicit_home = home.join("custom-agent");
+    let sessions_home = config::resolve_sessions_home(Some(explicit_home.clone()), None, home.clone());
+    assert_eq!(sessions_home, explicit_home, "the configured transcript home may differ from state home");
+    let state_dir = config::resolve_data_dir(
+        None,
+        config::resolve_agent_home(None, None, home.clone()),
+    );
+    assert_eq!(state_dir, home.join(".pi/agent/pi-companion"));
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+fn an_explicit_variable_wins_over_the_default_home() {
+    let home = scratch("explicit-sessions-home");
+    let gentle = home.join(".gentle-shell").join("agent");
+    let pi = home.join(".pi").join("agent");
+    let explicit = home.join("custom-agent");
+    std::fs::create_dir_all(gentle.join("sessions")).unwrap();
+    std::fs::create_dir_all(pi.join("sessions")).unwrap();
+
+    assert_eq!(
+        config::resolve_sessions_home(Some(explicit.clone()), None, home.clone()),
+        explicit
+    );
+    let pi_override = home.join("pi-override");
+    assert_eq!(
+        config::resolve_sessions_home(None, Some(pi_override.clone()), home.clone()),
+        pi_override
+    );
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
 fn companion_data_dir_follows_gentle_shell_agent_home_precedence() {
     let gentle = PathBuf::from("/home/user/.gentle-ai/agent");
     let pi_dir = PathBuf::from("/opt/pi/agent");
@@ -1238,6 +1361,7 @@ async fn remote_bind_addr_prefers_explicit_device_addr_and_lan_public_url() {
     let state = test_state();
 
     // An explicit device address always wins over the public URL.
+    let _env = EnvGuard::lock(&["PI_COMPANION_DEVICE_ADDR"]);
     unsafe { std::env::set_var("PI_COMPANION_DEVICE_ADDR", "192.168.2.20:43722"); }
     assert_eq!(remote_bind_addr(&state).await, "192.168.2.20:43722", "explicit device address wins");
 
@@ -1297,6 +1421,7 @@ async fn tailcat_tunnel_serves_the_device_surface_on_loopback() {
     state.settings.write().await.tailcat_enabled = true;
     let port = free_test_port().await;
     // A non-loopback primary bind, as remote_bind_addr produces for an IP public_url.
+    let _env = EnvGuard::lock(&["PI_COMPANION_DEVICE_ADDR"]);
     unsafe { std::env::set_var("PI_COMPANION_DEVICE_ADDR", format!("192.168.1.10:{port}")); }
     start_tunnel_listener(&state).await;
     unsafe { std::env::remove_var("PI_COMPANION_DEVICE_ADDR"); }
@@ -1377,6 +1502,7 @@ async fn tunnel_listener_skips_a_taken_loopback_port_instead_of_failing() {
     state.settings.write().await.tailcat_enabled = true;
     let port = free_test_port().await;
     let occupied = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    let _env = EnvGuard::lock(&["PI_COMPANION_DEVICE_ADDR"]);
     unsafe { std::env::set_var("PI_COMPANION_DEVICE_ADDR", format!("192.168.1.10:{port}")); }
     start_tunnel_listener(&state).await;
     unsafe { std::env::remove_var("PI_COMPANION_DEVICE_ADDR"); }

@@ -267,7 +267,7 @@ struct AppState {
     shutdown_tx: broadcast::Sender<()>,
     temp_root: PathBuf,
     data_dir: PathBuf,
-    agent_home: PathBuf,
+    sessions_home: PathBuf,
     /// Nonces already accepted on the federation surface. One per process, on purpose:
     /// a cache built per request would accept every replay, since each nonce would be
     /// new to it. The anti-replay only exists because this lives as long as the daemon.
@@ -299,6 +299,7 @@ impl AppState {
         let (shutdown_tx, _) = broadcast::channel(2);
         // A daemon without an identity cannot federate, but sessions and pairing must not
         // die for it: the federation surface answers 503 and the rest keeps working.
+        let sessions_home = config::sessions_home();
         let identity = match federation_identity::Identity::load_or_create(&data_dir) {
             Ok(identity) => Some(Arc::new(identity)),
             Err(error) => {
@@ -335,7 +336,7 @@ impl AppState {
             shutdown_tx,
             temp_root,
             data_dir,
-            agent_home: config::agent_home(),
+            sessions_home,
             replay: Arc::new(federation_auth::ReplayCache::new()),
             identity,
             federation_listening: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -603,10 +604,8 @@ async fn main() {
         remote_addr(),
         federation_addr()
     );
-    // Where the state lives, because two inherited variables decide it
-    // (`GENTLE_PI_AGENT_HOME`, `PI_CODING_AGENT_DIR`). A daemon started from a shell that
-    // sets one for another purpose writes its sessions elsewhere, reports nothing, and the
-    // symptom is "I lost my sessions".
+    // The state directory remains anchored to the historical agent home; sessions use
+    // the same configured/default agent home, independently.
     eprintln!("gentle-companion-server: state under {}", state.data_dir.display());
 
     // Small, latency-sensitive frames (questions, answers, deltas): disable Nagle.
@@ -2305,7 +2304,7 @@ async fn refill_activity_from_transcript(state: &AppState, session_id: &str) {
     if state.activity.read().await.has_log(session_id) || attempted.contains(session_id) { return; }
     let session = state.sessions.read().await.get(session_id).map(|session| session.snapshot.clone());
     let Some(cwd) = session.as_ref().and_then(|snapshot| snapshot.get("cwd")).and_then(Value::as_str) else { return };
-    let directory = state.agent_home.join("sessions").join(encoded_session_cwd(cwd));
+    let directory = state.sessions_home.join("sessions").join(encoded_session_cwd(cwd));
     let Ok(mut entries) = fs::read_dir(directory).await else { return };
     let mut newest = None;
     while let Ok(Some(entry)) = entries.next_entry().await {
