@@ -382,7 +382,7 @@
                   {/if}
                 </p>
                 <p class="level">
-                  <span class="level-label subtle">{t('federation.level')}</span>
+                  <span class="level-label subtle" title={t('federation.level.inverse')}>{t('federation.level')}</span>
                   {#if peer.level === null}
                     <span class="level-none">{t('federation.level.none')}</span>
                   {:else}
