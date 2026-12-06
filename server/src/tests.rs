@@ -905,6 +905,16 @@ async fn a_session_missing_from_the_configured_home_is_not_sought_in_the_default
     let configured_home = scratch("configured-agent-home");
     let default_home = scratch("default-agent-home");
     std::fs::create_dir_all(configured_home.join("sessions")).unwrap();
+
+    // Point the process's own environment at the default home for the duration of this test.
+    // Without this, a refill that ignored the state's home and called `config::sessions_home()`
+    // would land in *this machine's* agent home, which holds neither transcript -- and the test
+    // would pass for a reason that has nothing to do with the rule it names. With it, the
+    // global points at the home that does hold the transcript, so any path that consults the
+    // global finds it and the assertion fails.
+    let previous = std::env::var_os("GENTLE_PI_AGENT_HOME");
+    unsafe { std::env::set_var("GENTLE_PI_AGENT_HOME", &default_home) };
+
     let resolved_home = config::resolve_sessions_home(Some(configured_home.clone()), None, default_home.clone());
     assert_eq!(resolved_home, configured_home);
     let state = activity_test_state(&resolved_home);
@@ -914,19 +924,21 @@ async fn a_session_missing_from_the_configured_home_is_not_sought_in_the_default
     write_activity_transcript(&default_home, "/work/project", session_b, 1);
     add_activity_test_session(&state, session_b).await;
 
-    let (status, body) = call(&local_router(state.clone()), get(&format!("/api/sessions/{session_b}/activity?limit=50"), None, None)).await;
+    let (status, body) = call(&local_router(state.clone()), get(&format!("/api/sessions/{session_b}/activity"), None, None)).await;
     assert_eq!(status, StatusCode::OK);
     let page: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(page["messages"], json!([]), "a missing transcript in the configured agent home must not expose another home's session");
+    assert_eq!(
+        page["messages"],
+        json!([]),
+        "a session missing from the configured agent home must answer empty, not be sought in the default home"
+    );
     assert_eq!(page["hasMore"], false);
-    // LIMIT, written down because two attempts to break this test did not make it fail:
-    // it passes `resolved_home` into the state, so it proves the refill honours the home it is
-    // given -- not that the resolver cannot reach a second home. The resolver is already a pure
-    // function with its own cases above; what is not covered is the wiring between the two, and
-    // a break there survives because `config::sessions_home()` reads this machine's environment
-    // during the test. A test that controlled that environment would close it.
     cleanup_activity_test(&state, configured_home);
     let _ = std::fs::remove_dir_all(default_home);
+    match previous {
+        Some(value) => unsafe { std::env::set_var("GENTLE_PI_AGENT_HOME", value) },
+        None => unsafe { std::env::remove_var("GENTLE_PI_AGENT_HOME") },
+    }
 }
 
 #[tokio::test]
