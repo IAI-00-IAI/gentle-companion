@@ -381,6 +381,19 @@
                     <span class="state-word">{t('federation.state.unrecognised', { code: peer.state })}</span>
                   {/if}
                 </p>
+                <!-- A fact about the record, not a verdict on the peer: whether the tunnel
+                     is a route at all. Plain text in the same subtle/mono convention as the
+                     rest of the row -- no colour and no icon, because colour here belongs to
+                     the level and an icon would read as health (spec S5). It sits beside the
+                     state instead of inside it: a peer can be unmeasured AND have an address,
+                     or have neither, and one word cannot answer both questions. -->
+                <p class="route subtle">
+                  {#if peer.tunnel_route}
+                    {t('federation.route.tunnel')}
+                  {:else}
+                    {t('federation.route.direct')}
+                  {/if}
+                </p>
                 <p class="level">
                   <span class="level-label subtle" title={t('federation.level.inverse')}>{t('federation.level')}</span>
                   {#if peer.level === null}
@@ -684,6 +697,14 @@
 
   .state-word {
     font-weight: 600;
+  }
+
+  /* The tunnel fact is a remark about the record, so it borrows the muted text size the
+     rest of the row's small print uses. It is deliberately NOT part of `.state`: folding it
+     in would make one word answer both "did anyone measure?" and "is there a tunnel?". */
+  .route {
+    margin: 0;
+    font-size: 0.78rem;
   }
 
   .level {
