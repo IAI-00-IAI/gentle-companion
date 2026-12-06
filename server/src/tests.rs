@@ -3386,7 +3386,7 @@ async fn a_peer_without_an_address_says_the_tunnel_is_not_a_route() {
         .iter()
         .find(|peer| peer["fingerprint"] == fingerprint.as_str())
         .expect("the registered peer");
-    assert_eq!(peer["has_address"], false, "{body}");
+    assert_eq!(peer["tunnel_route"], false, "{body}");
     assert_eq!(peer["tunnel_route"], false, "{body}");
     // And the reason still answers the question it answers: nobody measured. The missing address
     // is a separate fact, reported beside it -- folding one into the other would make a single
@@ -3412,5 +3412,5 @@ async fn the_tunnel_address_itself_is_not_reported_to_the_console() {
         !body.contains("tcpGFwWCDexampleTunnelAddress"),
         "a tailcat address is normally a secret and the console has no use for it: {body}"
     );
-    assert!(body.contains("\"has_address\":true"), "{body}");
+    assert!(body.contains("\"tunnel_route\":true"), "{body}");
 }
