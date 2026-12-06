@@ -1,4 +1,5 @@
 import { reduceBridgeMessage, replayActivity, type ActivityEntry } from './activity.ts';
+import { mergeActivityById } from './activity-merge.ts';
 import { sortSessions } from './format.ts';
 import { retainUsageSnapshots, type UsageSnapshot } from './usage.ts';
 import { toasts } from './toast.svelte.ts';
@@ -339,9 +340,17 @@ class Companion {
         seq: number; messages: unknown[]; hasMore?: boolean; oldestSeq?: number | null;
       }>('/api/sessions/' + encodeURIComponent(sessionId) + '/activity?limit=' + Companion.ACTIVITY_PAGE);
       if (!log || !Array.isArray(log.messages)) return;
-      this.activityOlder.set(sessionId, log.hasMore === true);
-      let entries = replayActivity(log.messages);
-      let seq = Number(log.seq) || 0;
+      const fresh = replayActivity(log.messages);
+      // Only a non-empty answer is evidence about history. An empty one can mean the
+      // daemon restarted and its in-memory store forgot the session, not that the
+      // session began here, so it must not clear the "older available" flag either.
+      if (fresh.length > 0) this.activityOlder.set(sessionId, log.hasMore === true);
+      // Never take away what is already rendered: a refetch adds. See activity-merge.ts.
+      let entries = mergeActivityById(this.activity[sessionId] ?? [], fresh);
+      // Likewise the sequence: an empty answer reports seq 0 because the daemon is new,
+      // and adopting that would make live messages from its fresh counter look newer
+      // than they are.
+      let seq = fresh.length > 0 ? Number(log.seq) || 0 : this.activitySeq.get(sessionId) ?? 0;
       for (const message of this.activityBuffer.get(sessionId) ?? []) {
         if (typeof message.seq === 'number' && message.seq <= seq) continue;
         entries = reduceBridgeMessage(entries, message);

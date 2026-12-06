@@ -17,7 +17,8 @@ mod tls;
 mod tests;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+
     path::{Path as FsPath, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -42,7 +43,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::{
     fs,
-    io::AsyncWriteExt,
+    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
     sync::{broadcast, mpsc, Mutex, RwLock},
 };
 use tower_http::trace::TraceLayer;
@@ -232,6 +233,7 @@ struct AppState {
     files: Arc<RwLock<HashMap<String, Vec<TempFile>>>>,
     /// Recent feed per session so reconnecting browsers can catch up.
     activity: Arc<RwLock<activity::ActivityStore>>,
+    activity_refill_attempted: Arc<Mutex<HashSet<String>>>,
     usage: Arc<Mutex<usage::Store>>,
     /// Expiring tokens for proxied localhost servers (see bridge.rs).
     bridge: Arc<Mutex<bridge::Registry>>,
@@ -265,6 +267,7 @@ struct AppState {
     shutdown_tx: broadcast::Sender<()>,
     temp_root: PathBuf,
     data_dir: PathBuf,
+    agent_home: PathBuf,
     /// Nonces already accepted on the federation surface. One per process, on purpose:
     /// a cache built per request would accept every replay, since each nonce would be
     /// new to it. The anti-replay only exists because this lives as long as the daemon.
@@ -310,6 +313,7 @@ impl AppState {
             sessions: Arc::new(RwLock::new(HashMap::new())),
             files: Arc::new(RwLock::new(HashMap::new())),
             activity: Arc::new(RwLock::new(activity::ActivityStore::default())),
+            activity_refill_attempted: Arc::new(Mutex::new(HashSet::new())),
             usage: Arc::new(Mutex::new(usage::Store::default())),
             bridge: Arc::new(Mutex::new(bridge::Registry::default())),
             bridge_client: bridge::new_client(),
@@ -331,6 +335,7 @@ impl AppState {
             shutdown_tx,
             temp_root,
             data_dir,
+            agent_home: config::agent_home(),
             replay: Arc::new(federation_auth::ReplayCache::new()),
             identity,
             federation_listening: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -2241,7 +2246,78 @@ async fn session_activity(
         return Err((StatusCode::NOT_FOUND, "Session not found.".into()));
     }
     let (since, before, limit) = query.bounds()?;
+    refill_activity_from_transcript(&state, &session_id).await;
     Ok(Json(state.activity.read().await.page(&session_id, since, before, limit)))
+}
+
+const TRANSCRIPT_TAIL_RECORDS: usize = 100;
+const MAX_TRANSCRIPT_LINE_BYTES: u64 = 1024 * 1024;
+
+/// Encode an absolute cwd like the Pi agent's session-directory naming convention.
+fn encoded_session_cwd(cwd: &str) -> String {
+    format!("--{}--", cwd.trim_matches('/').replace('/', "-"))
+}
+
+async fn read_last_transcript_page(path: &FsPath) -> Vec<Value> {
+    let Ok(mut file) = fs::File::open(path).await else { return Vec::new() };
+    let Ok(length) = file.metadata().await.map(|metadata| metadata.len()) else { return Vec::new() };
+    let mut position = length;
+    let mut pending = Vec::new();
+    let mut lines = Vec::with_capacity(TRANSCRIPT_TAIL_RECORDS);
+    while position > 0 && lines.len() < TRANSCRIPT_TAIL_RECORDS {
+        let start = position.saturating_sub(8192);
+        let amount = (position - start) as usize;
+        if file.seek(std::io::SeekFrom::Start(start)).await.is_err() { return Vec::new() }
+        let mut chunk = vec![0; amount];
+        if file.read_exact(&mut chunk).await.is_err() { return Vec::new() }
+        position = start;
+        for byte in chunk.into_iter().rev() {
+            if byte == b'\n' {
+                if !pending.is_empty() {
+                    pending.reverse();
+                    lines.push(std::mem::take(&mut pending));
+                    if lines.len() == TRANSCRIPT_TAIL_RECORDS { break; }
+                }
+            } else {
+                pending.push(byte);
+                if pending.len() as u64 > MAX_TRANSCRIPT_LINE_BYTES { return Vec::new() }
+            }
+        }
+    }
+    if position == 0 && !pending.is_empty() && lines.len() < TRANSCRIPT_TAIL_RECORDS {
+        pending.reverse();
+        lines.push(pending);
+    }
+    lines.reverse();
+    lines.into_iter().filter_map(|line| serde_json::from_slice::<Value>(&line).ok()).collect()
+}
+
+async fn refill_activity_from_transcript(state: &AppState, session_id: &str) {
+    // Serialize the one-time read through completion so concurrent GETs cannot race and
+    // return an empty page while the first request is still loading the transcript.
+    let mut attempted = state.activity_refill_attempted.lock().await;
+    if state.activity.read().await.has_log(session_id) || !attempted.insert(session_id.to_string()) { return; }
+    let session = state.sessions.read().await.get(session_id).map(|session| session.snapshot.clone());
+    let Some(cwd) = session.as_ref().and_then(|snapshot| snapshot.get("cwd")).and_then(Value::as_str) else { return };
+    let directory = state.agent_home.join("sessions").join(encoded_session_cwd(cwd));
+    let Ok(mut entries) = fs::read_dir(directory).await else { return };
+    let mut newest = None;
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("jsonl")
+            || path.file_stem().and_then(|stem| stem.to_str()).is_none_or(|stem| !stem.ends_with(&format!("_{session_id}"))) { continue; }
+        let modified = entry.metadata().await.ok().and_then(|metadata| metadata.modified().ok());
+        if newest.as_ref().is_none_or(|(time, _): &(Option<SystemTime>, PathBuf)| modified > *time) {
+            newest = Some((modified, path));
+        }
+    }
+    let Some((_, path)) = newest else { return };
+    let records = read_last_transcript_page(&path).await;
+    let messages = records.iter().flat_map(activity::transcript_entries).collect::<Vec<_>>();
+    let mut store = state.activity.write().await;
+    if !store.has_log(session_id) {
+        store.refill(session_id, messages);
+    }
 }
 
 async fn session_activity_remote(
@@ -2254,6 +2330,7 @@ async fn session_activity_remote(
     authorize_device(&state, bearer_token(&headers)?).await?;
     let (since, before, limit) = query.bounds()?;
     require_remote_session(&state, &session_id).await?;
+    refill_activity_from_transcript(&state, &session_id).await;
     Ok(Json(state.activity.read().await.page(&session_id, since, before, limit)))
 }
 

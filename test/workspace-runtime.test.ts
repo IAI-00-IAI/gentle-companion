@@ -16,6 +16,7 @@ const toast = dataModule(runeModule('../ui/src/lib/toast.svelte.ts'));
 const source = runeModule('../ui/src/lib/companion.svelte.ts', '\nexport { Companion };')
   .replaceAll("'./connection.ts'", JSON.stringify(new URL('../ui/src/lib/connection.ts', import.meta.url).href))
   .replaceAll("'./activity.ts'", JSON.stringify(new URL('../ui/src/lib/activity.ts', import.meta.url).href))
+  .replaceAll("'./activity-merge.ts'", JSON.stringify(new URL('../ui/src/lib/activity-merge.ts', import.meta.url).href))
   .replaceAll("'./format.ts'", JSON.stringify(new URL('../ui/src/lib/format.ts', import.meta.url).href))
   .replaceAll("'./usage.ts'", JSON.stringify(new URL('../ui/src/lib/usage.ts', import.meta.url).href))
   .replaceAll("'./workspace-connection.ts'", JSON.stringify(new URL('../ui/src/lib/workspace-connection.ts', import.meta.url).href))

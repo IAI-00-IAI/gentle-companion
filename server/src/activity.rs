@@ -220,6 +220,22 @@ impl ActivityStore {
         })
     }
 
+    /// Install transcript entries only while this session has no in-memory log yet.
+    pub fn refill(&mut self, session_id: &str, messages: impl IntoIterator<Item = Value>) {
+        if self.logs.contains_key(session_id) {
+            return;
+        }
+        let mut log = ActivityLog::default();
+        for message in messages {
+            log.record(message);
+        }
+        self.logs.insert(session_id.to_string(), log);
+    }
+
+    pub fn has_log(&self, session_id: &str) -> bool {
+        self.logs.contains_key(session_id)
+    }
+
     pub fn remove(&mut self, session_id: &str) {
         self.logs.remove(session_id);
     }
@@ -227,6 +243,73 @@ impl ActivityStore {
     pub fn mentions(&self, session_id: &str, needle: &str, kind: MentionKind) -> bool {
         self.logs.get(session_id).is_some_and(|log| log.mentions(needle, kind))
     }
+}
+
+/// Convert one Pi transcript record into the existing bridge-event vocabulary consumed by
+/// `ui/src/lib/activity.ts`. Metadata (including compaction and context edits) deliberately
+/// does not become a feed row: the client renders user-visible messages and tool activity,
+/// not agent bookkeeping or summaries that could misrepresent what was said at the time.
+pub fn transcript_entries(record: &Value) -> Vec<Value> {
+    let timestamp = record.get("timestamp").and_then(Value::as_str)
+        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+        .map(|value| value.timestamp_millis() as u64);
+    let mut entries = Vec::new();
+    match record.get("type").and_then(Value::as_str) {
+        Some("message") => {
+            let message = &record["message"];
+            let role = message.get("role").and_then(Value::as_str).unwrap_or_default();
+            let blocks = message.get("content").and_then(Value::as_array);
+            match role {
+                "user" => {
+                    let text = blocks.into_iter().flatten().filter(|block| block["type"] == "text")
+                        .filter_map(|block| block.get("text").and_then(Value::as_str))
+                        .collect::<Vec<_>>().join("\n");
+                    if !text.is_empty() {
+                        entries.push(json!({"type":"event","event":"user.message","payload":{"title":"You","text":text}}));
+                    }
+                }
+                "assistant" => {
+                    for block in blocks.into_iter().flatten() {
+                        match block.get("type").and_then(Value::as_str) {
+                            Some("text") => if let Some(text) = block.get("text").and_then(Value::as_str).filter(|text| !text.is_empty()) {
+                                entries.push(json!({"type":"event","event":"assistant.delta","payload":{"kind":"text","delta":text}}));
+                            },
+                            Some("thinking") => if let Some(text) = block.get("thinking").and_then(Value::as_str).filter(|text| !text.is_empty()) {
+                                entries.push(json!({"type":"event","event":"assistant.delta","payload":{"kind":"thinking","delta":text}}));
+                            },
+                            Some("toolCall") => {
+                                entries.push(json!({"type":"event","event":"tool.start","payload":{
+                                    "toolCallId":block.get("id"),"toolName":block.get("name"),"input":block.get("arguments"),"args":block.get("arguments").map(Value::to_string).unwrap_or_default()
+                                }}));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                "toolResult" => {
+                    let text = blocks.into_iter().flatten().filter(|block| block["type"] == "text")
+                        .filter_map(|block| block.get("text").and_then(Value::as_str))
+                        .collect::<Vec<_>>().join("\n");
+                    entries.push(json!({"type":"event","event":"tool.end","payload":{
+                        "toolCallId":message.get("toolCallId"),"toolName":message.get("toolName"),"result":text,"isError":message.get("isError").and_then(Value::as_bool).unwrap_or(false)
+                    }}));
+                }
+                _ => {}
+            }
+        }
+        Some("custom_message") if record.get("display").and_then(Value::as_bool) == Some(true) => {
+            if let Some(text) = record.get("content").and_then(Value::as_str).filter(|text| !text.is_empty()) {
+                entries.push(json!({"type":"event","event":"assistant.delta","payload":{"kind":"text","delta":text}}));
+            }
+        }
+        _ => {}
+    }
+    if let Some(at) = timestamp {
+        for entry in &mut entries {
+            entry["at"] = json!(at);
+        }
+    }
+    entries
 }
 
 /// Whether a bridge message belongs in the activity feed (vs. diffs, file results, …).
@@ -322,6 +405,46 @@ mod tests {
             log.record(json!({"type":"event","event":"agent.start","payload":{}}));
         }
         assert_eq!(log.snapshot()["messages"].as_array().unwrap().len(), MAX_MESSAGES);
+    }
+
+    #[test]
+    fn transcript_records_map_only_renderable_content_to_activity_events() {
+        let user = json!({
+            "type":"message","timestamp":"2026-01-01T00:00:00.000Z",
+            "message":{"role":"user","content":[{"type":"text","text":"hello"}]}
+        });
+        let entries = transcript_entries(&user);
+        assert_eq!(entries, vec![json!({"type":"event","event":"user.message","payload":{"title":"You","text":"hello"},"at":1767225600000_u64})]);
+
+        let assistant = json!({
+            "type":"message","message":{"role":"assistant","content":[
+                {"type":"thinking","thinking":"hmm"},
+                {"type":"text","text":"answer"},
+                {"type":"toolCall","id":"call-1","name":"bash","arguments":{"command":"pwd"}}
+            ]}
+        });
+        let entries = transcript_entries(&assistant);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0]["event"], "assistant.delta");
+        assert_eq!(entries[0]["payload"]["kind"], "thinking");
+        assert_eq!(entries[1]["payload"]["delta"], "answer");
+        assert_eq!(entries[2]["event"], "tool.start");
+        assert_eq!(entries[2]["payload"]["toolCallId"], "call-1");
+
+        let result = json!({"type":"message","message":{"role":"toolResult","toolCallId":"call-1","toolName":"bash","content":[{"type":"text","text":"done"}]}});
+        let entries = transcript_entries(&result);
+        assert_eq!(entries[0]["event"], "tool.end");
+        assert_eq!(entries[0]["payload"]["result"], "done");
+
+        // The client renderer reduces the normalized user/tool/assistant events only; it has
+        // no custom-record state transition. `custom` is therefore ignored, not painted, and
+        // compaction/context edits never rewrite the visible history into a summary.
+        for kind in ["model_change", "thinking_level_change", "session", "session_info", "compaction", "context_edit", "custom"] {
+            assert!(transcript_entries(&json!({"type":kind,"id":"metadata"})).is_empty(), "{kind} is metadata, not activity");
+        }
+        assert!(transcript_entries(&json!({"type":"future_record","id":"unknown"})).is_empty(), "unknown record types are skipped without failing the transcript");
+        assert!(transcript_entries(&json!({"type":"custom_message","display":false,"content":"hidden"})).is_empty());
+        assert_eq!(transcript_entries(&json!({"type":"custom_message","display":true,"content":"visible"}))[0]["payload"]["delta"], "visible");
     }
 
     #[test]

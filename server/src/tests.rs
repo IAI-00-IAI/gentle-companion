@@ -845,6 +845,172 @@ async fn heartbeat_control_frames_do_not_end_a_bridge_session() {
     assert_eq!(command["command"]["text"], "still working");
 }
 
+fn write_activity_transcript(agent_home: &std::path::Path, cwd: &str, session_id: &str, message_count: usize) -> PathBuf {
+    let cwd_encoded = format!("--{}--", cwd.trim_matches('/').replace('/', "-"));
+    let dir = agent_home.join("sessions").join(cwd_encoded);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("2026-01-01T00-00-00-000Z_{session_id}.jsonl"));
+    let mut lines = vec![json!({
+        "type": "session", "version": 3, "id": session_id, "timestamp": "2026-01-01T00:00:00.000Z", "cwd": cwd
+    })];
+    for index in 0..message_count {
+        lines.push(json!({
+            "type": "message",
+            "id": format!("m{index}"),
+            "timestamp": format!("2026-01-01T00:{:02}:00.000Z", (index / 60) % 60),
+            "message": { "role": "user", "content": [{ "type": "text", "text": format!("entry-{index}") }] }
+        }));
+    }
+    std::fs::write(&path, lines.into_iter().map(|line| line.to_string()).collect::<Vec<_>>().join("\n") + "\n").unwrap();
+    path
+}
+
+fn activity_test_state(agent_home: &std::path::Path) -> AppState {
+    let mut state = test_state();
+    state.agent_home = agent_home.to_path_buf();
+    state
+}
+
+async fn add_activity_test_session(state: &AppState, id: &str) {
+    add_session(state, id, false).await;
+    state.sessions.write().await.get_mut(id).unwrap().snapshot["cwd"] = json!("/work/project");
+}
+
+fn cleanup_activity_test(state: &AppState, agent_home: PathBuf) {
+    let _ = std::fs::remove_dir_all(agent_home);
+    let _ = std::fs::remove_dir_all(&state.temp_root);
+    let _ = std::fs::remove_dir_all(&state.data_dir);
+}
+
+#[tokio::test]
+async fn a_restarted_daemon_refills_a_session_from_its_transcript() {
+    let agent_home = scratch("activity-transcript");
+    let state = activity_test_state(&agent_home);
+    let session_id = "11111111-1111-4111-8111-111111111111";
+    write_activity_transcript(&agent_home, "/work/project", session_id, 1);
+    add_activity_test_session(&state, session_id).await;
+
+    let (status, body) = call(&local_router(state.clone()), get(&format!("/api/sessions/{session_id}/activity?limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let page: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(page["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(page["messages"][0]["event"], "user.message");
+    assert_eq!(page["messages"][0]["payload"]["text"], "entry-0");
+    assert_eq!(page["hasMore"], false, "a transcript shorter than one page is correct, not an incomplete page");
+    cleanup_activity_test(&state, agent_home);
+}
+
+#[tokio::test]
+async fn the_refill_is_paginated() {
+    let agent_home = scratch("activity-pages");
+    let state = activity_test_state(&agent_home);
+    let session_id = "22222222-2222-4222-8222-222222222222";
+    write_activity_transcript(&agent_home, "/work/project", session_id, 100);
+    add_activity_test_session(&state, session_id).await;
+    let router = local_router(state.clone());
+
+    let (status, body) = call(&router, get(&format!("/api/sessions/{session_id}/activity?limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let latest: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(latest["messages"].as_array().unwrap().len(), 50);
+    assert_eq!(latest["messages"][0]["seq"], 51);
+    assert_eq!(latest["messages"][49]["seq"], 100);
+    assert_eq!(latest["hasMore"], true);
+
+    let (status, body) = call(&router, get(&format!("/api/sessions/{session_id}/activity?before=51&limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let earlier: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(earlier["messages"].as_array().unwrap().len(), 50);
+    assert_eq!(earlier["messages"][0]["seq"], 1);
+    assert_eq!(earlier["messages"][49]["seq"], 50);
+    assert_eq!(earlier["hasMore"], false);
+    cleanup_activity_test(&state, agent_home);
+}
+
+#[tokio::test]
+async fn the_refill_happens_once() {
+    let agent_home = scratch("activity-once");
+    let state = activity_test_state(&agent_home);
+    let session_id = "33333333-3333-4333-8333-333333333333";
+    let transcript = write_activity_transcript(&agent_home, "/work/project", session_id, 100);
+    add_activity_test_session(&state, session_id).await;
+    let router = local_router(state.clone());
+
+    let (status, body) = call(&router, get(&format!("/api/sessions/{session_id}/activity?limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["messages"].as_array().unwrap().len(), 50);
+    std::fs::remove_file(transcript).unwrap();
+
+    let (status, body) = call(&router, get(&format!("/api/sessions/{session_id}/activity?before=51&limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let earlier: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(earlier["messages"].as_array().unwrap().len(), 50);
+    assert_eq!(earlier["messages"][0]["payload"]["text"], "entry-0");
+    cleanup_activity_test(&state, agent_home);
+}
+
+#[tokio::test]
+async fn a_new_session_still_reads_after_another_was_refilled() {
+    let agent_home = scratch("activity-per-session");
+    let state = activity_test_state(&agent_home);
+    let first_id = "44444444-4444-4444-8444-444444444444";
+    let second_id = "55555555-5555-4555-8555-555555555555";
+    write_activity_transcript(&agent_home, "/work/project", first_id, 1);
+    write_activity_transcript(&agent_home, "/work/project", second_id, 1);
+    add_activity_test_session(&state, first_id).await;
+    add_activity_test_session(&state, second_id).await;
+    let router = local_router(state.clone());
+
+    for session_id in [first_id, second_id] {
+        let (status, body) = call(&router, get(&format!("/api/sessions/{session_id}/activity?limit=50"), None, None)).await;
+        assert_eq!(status, StatusCode::OK);
+        let page: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(page["messages"].as_array().unwrap().len(), 1, "session {session_id} must restore independently");
+    }
+    cleanup_activity_test(&state, agent_home);
+}
+
+#[tokio::test]
+async fn the_common_transcript_record_path_uses_ids_and_message_payloads() {
+    let agent_home = scratch("activity-common-records");
+    let state = activity_test_state(&agent_home);
+    let session_id = "77777777-7777-4777-8777-777777777777";
+    let transcript = write_activity_transcript(&agent_home, "/work/project", session_id, 2);
+    let mut lines = std::fs::read_to_string(&transcript).unwrap().lines().map(str::to_string).collect::<Vec<_>>();
+    let mut record: Value = serde_json::from_str(&lines[1]).unwrap();
+    record["id"] = json!("record-with-id");
+    record["message"]["role"] = json!("assistant");
+    record["message"]["content"] = json!([{"type":"text","text":"assistant reply"}]);
+    lines[1] = record.to_string();
+    std::fs::write(&transcript, lines.join("\n") + "\n").unwrap();
+    add_activity_test_session(&state, session_id).await;
+
+    let (status, body) = call(&local_router(state.clone()), get(&format!("/api/sessions/{session_id}/activity?limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let page: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(page["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(page["messages"][0]["event"], "assistant.delta");
+    assert_eq!(page["messages"][0]["payload"]["delta"], "assistant reply");
+    assert_eq!(page["messages"][1]["payload"]["text"], "entry-1");
+    assert_eq!(page["hasMore"], false);
+    cleanup_activity_test(&state, agent_home);
+}
+
+#[tokio::test]
+async fn a_session_without_a_transcript_still_answers() {
+    let agent_home = scratch("activity-no-transcript");
+    let state = activity_test_state(&agent_home);
+    let session_id = "66666666-6666-4666-8666-666666666666";
+    add_session(&state, session_id, false).await;
+
+    let (status, body) = call(&local_router(state.clone()), get(&format!("/api/sessions/{session_id}/activity?limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let page: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(page["messages"], json!([]));
+    assert_eq!(page["hasMore"], false);
+    cleanup_activity_test(&state, agent_home);
+}
+
 #[tokio::test]
 async fn paired_device_recovers_working_session_and_questions_after_daemon_restart() {
     let state = test_state();

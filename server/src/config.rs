@@ -212,7 +212,7 @@ pub struct Persisted {
 /// The base agent home under which companion state lives. Gentle-shell sets
 /// `GENTLE_PI_AGENT_HOME` (and `PI_CODING_AGENT_DIR`) to its agent home; plain Pi
 /// defaults to `~/.pi/agent`.
-fn agent_home() -> PathBuf {
+pub(crate) fn agent_home() -> PathBuf {
     resolve_agent_home(
         std::env::var_os("GENTLE_PI_AGENT_HOME").map(PathBuf::from),
         std::env::var_os("PI_CODING_AGENT_DIR").map(PathBuf::from),
