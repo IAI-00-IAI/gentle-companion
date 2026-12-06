@@ -3870,3 +3870,43 @@ async fn the_tunnel_address_itself_is_not_reported_to_the_console() {
     );
     assert!(body.contains("\"tunnel_route\":true"), "{body}");
 }
+
+/// The refusal and the report must agree about who answered.
+///
+/// A 422 that names a fingerprint the peer list does not report is worse than no refusal: the
+/// operator compares the two, finds they disagree, and cannot tell which one to believe. The test
+/// above pins the message; this one pins the agreement, because two places computing the same value
+/// is exactly how they drift.
+#[tokio::test]
+async fn the_refusal_and_the_report_name_the_same_answered_fingerprint() {
+    let console = test_state();
+    let (old_fingerprint, answered) = mismatched_peer(&console, &peer_signing('b'), &peer_signing('c')).await;
+
+    // What the console shows about this peer.
+    let (status, list_body) = call(&local_router(console.clone()), get("/api/federation/peers", None, None)).await;
+    assert_eq!(status, StatusCode::OK, "{list_body}");
+    let listed: Value = serde_json::from_str(&list_body).expect("json");
+    let row = listed["peers"]
+        .as_array()
+        .expect("peers")
+        .iter()
+        .find(|peer| peer["fingerprint"] == old_fingerprint.as_str())
+        .expect("the peer");
+    let reported = row["seen_fingerprint"].as_str().expect("a reported fingerprint").to_string();
+    assert_eq!(row["state"], "identity-mismatch", "{list_body}");
+
+    // What the refusal says, refused with a key that is not the reported one.
+    let (status, body) = call(
+        &local_router(console.clone()),
+        post_json(&accept_key_path(&old_fingerprint), Some(CONSOLE_ORIGIN), accept_key_body(&peer_signing('a'))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "an uncorrelated key: {body}");
+
+    // The same value, from both places.
+    assert_eq!(
+        reported, answered,
+        "the report must show the fingerprint the refusal reasons about: {list_body}"
+    );
+    assert!(body.contains(&reported), "the refusal must name {reported}: {body}");
+}
