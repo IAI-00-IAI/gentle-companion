@@ -145,6 +145,25 @@ export function isNeverMeasured(peer: Peer): boolean {
 }
 
 /**
+ * Whether a rotated signing key can be offered for this peer at all (spec S4, S5).
+ *
+ * Two conditions, and both are the daemon's, not a preference of this screen:
+ *
+ * - `identity-mismatch` only. Accepting a rotation is not a general "replace the key"
+ *   control: a control available on every peer is one used by mistake the day somebody
+ *   rotates on purpose (spec S4).
+ * - and only when the mismatch named the key that answered. Without `seen_fingerprint`
+ *   there is nothing to hash the supplied key against, so `accept-key` answers 409; the
+ *   screen must not invite a request that cannot succeed (spec S3).
+ *
+ * Kept here, beside the grouping rules, so the row and the dialog consult one expression
+ * instead of restating a state comparison in two places.
+ */
+export function canAcceptKey(peer: Peer): boolean {
+  return peer.state === 'identity-mismatch' && peer.seen_fingerprint !== null;
+}
+
+/**
  * i18n key for a known state, or `null` for anything else -- including `state: null`,
  * where the caller shows the backend's `reason` instead of a word for a state that was
  * never assigned. An unknown code renders raw; naming it here would invent a seventh

@@ -10,6 +10,7 @@
   import { errorMessage } from '#lib/toast.svelte.ts';
   import { t, langStore } from '#lib/i18n.svelte.ts';
   import {
+    canAcceptKey,
     isNeverMeasured,
     measuredAtMs,
     peersIn,
@@ -77,6 +78,32 @@
   const visible = $derived(peersIn(peers, active));
   const activeLabel = $derived(t(COUNTER_LABELS[active]));
 
+  // The third request a row can make, in the same per-row shape as `measuring` and
+  // `removing`: keyed by fingerprint, so a rotation in flight marks its own row and every
+  // other row stays usable (spec S4).
+  let accepting = $state<Record<string, boolean>>({});
+
+  // The row whose confirmation is open, or `null`. One dialog serves whichever row asked:
+  // the confirmation names ONE peer, and two of them on screen would be two identities to
+  // compare by eye. The peer is held as the snapshot the operator pressed, so the dialog
+  // keeps naming what the row showed when the question was asked (spec S5).
+  let acceptPeer = $state<Peer | null>(null);
+  /** The pasted signing key. Secret in practice, so it is cleared whenever the dialog closes. */
+  let acceptSigningKey = $state('');
+  /** The daemon's refusal, exactly as it arrived. Never reworded (spec S5). */
+  let acceptRefusal = $state<{ status: number; message: string } | null>(null);
+  /**
+   * True when the refusal named `signingKey` -- a 422 does -- so the input it points at is
+   * marked. Only the pointer is taken from the sentence: the sentence keeps its two
+   * fingerprints, which are the part the reader needs.
+   */
+  let acceptKeyInvalid = $state(false);
+  /** The `<dialog>` and the heading focus lands on, same conventions as the peer form. */
+  let acceptDialog = $state<HTMLDialogElement | null>(null);
+  let acceptHeading = $state<HTMLHeadingElement | null>(null);
+  /** Element focused before the dialog opened; focus returns there when it closes. */
+  let acceptReturnTo: HTMLElement | null = null;
+
   async function load() {
     loading = true;
     error = '';
@@ -91,6 +118,7 @@
       removing = {};
       confirming = {};
       refusals = {};
+      accepting = {};
     } catch (cause) {
       error = errorMessage(cause);
       throw cause;
@@ -116,6 +144,11 @@
   /** True while this row is asking for confirmation before deleting anything. */
   function isConfirming(fingerprint: string): boolean {
     return confirming[fingerprint] === true;
+  }
+
+  /** True while this row's acceptance request is in flight; every other row stays usable. */
+  function isAccepting(fingerprint: string): boolean {
+    return accepting[fingerprint] === true;
   }
 
   /** This row's refusal, or `null` when its last request was not refused. */
@@ -232,6 +265,97 @@
     }
   }
 
+  /**
+   * Open the confirmation for one row.
+   *
+   * Guarded on `canAcceptKey`, not on the button being visible: the state lives in the
+   * daemon and can move between a render and a press, and opening a dialog that offers a
+   * request the daemon will refuse is the mistake this guard exists to avoid (spec S3, S4).
+   */
+  function askAcceptKey(peer: Peer, trigger: HTMLElement | null) {
+    if (!canAcceptKey(peer)) return;
+    acceptReturnTo = trigger;
+    acceptPeer = peer;
+    acceptSigningKey = '';
+    acceptRefusal = null;
+    acceptKeyInvalid = false;
+  }
+
+  /** The list heading, so success has somewhere to send focus that still exists. */
+  let listHeading = $state<HTMLHeadingElement | null>(null);
+
+  /**
+   * Close the dialog without accepting anything.
+   *
+   * The key is cleared on the way out, on every path: it is a secret, and a dialog reopened
+   * on the next row must not start from what was pasted for the previous one. Focus goes
+   * back to the row's button, because a programmatic `close()` is not guaranteed to restore
+   * it (the same reason the peer form does this in `handleDialogClose`). When the button is
+   * gone -- which is exactly what a 200 causes, since the row stops being `identity-mismatch`
+   * and loses the control -- focus falls back to the list heading rather than to the document
+   * body, so the keyboard continues from the list that just changed.
+   */
+  function closeAcceptKey() {
+    const target = acceptReturnTo;
+    acceptReturnTo = null;
+    acceptPeer = null;
+    acceptSigningKey = '';
+    acceptRefusal = null;
+    acceptKeyInvalid = false;
+    if (target !== null && target.isConnected) target.focus();
+    else listHeading?.focus();
+  }
+
+  /**
+   * Send the new signing key for the peer whose dialog is open.
+   *
+   * The route answers with that one peer object, in the same shape as an element of
+   * `peers[]`, so a success replaces the row wholesale -- `state`, `reason`, `hint`,
+   * `measured_at` and both fingerprints move together. That is the whole point: the daemon
+   * deletes the old measurement on purpose (it described the key that was just replaced),
+   * so it answers `state: null` and a reason, the counters see one fewer peer in "action"
+   * and one more in "unmeasured", and the active filter follows both, all from this one
+   * assignment because they are `$derived` from `peers`. Keeping the old measurement here
+   * would leave the row claiming `identity-mismatch` about a peer that is already fixed, and
+   * the operator would press the button twice.
+   *
+   * A refusal changes nothing about the row: it is added beside the dialog, verbatim. The
+   * 422 sentence starts with `signingKey: `, so the input is marked -- the two fingerprints
+   * inside that sentence are the useful part and are shown untouched.
+   */
+  async function submitAcceptKey() {
+    const peer = acceptPeer;
+    if (peer === null || isAccepting(peer.fingerprint)) return;
+    const fingerprint = peer.fingerprint;
+    accepting[fingerprint] = true;
+    acceptRefusal = null;
+    acceptKeyInvalid = false;
+    try {
+      const accepted = await companion.request<Peer>(
+        '/api/federation/peers/' + encodeURIComponent(fingerprint) + '/accept-key',
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ signingKey: acceptSigningKey })
+        }
+      );
+      peers = peers.map((current) => (current.fingerprint === fingerprint ? accepted : current));
+      closeAcceptKey();
+    } catch (cause) {
+      const message = backendText(errorMessage(cause));
+      const status = cause instanceof ApiError ? cause.status : 0;
+      // The dialog can outlive the row it named: the refusal says which peer it is about,
+      // and closing on top of an unanswered question would throw away the only text the
+      // daemon gave. So the snapshot is kept and only its message is shown.
+      acceptRefusal = { status, message };
+      // The daemon names the field it refused, and only that pointer is taken from the
+      // sentence; the sentence itself is never edited (spec S5).
+      acceptKeyInvalid = status === 422 || message.startsWith('signingKey: ');
+    } finally {
+      delete accepting[fingerprint];
+    }
+  }
+
   // The level is the only field this page colours, and it says how much a peer may do,
   // not how healthy it is. An unrecognised code is shown raw instead of renamed into a
   // level this console does not know.
@@ -241,6 +365,25 @@
     if (level === 'write') return t('federation.level.write');
     return level;
   }
+
+  /**
+   * Open and close the rotation dialog, the same way `FederationPeerForm` drives its own.
+   *
+   * The condition is `acceptPeer !== null`, and NOT `acceptPeer.state === …`: a refusal keeps
+   * the snapshot so its sentence stays on screen, and the daemon deletes the measurement on
+   * success, so keying the dialog to the peer's state would slide it shut under the reader
+   * while they were reading what went wrong. Focus enters on the heading rather than the
+   * input, so a screen reader says what was opened before it asks for a key.
+   */
+  $effect(() => {
+    if (acceptDialog === null) return;
+    if (acceptPeer !== null && !acceptDialog.open) {
+      acceptDialog.showModal();
+      acceptHeading?.focus();
+    } else if (acceptPeer === null && acceptDialog.open) {
+      acceptDialog.close();
+    }
+  });
 
   $effect(() => { $langStore; });
 </script>
@@ -273,6 +416,140 @@
        comes back to the "Add peer" button that opened it. On 201 the page only has to
        append the peer it returns. -->
   <FederationPeerForm bind:open={formOpen} onadded={addPeer} />
+
+  <!-- The rotation confirmation. One dialog for the whole page, not one per row: it names ONE
+       peer, and two of them on screen would be two identities to compare by eye. Native
+       `<dialog>` with `showModal()`, Escape closes it, focus enters on open and returns to the
+       row's button on close -- the same conventions as the enrolment form above. -->
+  <dialog
+    class="sheet accept-key"
+    bind:this={acceptDialog}
+    aria-modal="true"
+    aria-labelledby="federation-accept-key-title"
+    onclose={closeAcceptKey}
+    oncancel={(event) => {
+      // Escape goes through `close()` so the one `onclose` path runs: values cleared, focus
+      // restored. Letting the browser close it directly would leave the pasted key in memory.
+      event.preventDefault();
+      acceptDialog?.close();
+    }}
+  >
+    {#if acceptPeer !== null}
+      {@const target = acceptPeer}
+      {@const busy = isAccepting(target.fingerprint)}
+      <div class="sheet-grip" aria-hidden="true"></div>
+      <header class="sheet-head">
+        <div class="head-copy">
+          <span class="eyebrow">{t('federation.acceptKey.eyebrow')}</span>
+          <h2 id="federation-accept-key-title" tabindex="-1" bind:this={acceptHeading}>
+            {t('federation.acceptKey.title', { label: target.label })}
+          </h2>
+        </div>
+        <button
+          type="button"
+          class="btn btn-ghost btn-icon"
+          aria-label={t('federation.acceptKey.close.aria')}
+          onclick={() => acceptDialog?.close()}
+        ><Icon name="close" /></button>
+      </header>
+
+      <form
+        id="federation-accept-key-form"
+        class="sheet-body scroll"
+        novalidate
+        onsubmit={(event) => {
+          event.preventDefault();
+          void submitAcceptKey();
+        }}
+      >
+        <!-- `novalidate` with `required` still on the input: the daemon is the one that names
+             the field and the mistake in one sentence, and a native bubble would replace that
+             sentence with wording this dialog never shows. `required` stays so assistive
+             technology announces the field as required. -->
+        <p class="intro">{t('federation.acceptKey.intro')}</p>
+
+        <!-- Both fingerprints, in full, mono and untruncated (spec S5). Comparing them by eye
+             is the whole job, and this is the last screen before the old directory is renamed
+             and its key rewritten, so they are repeated here rather than only in the row. -->
+        <dl class="pairs">
+          <div class="pair">
+            <dt>{t('federation.acceptKey.expected.label')}</dt>
+            <dd><code class="mono full">{target.fingerprint}</code></dd>
+            <p class="hint">{t('federation.acceptKey.expected.hint')}</p>
+          </div>
+          <div class="pair answered">
+            <dt>{t('federation.acceptKey.seen.label')}</dt>
+            {#if target.seen_fingerprint !== null}
+              <!-- Non-null by construction: the row only opens this dialog when
+                   `canAcceptKey()` held, and that requires the fingerprint that answered. The
+                   daemon refuses a rotation it cannot hash the key against, so the console
+                   never invites one (spec S3). -->
+              <dd><code class="mono full">{target.seen_fingerprint}</code></dd>
+            {/if}
+            <p class="hint">{t('federation.acceptKey.seen.hint')}</p>
+          </div>
+        </dl>
+
+        {#if acceptRefusal !== null}
+          <div class="blocked" role="alert">
+            <strong>{t('federation.acceptKey.error.title')}</strong>
+            <!-- The daemon's sentence, verbatim and untranslated (spec S5): a 422 carries BOTH
+                 fingerprints -- the one the supplied key hashes to and the one the peer
+                 answered as -- and those are the useful part. Rewording it here would detach
+                 the reader from the sentence in the daemon's own answer. -->
+            <code class="mono backend" id="federation-accept-key-error">{acceptRefusal.message}</code>
+            {#if acceptRefusal.status === 409}
+              <!-- The refusal carries `state`, so the peer changed under this dialog: what is
+                   on screen no longer describes it. Reloading is the one action that makes the
+                   list agree with the registry again, and the sentence above stays until it
+                   does. -->
+              <p>{t('federation.acceptKey.conflict')}</p>
+              <button
+                type="button"
+                class="btn btn-sm"
+                onclick={() => {
+                  closeAcceptKey();
+                  void load().catch(() => {});
+                }}
+              >{t('federation.acceptKey.reload')}</button>
+            {/if}
+          </div>
+        {/if}
+
+        <div class="field">
+          <label for="federation-accept-key-signing">{t('federation.acceptKey.signingKey.label')}</label>
+          <input
+            id="federation-accept-key-signing"
+            class="input mono"
+            type="text"
+            bind:value={acceptSigningKey}
+            required
+            autocomplete="off"
+            autocapitalize="none"
+            spellcheck="false"
+            aria-invalid={acceptKeyInvalid}
+            aria-describedby={acceptKeyInvalid
+              ? 'federation-accept-key-signing-hint federation-accept-key-error'
+              : 'federation-accept-key-signing-hint'}
+          />
+          <!-- The enrolment form's own wording, from the same key: one description of what a
+               signing key looks like, so the two screens cannot drift apart. -->
+          <p class="hint" id="federation-accept-key-signing-hint">{t('federation.peer.form.signingKey.hint')}</p>
+        </div>
+      </form>
+
+      <footer class="sheet-foot">
+        <button type="button" class="btn" onclick={() => acceptDialog?.close()}>{t('federation.acceptKey.cancel')}</button>
+        <button
+          type="submit"
+          form="federation-accept-key-form"
+          class="btn btn-primary"
+          disabled={busy}
+          aria-busy={busy}
+        >{busy ? t('federation.acceptKey.pending') : t('federation.acceptKey.submit')}</button>
+      </footer>
+    {/if}
+  </dialog>
 
   {#if error}
     <div class="card empty" role="alert">
@@ -330,7 +607,7 @@
 
     <section class="card list-card" aria-labelledby="federation-peers">
       <div class="card-head">
-        <h2 id="federation-peers">{t('federation.list.title')}</h2>
+        <h2 id="federation-peers" tabindex="-1" bind:this={listHeading}>{t('federation.list.title')}</h2>
       </div>
 
       {#if visible.length === 0}
@@ -360,6 +637,7 @@
             {@const removalPending = isRemoving(peer.fingerprint)}
             {@const confirmingRemoval = isConfirming(peer.fingerprint)}
             {@const refusal = refusalOf(peer.fingerprint)}
+            {@const acceptPending = isAccepting(peer.fingerprint)}
             <li class="peer">
               <div class="peer-head">
                 <h3 class="peer-label">{peer.label}</h3>
@@ -431,6 +709,21 @@
                   disabled={pending || removalPending}
                   onclick={() => askRemoval(peer)}
                 ><Icon name="trash" size={14} />{t('federation.remove')}</button>
+                <!-- Rendered ONLY for an `identity-mismatch` row that already named the key
+                     that answered (spec S4, S5). Not disabled and not hidden by CSS: a control
+                     that exists but refuses is one an operator trusts and is wrong about, and
+                     a rotation is exactly the operation nobody should reach by muscle memory.
+                     `canAcceptKey` is the single expression for those two conditions, so the
+                     row and the dialog cannot disagree about when it is allowed. -->
+                {#if canAcceptKey(peer)}
+                  <button
+                    class="btn accept-key-action"
+                    disabled={pending || removalPending || acceptPending}
+                    aria-busy={acceptPending}
+                    aria-haspopup="dialog"
+                    onclick={(event) => askAcceptKey(peer, event.currentTarget as HTMLElement | null)}
+                  ><Icon name="refresh" size={14} />{acceptPending ? t('federation.acceptKey.pending') : t('federation.acceptKey')}</button>
+                {/if}
               </div>
 
               {#if confirmingRemoval}
@@ -514,6 +807,15 @@
                   </div>
                 {/if}
               </dl>
+
+              {#if peer.state === 'identity-mismatch' && !canAcceptKey(peer)}
+                <!-- The row says why it offers no button, instead of offering one the daemon
+                     would answer 409: with no `seen_fingerprint` there is nothing to check a
+                     supplied key against, so the request cannot succeed and inviting it
+                     would teach the operator that the remedy exists when it does not
+                     (spec S3, S4). -->
+                <p class="note accept-unavailable">{t('federation.acceptKey.unavailable')}</p>
+              {/if}
 
               {#if isNeverMeasured(peer)}
                 <p class="never-measured subtle">{t('federation.neverMeasured.body')}</p>
@@ -741,10 +1043,16 @@
     flex-wrap: wrap;
   }
 
-  /* Both row actions are real buttons with a 44px hit area: they have to be pressable on a
-     phone with a thumb, and measuring and removing are the two things a row offers. */
+  /* Every row action is a real button with a 44px hit area: it has to be pressable on a
+     phone with a thumb. The accept-key control joins them here and nowhere else -- it is
+     one of a row's actions, not a page level operation (spec S4). */
+  /* Was `.accept-key`, which the rotation DIALOG also carries (`.sheet.accept-key`). A class used
+     for two elements is the defect the whole week was made of: the dialog inherited this button's
+     `padding: 0 16px` and only the declaration order kept it from showing. The button gets its own
+     name; the dialog keeps the action's. */
   .measure,
-  .remove {
+  .remove,
+  .accept-key-action {
     min-height: 44px;
     min-width: 44px;
     padding: 0 16px;
@@ -752,6 +1060,7 @@
 
   .measure:focus-visible,
   .remove:focus-visible,
+  .accept-key-action:focus-visible,
   .remove-confirm:focus-visible {
     outline: 3px solid var(--accent);
     outline-offset: 2px;
@@ -759,6 +1068,124 @@
 
   /* Busy, not inert for the rest of the page: the cursor says the wait belongs to this
      request while the button stays disabled for the duration. */
+  .measure[aria-busy='true'],
+  .remove-confirm[aria-busy='true'] {
+    cursor: progress;
+  }
+
+  /* The rotation dialog borrows the bottom-sheet chrome the other two dialogs use, and
+     only carries the layout of its own two values. No colour: this page keeps colour for
+     the level, and the fingerprints are not a verdict (spec S5). */
+  .accept-key .head-copy {
+    flex: 1;
+    min-width: 0;
+    display: grid;
+    gap: 4px;
+  }
+
+  .accept-key .head-copy h2:focus-visible {
+    outline: 3px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  .accept-key .intro {
+    margin: 0;
+    font-size: 0.82rem;
+    color: var(--text-2);
+    max-width: 70ch;
+  }
+
+  .accept-key .pairs {
+    display: grid;
+    gap: 10px;
+    margin: 0;
+  }
+
+  .accept-key .pair {
+    display: grid;
+    gap: 3px;
+  }
+
+  .accept-key .pair dt {
+    font-size: 0.78rem;
+    font-weight: 650;
+    color: var(--text-2);
+  }
+
+  .accept-key .pair dd {
+    margin: 0;
+    min-width: 0;
+  }
+
+  /* Both fingerprints in full and wrapping instead of truncating: this is the last screen
+     before the directory is renamed and the key rewritten, and a shortened key cannot be
+     compared by eye (spec S5). */
+  .accept-key .full {
+    font-size: 0.76rem;
+    overflow-wrap: anywhere;
+    user-select: all;
+    color: var(--text);
+  }
+
+  /* The one that answered is the surprising one, marked the same way the row marks it: the
+     expected fingerprint is the baseline the reader arrived with. */
+  .accept-key .pair.answered dd code {
+    display: inline-block;
+    padding: 2px 6px;
+    border-left: 2px solid var(--accent);
+    border-radius: 4px;
+    background: var(--accent-soft);
+    color: var(--accent-text);
+  }
+
+  .accept-key .field {
+    display: grid;
+    gap: 6px;
+  }
+
+  .accept-key .field label {
+    font-size: 0.85rem;
+    font-weight: 600;
+  }
+
+  .accept-key .hint {
+    margin: 0;
+    font-size: 0.78rem;
+    color: var(--text-2);
+  }
+
+  /* A marked field is the daemon's sentence pointed at the input it named; the sentence
+     itself stays in the alert above, untouched (spec S5). */
+  .accept-key .input[aria-invalid='true'] {
+    border-color: var(--danger);
+    box-shadow: 0 0 0 3px var(--danger-soft);
+  }
+
+  .accept-key .blocked {
+    display: grid;
+    gap: 6px;
+    justify-items: start;
+    padding: 12px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    font-size: 0.84rem;
+  }
+
+  .accept-key .blocked p {
+    margin: 0;
+    color: var(--text-2);
+  }
+
+  .accept-key .backend {
+    display: block;
+    padding: 6px 8px;
+    border-radius: var(--radius-sm);
+    background: var(--code-bg);
+    color: var(--text-2);
+    font-size: 0.76rem;
+    overflow-wrap: anywhere;
+  }
   .measure[aria-busy='true'],
   .remove-confirm[aria-busy='true'] {
     cursor: progress;

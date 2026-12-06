@@ -13,6 +13,7 @@ import assert from 'node:assert/strict';
 import type { Peer } from '../src/lib/federation-peers.ts';
 import {
   GROUP_ORDER,
+  canAcceptKey,
   groupOf,
   isNeverMeasured,
   measuredAtMs,
@@ -207,4 +208,24 @@ test('gives an i18n key for the six known states and no key for any other code',
   // A seventh state renders its raw code; a word the UI invented would be a claim we cannot make.
   assert.equal(stateLabelKey(peer({ fingerprint: 'g', state: 'rate-limited' })), null);
   assert.equal(stateLabelKey(peer({ fingerprint: 'h', state: null })), null);
+});
+
+// The accept-key control exists only where a rotation can actually be accepted: the peer must be in
+// `identity-mismatch` AND the daemon must have recorded the fingerprint that answered, because the
+// endpoint checks the new key against that value. Offering it elsewhere invites a request the daemon
+// refuses (409) -- a control available on every peer is one used by mistake the day somebody rotates
+// on purpose.
+test('only a mismatch that named the answering fingerprint can accept a new key', () => {
+  const mismatch = peer({ fingerprint: 'a'.repeat(64), state: 'identity-mismatch', seen_fingerprint: 'f'.repeat(64) });
+  assert.equal(canAcceptKey(mismatch), true, 'a mismatch with the answered fingerprint is the one case');
+
+  assert.equal(
+    canAcceptKey({ ...mismatch, seen_fingerprint: null }),
+    false,
+    'a mismatch that named no fingerprint cannot be checked, so the daemon would answer 409',
+  );
+  for (const state of ['ready', 'offline', 'blocked', 'unpaired', 'unknown', 'something-new']) {
+    assert.equal(canAcceptKey({ ...mismatch, state }), false, `${state} is not a rotation`);
+  }
+  assert.equal(canAcceptKey({ ...mismatch, state: null }), false, 'never measured is not a rotation');
 });
