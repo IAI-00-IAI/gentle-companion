@@ -21,6 +21,17 @@ export interface Peer {
   version: string | null;
   measured_at: string | null;
   reason: string | null;
+  /**
+   * Whether the tunnel is a route for this peer. The address value itself is never sent:
+   * `tailcat --help` says an address is normally a secret, so the console only learns that
+   * one exists (server `peer_report`). A peer without an address is reachable over direct
+   * HTTP only, which is a fact about the record and not a verdict on the peer's health.
+   *
+   * Named for what the consumer asks, not for the storage: the record could grow the address
+   * from a side file or DNS someday and this keeps meaning the same thing, where a field
+   * called `has_address` would have to be renamed with clients against it.
+   */
+  tunnel_route: boolean;
 }
 
 export type GroupId = 'all' | 'action' | 'ready' | 'unanswered' | 'unmeasured';

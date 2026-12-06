@@ -12,7 +12,7 @@
    * The field names the daemon prefixes its refusals with. Every message that starts with
    * one of these followed by `: ` is also a pointer at an input (spec S26).
    */
-  const FIELDS = ['label', 'signingKey', 'transportKey', 'endpoint', 'level'] as const;
+  const FIELDS = ['label', 'signingKey', 'transportKey', 'endpoint', 'address', 'level'] as const;
   type FieldName = (typeof FIELDS)[number];
 
   let {
@@ -40,6 +40,11 @@
   let signingKey = $state('');
   let transportKey = $state('');
   let endpoint = $state('');
+  /**
+   * The peer's tailcat address, optional. Secret in practice, so nothing reads it back: the
+   * console sends it once and the list only ever reports whether one exists.
+   */
+  let address = $state('');
   /** Empty means "use the daemon's default": the field is omitted, not sent empty (S29). */
   let level = $state('');
 
@@ -157,6 +162,7 @@
     signingKey = '';
     transportKey = '';
     endpoint = '';
+    address = '';
     level = '';
     error = '';
     invalidField = null;
@@ -176,6 +182,12 @@
         transportKey,
         endpoint
       };
+      // Empty means "this peer has no address", and the daemon models that absence as a
+      // real state: a peer without one is reachable over direct HTTP only. An empty string
+      // would instead be sent as an address and refused by name (a tailcat address starts
+      // with "tcp"), so the field is omitted when nothing was typed.
+      if (address.trim() !== '') body.address = address;
+
       // Empty means "the daemon's default". An empty string would be sent as a level and
       // refused by name, so the field is omitted instead: absence is what asks for the
       // default (spec S29).
@@ -329,6 +341,25 @@
         aria-describedby={describedBy('endpoint', 'federation-peer-endpoint-hint')}
       />
       <p class="hint" id="federation-peer-endpoint-hint">{t('federation.peer.form.endpoint.hint')}</p>
+    </div>
+
+    <div class="field">
+      <label for="federation-peer-address">{t('federation.peer.form.address.label')}</label>
+      <!-- Mono like the two keys, and no `required`: this field is optional, and the daemon
+           refuses a wrong one by name (`address: a tailcat address starts with "tcp" …`),
+           which the alert above shows verbatim while this input is marked. -->
+      <input
+        id="federation-peer-address"
+        class="input mono"
+        type="text"
+        bind:value={address}
+        autocomplete="off"
+        autocapitalize="none"
+        spellcheck="false"
+        aria-invalid={invalidField === 'address'}
+        aria-describedby={describedBy('address', 'federation-peer-address-hint')}
+      />
+      <p class="hint" id="federation-peer-address-hint">{t('federation.peer.form.address.hint')}</p>
     </div>
 
     <div class="field">
