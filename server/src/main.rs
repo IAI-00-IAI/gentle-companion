@@ -1058,22 +1058,37 @@ async fn api_federation_invite(
         )
             .into_response();
     };
-    // The tunnel's own values, read from the manager that holds them. An invitation without them is
-    // still useful -- direct HTTP works -- so a missing tunnel is reported as absent, not as a fault.
+    // The tunnel's values, read from the manager that holds them.
+    //
+    // `transport.key` in a registry is a `nodekey:<64 hex>` -- the peer's WireGuard public key -- but
+    // what `tailcat serve` takes is the *file* holding the private half. So the invitation carries the
+    // public key, which is what the receiving side needs to put in its registry, and it has to be
+    // derived from the private one: the tunnel keeps a file, not a key.
     let (transport_key, address) = {
         let tailcat = state.tailcat.read().await;
         let address = tailcat.address().trim();
         let address = (!address.is_empty()).then(|| address.to_string());
-        let transport_key = serde_json::json!({ "transportKey": null });
-        let _ = &transport_key;
-        (String::new(), address)
+        drop(tailcat);
+        let key_path = state.data_dir.join("tailcat").join("default.private.json");
+        let node_key = std::fs::read_to_string(&key_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|document| {
+                document
+                    .get("nodeKey")
+                    .or_else(|| document.get("privateKey"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+        (node_key, address)
     };
     let endpoint = Some(format!("http://{}", federation_addr()));
     if transport_key.is_empty() {
         return (
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             axum::Json(serde_json::json!({
-                "error": "an invitation needs this daemon's transport key, and the tunnel is not running"
+                "error": "an invitation needs this daemon's transport key, and there is none: start the tunnel, or the invitation would be a document the receiver cannot use"
             })),
         )
             .into_response();

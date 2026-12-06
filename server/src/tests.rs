@@ -4047,3 +4047,41 @@ async fn fetching_an_invitation_registers_nothing() {
     );
     assert!(body.contains("gentle-companion/invite"), "{body}");
 }
+
+/// The invitation a daemon with a running tunnel hands out.
+///
+/// This is the one path of the five that cannot be reached over `curl` on a machine whose only
+/// tunnel is the service's: the route needs a transport key, and a daemon on `main` has none until
+/// somebody runs `tailcat serve`. The tunnel manager is marked running the same way its own tests do
+/// it, so the document is rendered by the real handler rather than by a copy of it.
+#[tokio::test]
+async fn an_invitation_from_a_daemon_with_a_tunnel_carries_the_four_values() {
+    let state = test_state();
+    state.tailcat.write().await.set_running_for_test("tcpGFwWCDexampleTunnel", 43724);
+    // The transport key is read from the daemon's own tunnel state, so write one where it looks.
+    let key_dir = state.data_dir.join("tailcat");
+    std::fs::create_dir_all(&key_dir).expect("key dir");
+    let node_key = format!("nodekey:{}", "ab".repeat(32));
+    std::fs::write(key_dir.join("default.private.json"), json!({ "nodeKey": node_key }).to_string())
+        .expect("tunnel key");
+
+    let (status, body) = call(&local_router(state.clone()), get(INVITE_PATH, None, None)).await;
+    assert_eq!(status, StatusCode::OK, "a daemon with a tunnel: {body}");
+    let document: Value = serde_json::from_str(&body).expect("json");
+
+    // The four values an operator would otherwise copy by hand.
+    assert_eq!(document["kind"], "gentle-companion/invite", "{body}");
+    assert_eq!(
+        document["signingPublicKey"].as_str().map(str::len),
+        Some(64),
+        "the public signing key: {body}"
+    );
+    assert_eq!(document["transportKey"], node_key.as_str(), "{body}");
+    assert_eq!(document["address"], "tcpGFwWCDexampleTunnel", "{body}");
+    assert!(document["endpoint"].as_str().is_some_and(|endpoint| endpoint.starts_with("http://")));
+
+    // And the document it hands out is one it would itself accept, which is the property that makes
+    // it worth sending: a rendered invitation that fails its own parser is a broken document that
+    // would only be discovered on the other machine.
+    peers::parse_invite(&document, chrono::Utc::now()).expect("its own invitation must parse");
+}
