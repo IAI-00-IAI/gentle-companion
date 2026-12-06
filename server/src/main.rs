@@ -3171,7 +3171,10 @@ async fn archive_page(state: &AppState, session_id: &str, cursor: u64, want: usi
     let Some(path) = transcript_path(state, session_id).await else {
         // No archive to read: the session may exist and simply have no transcript. An empty page that
         // claims more exists would be the silent-lie pattern, so this one claims nothing.
-        return json!({ "seq": seq, "messages": [], "hasMore": false, "oldestSeq": 0, "next_before_offset": 0, "first_seq": 0 });
+        // No `first_seq`, for the same reason as every other archive page: there is no entry and
+        // therefore no seq. The first version kept a 0 here -- the error path, where nobody looks and
+        // where a field with two meanings survives longest.
+        return json!({ "seq": seq, "messages": [], "hasMore": false, "oldestSeq": 0, "next_before_offset": 0 });
     };
     let page = read_transcript_page(&path, Some(cursor), want).await;
     // Two signals, because one of them lies. An offset above 0 means the file has something before

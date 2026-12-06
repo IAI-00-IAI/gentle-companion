@@ -4495,3 +4495,29 @@ async fn an_archive_page_reports_no_first_seq_and_a_store_page_does() {
         "an archive page has no seq, so the key is absent rather than zero: {body}"
     );
 }
+
+/// A session with no transcript reports no `first_seq` either.
+///
+/// The field was removed from the success path and survived in the error path -- the place nobody
+/// looks, which is where a value with two meanings lives longest. There is no entry and therefore no
+/// seq here, so the key is absent for the same reason as on any archive page.
+#[tokio::test]
+async fn a_session_without_a_transcript_reports_no_first_seq() {
+    let state = test_state();
+    let session = "01a24707-1723-7517-ba9c-c37c8b0e79d5";
+    add_activity_test_session(&state, session).await;
+    // No transcript written: the session exists and simply has no history on disk.
+    let (status, body) = call(
+        &local_router(state.clone()),
+        get(&format!("/api/sessions/{session}/activity?before_offset=64&limit=10"), None, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let page: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(page["messages"], json!([]), "nothing to read: {body}");
+    assert_eq!(page["hasMore"], false, "nothing more to claim: {body}");
+    assert!(
+        page.get("first_seq").is_none(),
+        "no entry means no seq, so the key is absent rather than zero: {body}"
+    );
+}
