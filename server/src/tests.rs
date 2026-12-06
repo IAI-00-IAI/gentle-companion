@@ -865,9 +865,9 @@ fn write_activity_transcript(agent_home: &std::path::Path, cwd: &str, session_id
     path
 }
 
-fn activity_test_state(agent_home: &std::path::Path) -> AppState {
+fn activity_test_state(sessions_home: &std::path::Path) -> AppState {
     let mut state = test_state();
-    state.agent_home = agent_home.to_path_buf();
+    state.sessions_home = sessions_home.to_path_buf();
     state
 }
 
@@ -898,6 +898,35 @@ async fn a_restarted_daemon_refills_a_session_from_its_transcript() {
     assert_eq!(page["messages"][0]["payload"]["text"], "entry-0");
     assert_eq!(page["hasMore"], false, "a transcript shorter than one page is correct, not an incomplete page");
     cleanup_activity_test(&state, agent_home);
+}
+
+#[tokio::test]
+async fn a_session_missing_from_the_configured_home_is_not_sought_in_the_default_one() {
+    let configured_home = scratch("configured-agent-home");
+    let default_home = scratch("default-agent-home");
+    std::fs::create_dir_all(configured_home.join("sessions")).unwrap();
+    let resolved_home = config::resolve_sessions_home(Some(configured_home.clone()), None, default_home.clone());
+    assert_eq!(resolved_home, configured_home);
+    let state = activity_test_state(&resolved_home);
+    let session_a = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let session_b = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    write_activity_transcript(&configured_home, "/work/project", session_a, 1);
+    write_activity_transcript(&default_home, "/work/project", session_b, 1);
+    add_activity_test_session(&state, session_b).await;
+
+    let (status, body) = call(&local_router(state.clone()), get(&format!("/api/sessions/{session_b}/activity?limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let page: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(page["messages"], json!([]), "a missing transcript in the configured agent home must not expose another home's session");
+    assert_eq!(page["hasMore"], false);
+    // LIMIT, written down because two attempts to break this test did not make it fail:
+    // it passes `resolved_home` into the state, so it proves the refill honours the home it is
+    // given -- not that the resolver cannot reach a second home. The resolver is already a pure
+    // function with its own cases above; what is not covered is the wiring between the two, and
+    // a break there survives because `config::sessions_home()` reads this machine's environment
+    // during the test. A test that controlled that environment would close it.
+    cleanup_activity_test(&state, configured_home);
+    let _ = std::fs::remove_dir_all(default_home);
 }
 
 #[tokio::test]
@@ -1152,6 +1181,46 @@ fn settings_validate_mime_patterns() {
     assert!(settings(&["text/<script>"]).validate().is_err());
     assert!(valid.allows_upload_type("image/png; charset=binary"));
     assert!(!valid.allows_upload_type("imagex/png"));
+}
+
+#[test]
+fn the_state_directory_does_not_move_when_sessions_are_found_elsewhere() {
+    let home = scratch("state-home-isolation");
+    let gentle = home.join(".gentle-shell").join("agent");
+    let pi = home.join(".pi").join("agent");
+    std::fs::create_dir_all(gentle.join("sessions")).unwrap();
+    std::fs::create_dir_all(pi.join("sessions")).unwrap();
+
+    let explicit_home = home.join("custom-agent");
+    let sessions_home = config::resolve_sessions_home(Some(explicit_home.clone()), None, home.clone());
+    assert_eq!(sessions_home, explicit_home, "the configured transcript home may differ from state home");
+    let state_dir = config::resolve_data_dir(
+        None,
+        config::resolve_agent_home(None, None, home.clone()),
+    );
+    assert_eq!(state_dir, home.join(".pi/agent/pi-companion"));
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+fn an_explicit_variable_wins_over_the_default_home() {
+    let home = scratch("explicit-sessions-home");
+    let gentle = home.join(".gentle-shell").join("agent");
+    let pi = home.join(".pi").join("agent");
+    let explicit = home.join("custom-agent");
+    std::fs::create_dir_all(gentle.join("sessions")).unwrap();
+    std::fs::create_dir_all(pi.join("sessions")).unwrap();
+
+    assert_eq!(
+        config::resolve_sessions_home(Some(explicit.clone()), None, home.clone()),
+        explicit
+    );
+    let pi_override = home.join("pi-override");
+    assert_eq!(
+        config::resolve_sessions_home(None, Some(pi_override.clone()), home.clone()),
+        pi_override
+    );
+    let _ = std::fs::remove_dir_all(home);
 }
 
 #[test]

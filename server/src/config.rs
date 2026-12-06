@@ -239,6 +239,27 @@ pub(crate) fn resolve_agent_home(
         .unwrap_or_else(|| home.join(".pi").join("agent"))
 }
 
+/// Resolve the transcript home using the same explicit overrides and default as the
+/// historical agent home, without letting transcript discovery move daemon state.
+pub(crate) fn resolve_sessions_home(
+    gentle_pi_agent_home: Option<PathBuf>,
+    pi_coding_agent_dir: Option<PathBuf>,
+    home: PathBuf,
+) -> PathBuf {
+    gentle_pi_agent_home
+        .or(pi_coding_agent_dir)
+        .unwrap_or_else(|| home.join(".pi").join("agent"))
+}
+
+/// Runtime sessions home, independent from the state directory's use of `agent_home`.
+pub(crate) fn sessions_home() -> PathBuf {
+    resolve_sessions_home(
+        std::env::var_os("GENTLE_PI_AGENT_HOME").map(PathBuf::from),
+        std::env::var_os("PI_CODING_AGENT_DIR").map(PathBuf::from),
+        os_home(),
+    )
+}
+
 pub fn data_dir() -> PathBuf {
     let companion_home = std::env::var_os("PI_COMPANION_HOME").map(PathBuf::from);
     resolve_data_dir(companion_home, agent_home())
