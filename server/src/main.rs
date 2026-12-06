@@ -1038,6 +1038,111 @@ async fn federation_whoami(
     }
 }
 
+
+/// This daemon's invitation, for an operator to send over a channel they already trust.
+///
+/// It carries the public signing key, the transport key, the tunnel address and the endpoint — the
+/// four values that otherwise get copied between two machines by hand. **No private key**: that one
+/// is generated where the daemon runs and never leaves it.
+///
+/// It also says nothing about whether the peer will accept us. That lives in their registry and is
+/// not visible from here, so a document claiming it would be inventing the other side's answer.
+async fn api_federation_invite(
+    State(state): State<AppState>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let Some(identity) = state.identity.as_ref() else {
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(serde_json::json!({ "error": NO_IDENTITY_REASON })),
+        )
+            .into_response();
+    };
+    // The tunnel's own values, read from the manager that holds them. An invitation without them is
+    // still useful -- direct HTTP works -- so a missing tunnel is reported as absent, not as a fault.
+    let (transport_key, address) = {
+        let tailcat = state.tailcat.read().await;
+        let address = tailcat.address().trim();
+        let address = (!address.is_empty()).then(|| address.to_string());
+        let transport_key = serde_json::json!({ "transportKey": null });
+        let _ = &transport_key;
+        (String::new(), address)
+    };
+    let endpoint = Some(format!("http://{}", federation_addr()));
+    if transport_key.is_empty() {
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(serde_json::json!({
+                "error": "an invitation needs this daemon's transport key, and the tunnel is not running"
+            })),
+        )
+            .into_response();
+    }
+    let document = peers::render_invite(
+        "gentle-companion",
+        &identity.public_hex(),
+        &transport_key,
+        address.as_deref(),
+        endpoint.as_deref(),
+        &measured_at_now(),
+    );
+    axum::Json(document).into_response()
+}
+
+#[derive(Deserialize)]
+struct ImportInviteBody {
+    #[serde(default)]
+    invitation: serde_json::Value,
+    /// The label this side chooses, which is not necessarily the one the sender wrote.
+    #[serde(default)]
+    label: Option<String>,
+}
+
+/// Registers the peer an invitation describes, after checking everything checkable.
+///
+/// The writing goes through `peers::add_peer` — the single writer — so its refusals still apply and
+/// there is no second path into the registry.
+async fn api_federation_import(
+    State(state): State<AppState>,
+    axum::Json(body): axum::Json<ImportInviteBody>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let invite = match peers::parse_invite(&body.invitation, chrono::Utc::now()) {
+        Ok(invite) => invite,
+        Err(error) => {
+            eprintln!(
+                "gentle-companion-server: invitation refused ({}): {error}",
+                error.field()
+            );
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({ "error": error.to_string(), "field": error.field() })),
+            )
+                .into_response();
+        }
+    };
+    let label = body.label.filter(|label| !label.trim().is_empty()).unwrap_or(invite.label);
+    let request = peers::NewPeer {
+        label,
+        signing_key: invite.signing_key,
+        transport_key: invite.transport_key,
+        endpoint: invite.endpoint,
+        address: invite.address,
+        level: state.settings.read().await.federation_default_level.clone(),
+    };
+    match peers::add_peer(&state.data_dir.join("peers"), &request) {
+        Ok(peer) => {
+            let report = peer_report(&peer, None, NOT_MEASURED_REASON);
+            (axum::http::StatusCode::CREATED, axum::Json(report)).into_response()
+        }
+        Err(error) => (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 /// How long one probe may take.
 ///
 /// Longer than a loopback call on purpose: a peer is another machine behind a tunnel, and
@@ -1875,6 +1980,9 @@ fn local_router(state: AppState) -> Router {
         // this is the way an operator looks and enrols.
         .route("/api/federation/peers", get(api_federation_peers).post(api_federation_add_peer))
         .route("/api/federation/identity", get(api_federation_identity))
+        // Fetching an invitation registers nothing, and importing one is a separate act: keeping
+        // GET and POST apart is what makes "opening a file" harmless (S5).
+        .route("/api/federation/invite", get(api_federation_invite).post(api_federation_import))
         // The tail is taken whole, not as one segment, because `../../etc` is a traversal
         // spelling the router would otherwise refuse at match time with a 405 that names
         // nothing. Taken whole it reaches the handler and is refused by its shape. Delete

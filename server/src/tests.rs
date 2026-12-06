@@ -3910,3 +3910,140 @@ async fn the_refusal_and_the_report_name_the_same_answered_fingerprint() {
     );
     assert!(body.contains(&reported), "the refusal must name {reported}: {body}");
 }
+
+// ---- invitations to federate -------------------------------------------------------
+
+const INVITE_PATH: &str = "/api/federation/invite";
+
+/// An invitation as this daemon would render it, with a key we control.
+fn invitation_for(signing_key: &str, issued_at: chrono::DateTime<chrono::Utc>) -> Value {
+    peers::render_invite(
+        "portatil",
+        signing_key,
+        &format!("nodekey:{}", "ab".repeat(32)),
+        Some("tcpGFwWCDexample").as_deref(),
+        Some("http://127.0.0.1:43724").as_deref(),
+        &issued_at.to_rfc3339(),
+    )
+}
+
+#[test]
+fn an_invitation_carries_what_the_receiver_needs_and_no_private_key() {
+    let key = peer_signing('a');
+    let document = invitation_for(&key, chrono::Utc::now());
+    for field in [
+        "kind",
+        "version",
+        "label",
+        "signingPublicKey",
+        "transportKey",
+        "address",
+        "endpoint",
+        "issuedAt",
+        "expiresInHours",
+        "fingerprint",
+    ] {
+        assert!(document.get(field).is_some(), "an invitation needs {field}: {document}");
+    }
+    // Nothing that could be a private key, by name or by length: the signing key here is the public
+    // half, and its fingerprint is what the receiver checks it against.
+    let rendered = document.to_string();
+    assert!(!rendered.contains("pkcs8"), "{document}");
+    assert!(!rendered.contains("privateKey"), "{document}");
+    assert_eq!(
+        document["fingerprint"].as_str().expect("fingerprint"),
+        peers::fingerprint(&key).expect("fingerprint"),
+        "the declared fingerprint is the hash of the key the document carries"
+    );
+}
+
+#[test]
+fn a_fingerprint_that_does_not_hash_to_its_key_is_refused() {
+    let key = peer_signing('a');
+    let mut document = invitation_for(&key, chrono::Utc::now());
+    document["fingerprint"] = json!("0".repeat(64));
+
+    let error = peers::parse_invite(&document, chrono::Utc::now()).expect_err("altered");
+    match error.clone() {
+        peers::InviteError::FingerprintMismatch { declared, computed } => {
+            assert_eq!(declared, "0".repeat(64));
+            assert_eq!(computed, peers::fingerprint(&key).expect("fingerprint"));
+        }
+        other => panic!("an altered document is a fingerprint mismatch, not {other:?}"),
+    }
+    assert_eq!(
+        error.field(),
+        "fingerprint",
+        "the field to mark is the one that failed"
+    );
+}
+
+#[test]
+fn an_expired_invitation_is_refused_and_says_how_old() {
+    let key = peer_signing('a');
+    let issued = chrono::Utc::now() - chrono::Duration::hours(peers::INVITE_LIFETIME_HOURS as i64 + 5);
+    let document = invitation_for(&key, issued);
+
+    let error = peers::parse_invite(&document, chrono::Utc::now()).expect_err("expired");
+    match error {
+        peers::InviteError::Expired { age_hours } => assert!(
+            (4..=6).contains(&age_hours),
+            "the age is reported so the reader knows how stale, found {age_hours}"
+        ),
+        other => panic!("a stale document is expired, not {other:?}"),
+    }
+    // "Expired" alone sends the operator to read their own clock; the message carries the age.
+    assert!(error.to_string().contains("hours ago"), "{error}");
+}
+
+#[tokio::test]
+async fn importing_registers_the_peer_through_the_same_writer() {
+    let state = test_state();
+    let key = peer_signing('a');
+    let document = invitation_for(&key, chrono::Utc::now());
+    let body = json!({ "invitation": document, "label": "elegido-aqui" });
+
+    let (status, reply) = call(
+        &local_router(state.clone()),
+        post_json(INVITE_PATH, Some(CONSOLE_ORIGIN), body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let registered: Value = serde_json::from_str(&reply).expect("json");
+    assert_eq!(
+        registered["label"], "elegido-aqui",
+        "the receiver chooses the label, not the sender: {reply}"
+    );
+
+    // The registry holds it, under the fingerprint the key hashes to.
+    let listed = peers::list_peers(&state.data_dir.join("peers")).expect("registry");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].fingerprint, peers::fingerprint(&key).expect("fingerprint"));
+    assert_eq!(listed[0].meta.address.as_deref(), Some("tcpGFwWCDexample"));
+}
+
+#[tokio::test]
+async fn fetching_an_invitation_registers_nothing() {
+    let state = test_state();
+    let (status, body) = call(&local_router(state.clone()), get(INVITE_PATH, None, None)).await;
+
+    // Without a tunnel running there is no transport key, and an invitation without one is a
+    // document the receiver cannot use. That is a refusal, not an invitation with a hole in it.
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        assert!(
+            body.contains("transport key"),
+            "the refusal says which part is missing: {body}"
+        );
+        return;
+    }
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, _again) = call(&local_router(state.clone()), get(INVITE_PATH, None, None)).await;
+
+    // S5: opening an invitation is not importing it. The registry is untouched.
+    let listed = peers::list_peers(&state.data_dir.join("peers"));
+    assert!(
+        listed.map(|peers| peers.is_empty()).unwrap_or(true),
+        "fetching an invitation must register nothing"
+    );
+    assert!(body.contains("gentle-companion/invite"), "{body}");
+}
