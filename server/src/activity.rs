@@ -21,9 +21,47 @@ fn now_ms() -> u64 {
 pub struct ActivityLog {
     seq: u64,
     messages: VecDeque<Value>,
+    /// Byte offset in the transcript where this window begins: the **frontier** between what the
+    /// file holds and what the store holds.
+    ///
+    /// It lives beside the entries, in the same value, because no entry can carry it and nothing
+    /// can derive it from them: the refill knows the offset because it just read the page, and the
+    /// earlier refactor returned it only to throw it away. Keeping it here also means one write of
+    /// the store sets the entries and the offset together, so they cannot disagree about a refill.
+    ///
+    /// It is deliberately not a `seq`. `merge_delta` reassigns the `seq` of the message a delta
+    /// merges into, so a cursor spelled as a `seq` moves under the reader and the page after it
+    /// silently repeats or skips an entry. This offset describes a file Pi appends to and never
+    /// rewrites, so an append does not move it.
+    ///
+    /// Where the two disagree, each side keeps its own authority: at or after the frontier the
+    /// store decides, because that is what happened since this process started -- including
+    /// `session.update` patches the file never sees -- and before it the file decides, because the
+    /// store holds no authority over the archive. The frontier is what says where one side ends,
+    /// which is exactly why it is kept rather than recomputed. `None` means no archive could be
+    /// read for this session: the store is all there is, and nothing may be claimed about older
+    /// history.
+    archive_offset: Option<u64>,
 }
 
 impl ActivityLog {
+    /// The offset where this window begins, for the route that has to decide which side answers.
+    pub fn archive_offset(&self) -> Option<u64> {
+        self.archive_offset
+    }
+
+    /// Record where the window begins, together with the entries it was refilled from.
+    pub fn set_archive_offset(&mut self, offset: u64) {
+        self.archive_offset = Some(offset);
+    }
+
+    /// The newest `seq` stamped here, which a page read from the archive reports so the client's
+    /// live-frame filter keeps working: the archive's entries are older than anything this log
+    /// counts, and a `seq` of 0 would make every live frame look newer than it is.
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
     /// Record a bridge message and return it stamped with its `seq`.
     pub fn record(&mut self, mut message: Value) -> Value {
         self.seq += 1;
@@ -91,6 +129,11 @@ impl ActivityLog {
     /// It does not promise full history. The deque keeps `MAX_MESSAGES` and drops the
     /// rest, so `hasMore: false` means "nothing more in this buffer", not "nothing more
     /// ever happened". Claiming otherwise would be the silent-lie pattern.
+    ///
+    /// This is still the store's own answer, and the route pairs it with the archive: a page
+    /// asked for by file offset, or for a `seq` the deque no longer holds, is answered from the
+    /// transcript instead and carries `next_before_offset`/`first_seq` beside these keys. The
+    /// store never grows to hold the archive; it stays a cache of the tail.
     pub fn page(&self, since: Option<u64>, before: Option<u64>, limit: Option<usize>) -> Value {
         // No bounds and no limit: the caller wants the snapshot, and must get exactly it.
         if since.is_none() && before.is_none() && limit.is_none() {
@@ -230,6 +273,24 @@ impl ActivityStore {
             log.record(message);
         }
         self.logs.insert(session_id.to_string(), log);
+    }
+
+    /// The newest `seq` this store has stamped for a session, `0` when it has stamped none.
+    pub fn seq(&self, session_id: &str) -> u64 {
+        self.logs.get(session_id).map(ActivityLog::seq).unwrap_or(0)
+    }
+
+    /// Where a session's in-memory window begins in its transcript, if an archive was read.
+    pub fn archive_offset(&self, session_id: &str) -> Option<u64> {
+        self.logs.get(session_id).and_then(ActivityLog::archive_offset)
+    }
+
+    /// Record the frontier of a session's window. A session with no log yet has nothing to
+    /// measure the frontier against, so there is nowhere to put it and nothing to say.
+    pub fn set_archive_offset(&mut self, session_id: &str, offset: u64) {
+        if let Some(log) = self.logs.get_mut(session_id) {
+            log.set_archive_offset(offset);
+        }
     }
 
     pub fn has_log(&self, session_id: &str) -> bool {
