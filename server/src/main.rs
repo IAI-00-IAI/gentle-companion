@@ -3182,7 +3182,17 @@ async fn archive_page(state: &AppState, session_id: &str, cursor: u64, want: usi
     // the file; a page that begins at 0 while more was asked for has nothing further to answer.
     // Reporting either as "more exists" would promise a page that cannot be produced, and
     // `{messages: [], hasMore: true}` is the shape the client treats as a fault.
-    let has_more = page.page_offset > 0 && page.read_to.is_some_and(|asked_for| page.page_offset < asked_for);
+    // `has_more` is decided by the offset alone, and it took a 7,253-entry transcript to notice why.
+    //
+    // The second signal used to be `page_offset < read_to`, to catch a walk that asked for bytes past
+    // the start of the file. But when the cursor falls on a line boundary -- which is every time, since
+    // it comes from a previous page's first line -- the byte before the cursor is a newline, the line
+    // starting at the cursor is the first one read, and `page_offset == read_to`. Strict `<` then says
+    // "nothing before this", and a page 6 MB from the beginning declares itself the end.
+    //
+    // A page that starts at byte 0 is the end; any other page has a beginning before it. `read_to` is
+    // not needed for that, and using it made the common case look like the rare one.
+    let has_more = page.page_offset > 0;
     let messages = page.records.iter().flat_map(activity::transcript_entries).collect::<Vec<_>>();
     // `first_seq` is the `seq` of this page's first entry, and the archive does not carry one: `seq`
     // is stamped by the store as an entry enters memory, so a record read from the transcript has no

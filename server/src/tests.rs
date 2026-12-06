@@ -4521,3 +4521,75 @@ async fn a_session_without_a_transcript_reports_no_first_seq() {
         "no entry means no seq, so the key is absent rather than zero: {body}"
     );
 }
+
+/// Paging reaches the beginning of a transcript, not a page that claims to be the end.
+///
+/// A page whose cursor falls on a line boundary -- which is every page after the first, since the
+/// cursor is a previous page's first line -- reads that line first, so `page_offset == read_to`. The
+/// first version required `page_offset < read_to`, called that equality "nothing before", and stopped
+/// 6 MB from the start of a 7,253-entry transcript while the client dutifully ended the chain.
+///
+/// Walking all the way back is the only assertion that catches it: any single page can look correct.
+#[tokio::test]
+async fn paging_reaches_the_beginning_of_a_long_transcript() {
+    let state = test_state();
+    let session = "01a1f971-4770-7474-98fb-41d01a3fc661";
+    // The cwd the fixture registers, or the refill looks in a directory that holds nothing.
+    let home = state.sessions_home.clone();
+    // Far more than one page, so the walk has to take several steps and each must say "more".
+    write_activity_transcript(&home, "/work/project", session, 400);
+    // Then a stretch of records that produce no feed entry -- the shape that broke this: a page of
+    // perfectly readable lines, none of them renderable, at a cursor that falls on a line boundary.
+    // `page_offset == read_to` there, and the old `<` comparison called that the end of the file.
+    let cwd_encoded = format!("--{}--", "/work/project".trim_matches('/').replace('/', "-"));
+    let path = std::fs::read_dir(home.join("sessions").join(&cwd_encoded)).unwrap()
+        .filter_map(|entry| entry.ok()).map(|entry| entry.path())
+        .find(|path| path.to_string_lossy().contains(session)).expect("the transcript");
+    let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    for index in 0..80 {
+        let line = json!({ "type": "thinking_level_change", "id": format!("t{index}"),
+            "parentId": null, "timestamp": "2026-01-02T00:00:00.000Z", "level": "high" });
+        use std::io::Write;
+        writeln!(file, "{line}").unwrap();
+    }
+    add_activity_test_session(&state, session).await;
+    let router = local_router(state.clone());
+
+    // The store answers first; the archive takes over below its frontier.
+    let (_, body) = call(&router, get(&format!("/api/sessions/{session}/activity?limit=20"), None, None)).await;
+    let first: Value = serde_json::from_str(&body).expect("json");
+    // The store page's cursor is the frontier; the file is below it. If the store answered the whole
+    // session there is nothing to page, and the walk is trivially at the start.
+    let Some(mut cursor) = first["next_before_offset"].as_u64() else {
+        panic!("a store page must carry a cursor: {body}")
+    };
+    let mut pages = 0;
+    let mut reached_start = false;
+
+    while cursor > 0 && pages < 100 {
+        let (status, body) = call(
+            &router,
+            get(&format!("/api/sessions/{session}/activity?before_offset={cursor}&limit=20"), None, None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let page: Value = serde_json::from_str(&body).expect("json");
+        let next = page["next_before_offset"].as_u64().expect("a cursor");
+        pages += 1;
+        if next == 0 {
+            reached_start = true;
+            break;
+        }
+        assert!(
+            next < cursor,
+            "each page must move the cursor back, or the walk never ends: {cursor} -> {next} ({body})"
+        );
+        cursor = next;
+    }
+
+    assert!(
+        reached_start,
+        "the walk stopped at byte {cursor} after {pages} pages without reaching the beginning -- a page \
+         declared itself the end while the file still had history before it"
+    );
+}
