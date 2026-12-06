@@ -3366,3 +3366,51 @@ async fn a_refill_that_produced_nothing_does_not_consume_the_attempt() {
         "a read that produced nothing must not mark the session as attempted"
     );
 }
+
+/// A peer with no tunnel address says so, instead of looking merely unreachable.
+///
+/// `address` is optional and its absence has meaning: the peer is reachable over direct HTTP and
+/// not through its tunnel. Reporting that as "not measured yet" leaves the operator looking for a
+/// connection problem when the missing thing is a field.
+#[tokio::test]
+async fn a_peer_without_an_address_says_the_tunnel_is_not_a_route() {
+    let state = test_state();
+    let (fingerprint, _key) = federation_peer(&state);
+    let router = local_router(state.clone());
+    let (status, body) = call(&router, get("/api/federation/peers", None, None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let page: serde_json::Value = serde_json::from_str(&body).expect("json");
+    let peer = page["peers"]
+        .as_array()
+        .expect("peers")
+        .iter()
+        .find(|peer| peer["fingerprint"] == fingerprint.as_str())
+        .expect("the registered peer");
+    assert_eq!(peer["has_address"], false, "{body}");
+    assert_eq!(peer["tunnel_route"], false, "{body}");
+    // And the reason still answers the question it answers: nobody measured. The missing address
+    // is a separate fact, reported beside it -- folding one into the other would make a single
+    // sentence answer two questions, and the operator would fix whichever it is not.
+    assert_eq!(peer["reason"], "not measured yet", "{body}");
+}
+
+/// And the address itself never travels: the console needs to know whether it exists, not its value.
+#[tokio::test]
+async fn the_tunnel_address_itself_is_not_reported_to_the_console() {
+    let state = test_state();
+    let (fingerprint, _key) = federation_peer_at_level(&state, "read");
+    let dir = state.data_dir.join("peers").join(&fingerprint);
+    let mut meta: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("meta.json")).expect("meta"))
+            .expect("json");
+    meta["address"] = serde_json::json!("tcpGFwWCDexampleTunnelAddress");
+    std::fs::write(dir.join("meta.json"), meta.to_string()).expect("write");
+
+    let router = local_router(state.clone());
+    let (_, body) = call(&router, get("/api/federation/peers", None, None)).await;
+    assert!(
+        !body.contains("tcpGFwWCDexampleTunnelAddress"),
+        "a tailcat address is normally a secret and the console has no use for it: {body}"
+    );
+    assert!(body.contains("\"has_address\":true"), "{body}");
+}
