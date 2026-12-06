@@ -946,3 +946,177 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 }
+
+/// Where a peer was invited from, and when the invitation stops being usable.
+///
+/// Kept beside the peer rather than inside it: an invitation is a fact about how this entry came to
+/// exist, and re-inviting does not change who the peer is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Invite {
+    pub label: String,
+    pub signing_key: String,
+    pub transport_key: String,
+    pub address: Option<String>,
+    pub endpoint: Option<String>,
+    pub fingerprint: String,
+    pub issued_at: String,
+    pub expires_in_hours: u64,
+}
+
+/// Why an invitation cannot be used.
+///
+/// Each variant names the check that failed and carries what a person needs to act on it: the two
+/// fingerprints that disagree, or how far past its date the document is. "Invalid invitation" would
+/// send the operator to read the file and guess.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InviteError {
+    /// The fingerprint inside does not hash to the key inside (S3).
+    FingerprintMismatch { declared: String, computed: String },
+    /// Past its date, with the age so the reader knows how stale (S4).
+    Expired { age_hours: u64 },
+    /// A key, address or label that the registry would refuse anyway.
+    Malformed { field: &'static str, message: String },
+    /// `issued_at` is not a timestamp this daemon can reason about.
+    Unreadable { message: String },
+}
+
+impl InviteError {
+    /// The field a caller should look at, for a form to mark.
+    pub fn field(&self) -> &'static str {
+        match self {
+            InviteError::FingerprintMismatch { .. } => "fingerprint",
+            InviteError::Expired { .. } => "issuedAt",
+            InviteError::Malformed { field, .. } => field,
+            InviteError::Unreadable { .. } => "issuedAt",
+        }
+    }
+}
+
+impl std::fmt::Display for InviteError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            InviteError::FingerprintMismatch { declared, computed } => write!(
+                formatter,
+                "fingerprint: the invitation declares {declared}, but its signing key hashes to {computed}; the file was altered or copied incompletely"
+            ),
+            InviteError::Expired { age_hours } => write!(
+                formatter,
+                "issuedAt: this invitation expired {age_hours} hours ago; ask for a fresh one rather than importing a document that has been sitting somewhere"
+            ),
+            InviteError::Malformed { field, message } => write!(formatter, "{field}: {message}"),
+            InviteError::Unreadable { message } => write!(formatter, "issuedAt: {message}"),
+        }
+    }
+}
+
+/// How long an invitation stays usable unless it says otherwise.
+///
+/// A day: long enough to cross time zones and a weekend hand-off, short enough that a file found in
+/// a chat log months later is refused. The document can say otherwise; this is the default.
+pub const INVITE_LIFETIME_HOURS: u64 = 24;
+
+/// Builds the invitation for this daemon.
+///
+/// It carries no private key, and nothing that could be mistaken for one: the signing key here is
+/// the public half, and [`parse_invite`] refuses a document whose fingerprint does not hash to it.
+pub fn render_invite(
+    label: &str,
+    public_key: &str,
+    transport_key: &str,
+    address: Option<&str>,
+    endpoint: Option<&str>,
+    issued_at: &str,
+) -> serde_json::Value {
+    let fingerprint = fingerprint(public_key).unwrap_or_default();
+    serde_json::json!({
+        "kind": "gentle-companion/invite",
+        "version": 1,
+        "label": label,
+        "signingPublicKey": public_key,
+        "transportKey": transport_key,
+        "address": address,
+        "endpoint": endpoint,
+        "issuedAt": issued_at,
+        "expiresInHours": INVITE_LIFETIME_HOURS,
+        "fingerprint": fingerprint,
+    })
+}
+
+/// Reads an invitation, checking everything that can be checked before anything is written.
+///
+/// The order is deliberate: the fingerprint first, because a document that is not what it claims is
+/// not worth expiring, and the date after, because an altered document should be reported as altered
+/// rather than as stale. `now` is passed in so the check is testable without waiting a day.
+pub fn parse_invite(document: &serde_json::Value, now: chrono::DateTime<chrono::Utc>) -> Result<Invite, InviteError> {
+    let text = |field: &str| document.get(field).and_then(serde_json::Value::as_str).map(str::to_string);
+
+    let signing_key = text("signingPublicKey").ok_or(InviteError::Malformed {
+        field: "signingPublicKey",
+        message: "an invitation must carry the peer's public signing key".into(),
+    })?;
+    let transport_key = text("transportKey").ok_or(InviteError::Malformed {
+        field: "transportKey",
+        message: "an invitation must carry the peer's transport key".into(),
+    })?;
+    let declared = text("fingerprint").ok_or(InviteError::Malformed {
+        field: "fingerprint",
+        message: "an invitation must declare its fingerprint, or nothing can be checked".into(),
+    })?;
+    let issued_at = text("issuedAt").ok_or(InviteError::Malformed {
+        field: "issuedAt",
+        message: "an invitation must say when it was issued, or it never expires".into(),
+    })?;
+    let label = text("label").unwrap_or_default();
+
+    // S3: the fingerprint hashes to the key it claims. Before the date, because an altered document
+    // should be reported as altered: telling its reader it is stale would hide that somebody edited it.
+    let computed = fingerprint(&signing_key).map_err(|message| InviteError::Malformed {
+        field: "signingPublicKey",
+        message,
+    })?;
+    if !declared.eq_ignore_ascii_case(&computed) {
+        return Err(InviteError::FingerprintMismatch { declared, computed });
+    }
+
+    // S4: not past its date, and if it is, how far past.
+    let issued = chrono::DateTime::parse_from_rfc3339(&issued_at)
+        .map_err(|error| InviteError::Unreadable { message: format!("cannot read {issued_at:?}: {error}") })?
+        .with_timezone(&chrono::Utc);
+    let lifetime = document
+        .get("expiresInHours")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(INVITE_LIFETIME_HOURS);
+    let age = now.signed_duration_since(issued);
+    if age.num_hours() > lifetime as i64 {
+        return Err(InviteError::Expired { age_hours: (age.num_hours() - lifetime as i64) as u64 });
+    }
+
+    // The keys are well formed, reusing the validators the registry already applies rather than a
+    // second rule set that would drift from it.
+    validate_new_signing_key(&signing_key).map_err(|error| InviteError::Malformed {
+        field: "signingPublicKey",
+        message: error.to_string(),
+    })?;
+    let transport = validate_new_transport_key(&transport_key).map_err(|error| InviteError::Malformed {
+        field: "transportKey",
+        message: error.to_string(),
+    })?;
+    let address = match text("address") {
+        Some(address) => Some(validate_new_address(&address).map_err(|error| InviteError::Malformed {
+            field: "address",
+            message: error.to_string(),
+        })?),
+        None => None,
+    };
+
+    Ok(Invite {
+        label,
+        signing_key,
+        transport_key: transport,
+        address,
+        endpoint: document.get("endpoint").and_then(serde_json::Value::as_str).map(str::to_string),
+        fingerprint: computed,
+        issued_at,
+        expires_in_hours: lifetime,
+    })
+}
