@@ -97,6 +97,56 @@ pub struct Peer {
     pub meta: PeerMeta,
 }
 
+/// What a peer may do to **this** daemon.
+///
+/// The level lives in our registry, so it is what we allow them to do to us -- never what
+/// they allow us. The opposite permission is in their registry and is not visible from here,
+/// which is why an interface that showed one value for both directions would be lying about
+/// half of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// Look and ask: listing peers, reading activity, reading identity, measuring a peer.
+    Read,
+    /// Change this daemon's state at the peer's request.
+    ///
+    /// No product route requires it yet, so in a release build nothing constructs this variant:
+    /// the list has no write entry until a write operation exists, and inventing one to keep the
+    /// compiler quiet would be the theatre this whole task is against.
+    #[allow(dead_code)]
+    Write,
+}
+
+impl Access {
+    /// The level a peer must hold for this access.
+    ///
+    /// Reported in a refusal beside the level actually stored, because the two together are
+    /// the remedy: an operator who sees `read` and `write` knows which of the two to change.
+    pub fn required_level(self) -> &'static str {
+        match self {
+            Access::Read => "read",
+            Access::Write => "write",
+        }
+    }
+}
+
+/// Whether a level stored in our registry permits an access.
+///
+/// An explicit list of the pairs this daemon grants, and never "anything that is not GET".
+/// A rule of thumb would open a read the day a read is added as a POST, and it would grant a
+/// permission nobody wrote down; here a new route stays denied until someone adds the arm
+/// that permits it, and the route list in `main.rs` will not compile without naming an access.
+///
+/// A level this daemon never stored -- hand-edited into `meta.json`, or written by a version
+/// that knew others -- permits nothing at all. Read is granted by the levels in
+/// [`FEDERATION_LEVELS`], not by the accident of not being `write`.
+pub fn permits(level: &str, access: Access) -> bool {
+    match (access, level) {
+        (Access::Read, "read") | (Access::Read, "write") => true,
+        (Access::Write, "write") => true,
+        _ => false,
+    }
+}
+
 /// A peer to register. There is deliberately no fingerprint field: the name of a peer
 /// is derived from its signing key, so a caller cannot register a key under a name that
 /// does not hash to it.
@@ -436,6 +486,21 @@ pub fn list_peers(peers_dir: &Path) -> Result<Vec<Peer>, String> {
     Ok(peers)
 }
 
+/// One peer, read through [`list_peers`].
+///
+/// Not a second reader of `meta.json`: the level this returns is the level the list and the
+/// console show, so the access check cannot enforce a record the interface never displays.
+/// A second reader is also a second set of rules, and the two would drift on exactly the
+/// malformed input that matters.
+///
+/// A registry that cannot be read is an error, never "not found". Reporting a broken registry
+/// as an unregistered peer would tell an operator to pair a peer that is already registered.
+pub fn get(peers_dir: &Path, fingerprint: &str) -> Result<Option<Peer>, String> {
+    Ok(list_peers(peers_dir)?
+        .into_iter()
+        .find(|peer| peer.fingerprint == fingerprint))
+}
+
 /// The value for `tailcat --allow`, derived from the registry's transport keys.
 ///
 /// Empty means `none`, never the empty string: tailcat reads an empty client list
@@ -693,5 +758,66 @@ mod tests {
         assert_eq!(allow, "none", "an unreadable registry must not become everybody");
         assert_ne!(allow, "", "empty is the dangerous value: tailcat reads it as open");
         let _ = fs::remove_dir_all(&data);
+    }
+
+    /// `write` is the only level that permits a write. Every other level is a read.
+    ///
+    /// The refusal is the point of the whole task: a `read` peer that could write would
+    /// make the level decoration, and the interface would show a permission it does not
+    /// enforce.
+    #[test]
+    fn write_is_permitted_by_the_write_level_and_by_nothing_else() {
+        for level in FEDERATION_LEVELS {
+            assert!(permits(level, Access::Read), "{level} was granted read and must still read");
+        }
+        assert!(permits("write", Access::Write), "write is the level that permits a write");
+        assert!(!permits("read", Access::Write), "a read peer asked to write must be refused");
+    }
+
+    /// A level this daemon never stored permits nothing, and that includes read.
+    ///
+    /// Read is granted by the levels in `FEDERATION_LEVELS`, not by the accident of being
+    /// something other than `write`. `meta.json` is a file an operator can edit and a version
+    /// that knew other levels can write, so "anything that is not write" would quietly grant
+    /// a stranger the whole read surface.
+    #[test]
+    fn a_level_this_daemon_never_stored_permits_nothing() {
+        for level in ["", "admin", "READ", "read ", "rw", "none"] {
+            assert!(!FEDERATION_LEVELS.contains(&level), "{level:?} is a level this task must not store");
+            assert!(!permits(level, Access::Read), "{level:?} must not read");
+            assert!(!permits(level, Access::Write), "{level:?} must not write");
+        }
+    }
+
+    /// `get` answers with the record `list_peers` reads, and never with a second reader's
+    /// version of it: one parser, one set of rules, one level.
+    #[test]
+    fn get_reads_the_same_record_the_list_reads() {
+        let root = scratch("get");
+        let sign = signing('a');
+        write_peer(&root, &sign, &transport('b'), "laptop");
+
+        let listed = list_peers(&root).expect("one peer");
+        let found = get(&root, &print_of(&sign)).expect("readable registry").expect("the peer");
+
+        assert_eq!(found, listed[0], "get must answer with the listed record, not a re-read of it");
+        assert_eq!(found.meta.level, "read");
+        assert_eq!(get(&root, &"ab".repeat(32)).expect("readable registry"), None, "an absent peer is None, not an error");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A registry that cannot be read is an error, never "not found": reporting a broken
+    /// registry as an unregistered peer would tell an operator to pair someone who is already
+    /// registered, and hide the real fault behind that advice.
+    #[test]
+    fn get_reports_a_broken_registry_instead_of_a_missing_peer() {
+        let root = scratch("get-broken");
+        fs::create_dir_all(root.join("bad")).expect("dir");
+        fs::write(root.join("bad").join("meta.json"), "not json").expect("meta");
+
+        let error = get(&root, &"ab".repeat(32)).expect_err("a broken registry is not a missing peer");
+
+        assert!(error.contains("bad"), "the error must name the entry it could not read, got: {error}");
+        let _ = fs::remove_dir_all(&root);
     }
 }

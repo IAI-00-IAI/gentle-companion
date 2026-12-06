@@ -1541,7 +1541,12 @@ use ring::signature::{Ed25519KeyPair, KeyPair};
 
 /// A peer on disk under `data_dir/peers`, the layout `peers.rs` writes and
 /// `federation_auth` reads. Returns its fingerprint and the key that signs for it.
-fn federation_peer(state: &AppState) -> (String, Ed25519KeyPair) {
+///
+/// The whole record, not just the signing key: a registered peer now needs a `transport.key`
+/// and a `meta.json` too, because `peers::list_peers` validates the complete record and the
+/// access guard reads the level through it. A fixture with only a signing key would make a
+/// signed request fail for a reason that has nothing to do with what a test is asking.
+fn federation_peer_at_level(state: &AppState, level: &str) -> (String, Ed25519KeyPair) {
     let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).expect("generate");
     let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("parse");
     let public = key.public_key().as_ref().to_vec();
@@ -1550,7 +1555,61 @@ fn federation_peer(state: &AppState) -> (String, Ed25519KeyPair) {
     std::fs::create_dir_all(&dir).expect("peer dir");
     std::fs::write(dir.join(federation_auth::SIGNING_KEY_FILE), federation_auth::hex_encode(&public))
         .expect("signing key");
+    std::fs::write(dir.join("transport.key"), format!("nodekey:{}", "a".repeat(64)))
+        .expect("transport key");
+    std::fs::write(
+        dir.join("meta.json"),
+        serde_json::json!({
+            "label": "caller",
+            "added_at": "2026-12-04",
+            "level": level,
+            "endpoint": serde_json::Value::Null,
+        })
+        .to_string(),
+    )
+    .expect("meta");
     (fingerprint, key)
+}
+
+/// A complete record at the default level, for the tests that only need a verified caller.
+fn federation_peer(state: &AppState) -> (String, Ed25519KeyPair) {
+    federation_peer_at_level(state, config::DEFAULT_FEDERATION_LEVEL)
+}
+
+/// A signed request for any federation route: the method, the path and the body are the ones
+/// it will actually be sent with, which is what the signature covers.
+fn signed_call(
+    fingerprint: &str,
+    key: &Ed25519KeyPair,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> HttpRequest<Body> {
+    let nonce: [u8; 16] = ring::rand::generate(&ring::rand::SystemRandom::new())
+        .expect("random")
+        .expose();
+    let mut request = federation_auth::SignedRequest {
+        method: method.into(),
+        path: path.into(),
+        body_sha256: federation_auth::sha256_hex(body),
+        fingerprint: fingerprint.into(),
+        time: federation_auth::now_secs(),
+        nonce: federation_auth::hex_encode(&nonce),
+        signature: Vec::new(),
+    };
+    request.signature = key.sign(request.canonical().as_bytes()).as_ref().to_vec();
+    HttpRequest::builder()
+        .method(method)
+        .uri(path)
+        .header(federation_auth::HEADER_KEY, &request.fingerprint)
+        .header(federation_auth::HEADER_TIME, request.time.to_string())
+        .header(federation_auth::HEADER_NONCE, &request.nonce)
+        .header(
+            federation_auth::HEADER_SIGNATURE,
+            federation_auth::hex_encode(&request.signature),
+        )
+        .body(Body::from(body.to_vec()))
+        .expect("request")
 }
 
 /// A signed GET for the identity endpoint, with the headers a real peer would send.
@@ -1579,6 +1638,10 @@ fn signed_whoami(fingerprint: &str, key: &Ed25519KeyPair, nonce: &str) -> HttpRe
         .body(Body::empty())
         .expect("request")
 }
+
+/// The test-only write route. It is the only `Access::Write` in the daemon, and it writes
+/// nothing: reaching its handler is the proof the guard permitted a write.
+const WRITE_PROBE: &str = "/federation/write-probe";
 
 #[tokio::test]
 async fn the_identity_endpoint_refuses_an_unsigned_caller() {
@@ -1929,6 +1992,207 @@ async fn two_nodes_measure_each_other_and_each_names_its_own_identity() {
     assert_eq!(
         peers[0]["state"], "ready",
         "A answers with A's key, so B measures A as paired: {report_body}"
+    );
+}
+
+// --- Federation: the level is a permission, not a label ---------------------------------
+//
+// `meta.level` is stored, validated and displayed. These tests are the ones that make it mean
+// something: a `read` peer is refused on a write route, a `write` peer is not, a level nobody
+// stored permits nothing, and the refusal is a 403 that names the level -- never a 401, which
+// tells the operator to pair a peer that is already paired.
+
+/// A read peer is refused on a write route, and the refusal says why.
+///
+/// The route is the test-only probe, because there is no product write route today: the point is
+/// that the refusal path is reachable and exercised now, not when the first write route lands.
+/// Both halves of the answer are asserted -- the status and the body -- because a 403 with a
+/// generic message leaves the operator guessing which of the two values to change.
+#[tokio::test]
+async fn a_read_peer_is_refused_on_a_write_route() {
+    let state = test_state();
+    let (fingerprint, key) = federation_peer_at_level(&state, "read");
+    let router = federation_router(state);
+
+    let (status, body) = call(&router, signed_call(&fingerprint, &key, "POST", WRITE_PROBE, b"{}")).await;
+
+    assert_eq!(status, StatusCode::FORBIDDEN, "a read peer on a write route: {body}");
+    let refusal: Value = serde_json::from_str(&body).expect("a json refusal");
+    assert_eq!(refusal["level"], "read", "the refusal must name the level we store: {body}");
+    assert_eq!(refusal["required"], "write", "and the level the route needs: {body}");
+    // Distinct from the authentication refusal in the only two ways a caller can see.
+    assert_ne!(status, StatusCode::UNAUTHORIZED, "a level refusal is not an authentication failure");
+    assert!(
+        !body.contains("not authorised"),
+        "the body must not read like an authentication failure: {body}"
+    );
+}
+
+/// A write peer reaches the same route. Without this, a guard that refused everybody would pass
+/// the test above and enforce nothing but a broken surface.
+#[tokio::test]
+async fn a_write_peer_reaches_a_write_route() {
+    let state = test_state();
+    let (fingerprint, key) = federation_peer_at_level(&state, "write");
+    let router = federation_router(state);
+
+    let (status, body) = call(&router, signed_call(&fingerprint, &key, "POST", WRITE_PROBE, b"{}")).await;
+
+    assert_eq!(status, StatusCode::OK, "a write peer on a write route: {body}");
+    let answer: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(answer["written"], true, "the handler ran: {body}");
+    assert_eq!(answer["fingerprint"], fingerprint.as_str(), "with the verified caller: {body}");
+    assert_eq!(answer["level"], "write", "and the level we store: {body}");
+}
+
+/// A `read` peer still reads. The level restricts writes; it does not turn a peer into nobody.
+#[tokio::test]
+async fn a_read_peer_still_reads() {
+    let state = test_state();
+    let (fingerprint, key) = federation_peer_at_level(&state, "read");
+    let router = federation_router(state);
+
+    let (status, body) = call(&router, signed_call(&fingerprint, &key, "GET", "/federation/whoami", b"")).await;
+
+    assert_eq!(status, StatusCode::OK, "a read peer must still read: {body}");
+}
+
+/// The signature covers the method. A signature made for a GET does not authorize a POST.
+///
+/// This is the defect the guard was built around: `verified_federation_caller` passed a
+/// hard-coded `"GET"` and an empty body, so it verified a signature made over one request while
+/// accepting another. A peer could reuse its own `GET` signature on the same path as a POST,
+/// with any body, inside the window.
+///
+/// The path is the **same** in both, so the method is the only thing that differs: a test that
+/// also changed the path would pass even with the method hard-coded, because the path is part of
+/// the canonical string and would refuse for the wrong reason. That is how this defect survived
+/// the existing tests.
+#[tokio::test]
+async fn a_signature_made_for_a_get_does_not_authorize_a_post() {
+    let state = test_state();
+    // `write`, so a refusal cannot be the level check: the only thing that can refuse this
+    // request is the signature failing to cover the method it arrived with.
+    let (fingerprint, key) = federation_peer_at_level(&state, "write");
+    let router = federation_router(state);
+
+    let mut request = signed_call(&fingerprint, &key, "GET", WRITE_PROBE, b"");
+    // The same bytes, sent as a POST to the same path. The headers are untouched: they carry a
+    // real signature, made by a real registered peer, over a different method.
+    *request.method_mut() = axum::http::Method::POST;
+
+    let (status, body) = call(&router, request).await;
+
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "a GET signature was accepted for a POST on the same path: {body}"
+    );
+}
+
+/// The signature covers the body too, for the same reason.
+#[tokio::test]
+async fn a_signature_made_for_an_empty_body_does_not_authorize_a_payload() {
+    let state = test_state();
+    let (fingerprint, key) = federation_peer_at_level(&state, "write");
+    let router = federation_router(state);
+
+    let mut request = signed_call(&fingerprint, &key, "POST", WRITE_PROBE, b"");
+    *request.body_mut() = Body::from("{\"exploit\":true}");
+
+    let (status, body) = call(&router, request).await;
+
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "an empty-body signature was accepted for a payload: {body}"
+    );
+}
+
+/// A level this daemon never stored permits nothing -- not even a read.
+///
+/// `meta.json` is a file an operator can edit and a version that knew other levels can write.
+/// Read is granted by the levels in `FEDERATION_LEVELS`, not by the accident of not being
+/// `write`, so an unknown level is refused on both kinds of route.
+#[tokio::test]
+async fn a_level_this_daemon_never_stored_permits_nothing() {
+    let state = test_state();
+    let (fingerprint, key) = federation_peer_at_level(&state, "admin");
+    let router = federation_router(state);
+
+    let (read_status, read_body) =
+        call(&router, signed_call(&fingerprint, &key, "GET", "/federation/whoami", b"")).await;
+    assert_eq!(read_status, StatusCode::FORBIDDEN, "an unknown level read: {read_body}");
+    let refusal: Value = serde_json::from_str(&read_body).expect("json");
+    assert_eq!(refusal["level"], "admin", "the refusal names what is stored: {read_body}");
+    assert_eq!(refusal["required"], "read", "and what the route needed: {read_body}");
+
+    let (write_status, write_body) =
+        call(&router, signed_call(&fingerprint, &key, "POST", WRITE_PROBE, b"{}")).await;
+    assert_eq!(write_status, StatusCode::FORBIDDEN, "an unknown level wrote: {write_body}");
+}
+
+/// The refusal is logged as "refused by level", and never as an authentication failure.
+///
+/// The distinction is the remedy: "not authorised" sends an operator to pairing, and pairing a
+/// peer that is already paired fixes nothing. The phrase is asserted directly because it is the
+/// one thing an operator greps for after reading the 403.
+#[test]
+fn a_level_refusal_is_logged_as_a_level_refusal() {
+    let line = level_refusal_log("read", "write");
+
+    assert!(line.contains("refused by level"), "the log line must name the cause: {line}");
+    assert!(line.contains("read") && line.contains("write"), "and both levels: {line}");
+    for wrong in ["not authorised", "unauthorized", "authentication"] {
+        assert!(
+            !line.contains(wrong),
+            "a level refusal must not read like an authentication failure ({wrong}): {line}"
+        );
+    }
+}
+
+/// A handler cannot run without the guard, so it cannot answer an unverified caller.
+///
+/// Mounted directly, with no guard layer: this is the wiring fault the extractor exists to make
+/// impossible, and the answer must be a refusal rather than a panic or an answer.
+#[tokio::test]
+async fn a_route_without_its_guard_refuses_instead_of_answering() {
+    let state = test_state();
+    let unguarded = Router::new()
+        .route("/federation/whoami", axum::routing::get(federation_whoami))
+        .with_state(state);
+
+    let (status, body) = call(&unguarded, get("/federation/whoami", None, None)).await;
+
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "an unguarded route answered: {body}");
+}
+
+/// Every entry in the list names an access, and the only write entries are test-only.
+///
+/// The list is the single source: this asserts the shape it promises rather than re-reading the
+/// router, and it is what makes "an unmarked route does not compile" a claim about a list that
+/// exists rather than about a comment.
+#[test]
+fn the_route_list_is_the_only_place_a_route_is_declared() {
+    let mut reads: Vec<&str> = Vec::new();
+    let mut writes: Vec<&str> = Vec::new();
+    for route in FEDERATION_ROUTES {
+        match route.access {
+            peers::Access::Read => reads.push(route.path),
+            peers::Access::Write => writes.push(route.path),
+        }
+    }
+
+    assert_eq!(
+        reads,
+        vec!["/federation/whoami", "/federation/peers"],
+        "both product routes are reads: none of them may become a write by accident"
+    );
+    assert_eq!(
+        writes,
+        vec![WRITE_PROBE],
+        "the only write route is the test probe: a product write route must be added here, \
+         deliberately, with the level it needs"
     );
 }
 

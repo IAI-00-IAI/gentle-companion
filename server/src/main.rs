@@ -729,19 +729,33 @@ async fn start_tls_listener(state: AppState, mode: tls::TlsMode, port: u16) {
 ///
 /// One place, because every federation route must refuse the same requests the same way:
 /// a second copy would drift, and a route that refused less would be the way in.
+///
+/// The **method, the path and the body** are the ones the request actually carries, and all
+/// three are covered by the signature (`federation_auth::SignedRequest::canonical`). Passing
+/// anything else is not a cosmetic mistake. This function used to pass a hard-coded `"GET"`
+/// and an empty body, so it verified a signature made over a GET while accepting the POST and
+/// the payload that arrived: a peer could take a signature it had legitimately made for
+/// `GET /federation/whoami` and spend it on any route, with any body, inside the window. A
+/// signature that has to be remade for the request it accompanies is the whole difference
+/// between an authorization and a bearer token.
+///
+/// The body is read once, before this is called, and the same bytes reach the handler:
+/// re-reading a body after verification would check one payload and act on another.
 async fn verified_federation_caller(
     state: &AppState,
-    headers: &axum::http::HeaderMap,
+    method: &Method,
     path: &str,
+    body: &[u8],
+    headers: &axum::http::HeaderMap,
 ) -> Result<federation_auth::Peer, axum::response::Response> {
     let header = |name: &'static str| headers.get(name).and_then(|value| value.to_str().ok());
-    // GET, so the body is empty and hashes the empty string. The path is the one the route
-    // is mounted at, spelled the way the router spells it: a signature covers the path, so
-    // a mismatch here refuses every caller.
+    // The path is the one the route is mounted at, spelled the way the router spells it: a
+    // signature covers the path, so a mismatch here refuses every caller. The method comes
+    // from the request, as `canonical` writes it, and the body is the one received.
     let request = match federation_auth::SignedRequest::from_parts(
-        "GET",
+        method.as_str(),
         path,
-        &[],
+        body,
         header(federation_auth::HEADER_KEY),
         header(federation_auth::HEADER_TIME),
         header(federation_auth::HEADER_NONCE),
@@ -767,17 +781,243 @@ async fn verified_federation_caller(
     }
 }
 
+/// How large a body a federated request may carry.
+///
+/// The guard has to hash the body to check the signature, so it has to hold it, and holding an
+/// unbounded one would let a stranger spend this daemon's memory before proving anything.
+const FEDERATION_BODY_LIMIT: usize = 1024 * 1024;
+
+/// What the guard proved about the caller, and the only way a handler may know it.
+///
+/// A route that read the headers and verified them itself would be a second verifier, and the
+/// second one is always the weaker one. Handing this in means a handler cannot run without the
+/// guard having run, and cannot see a caller the guard did not verify and permit.
+#[derive(Clone, Debug)]
+// Read by the test-only write route, which is the only route that acts on the identity rather
+// than merely requiring one. In a release build both product routes read only the fact that a
+// caller was verified, so the fields are written and not read -- and that is the state the
+// surface is in until a product write route exists.
+#[allow(dead_code)]
+struct FederationCaller {
+    /// Hex sha256 of the caller's signing key, as its signature proved it.
+    fingerprint: String,
+    /// The level **this** daemon stores for that fingerprint: what we allow it to do to us,
+    /// never what it allows us. Carried rather than re-read so a write handler acts on the
+    /// record that was checked instead of a second read of the same file.
+    level: String,
+}
+
+/// Fails closed: no guard, no caller.
+///
+/// Reading the extension optionally and carrying on when it is absent would make a route that
+/// was never guarded answer a stranger, and nothing in the response would say so. Reaching the
+/// missing arm is a wiring fault, so it is logged as one and answered with the same 401 as any
+/// other refusal: the caller learns nothing, and the operator gets a line naming the fault.
+impl axum::extract::FromRequestParts<AppState> for FederationCaller {
+    type Rejection = axum::response::Response;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        match parts.extensions.get::<FederationCaller>() {
+            Some(caller) => Ok(caller.clone()),
+            None => {
+                eprintln!(
+                    "gentle-companion-server: a federation route was reached without its access \
+                     guard; refusing rather than answering an unverified caller"
+                );
+                Err(refused_federation_request(&federation_auth::AuthError::UnknownPeer))
+            }
+        }
+    }
+}
+
+/// What the guard needs to know about the route it is guarding.
+///
+/// The path is here and not read from the request because it is what the **signature** covers:
+/// the router matches `/federation/whoami` however the caller spelled it in the URI, and the
+/// canonical string has to be rebuilt with the path both sides agreed on.
+#[derive(Clone)]
+struct FederationGuard {
+    state: AppState,
+    path: &'static str,
+    access: peers::Access,
+}
+
+/// Prove who is calling, then read what **we** allow them to do, then permit or refuse.
+///
+/// Three steps in that order, and the order is the design:
+///
+/// 1. The signature is checked over the real method, path and body. This says *who*.
+/// 2. The level is read from our own registry, through `peers::get`, so it is the same record
+///    the console displays. This says *what we allow them* -- never what they allow us, which
+///    lives in their registry and is not visible from here.
+/// 3. `peers::permits` decides. An explicit list, not "anything that is not GET": a route added
+///    tomorrow is denied until someone adds the arm that permits it.
+///
+/// It is not enforced on the tunnel. `--allow` says "this key may open the pipe", not "this key
+/// may write"; enforcing a level there would be theatre with the appearance of security,
+/// because the pipe carries whatever the peer asks the daemon for.
+async fn federation_access_guard(
+    axum::extract::State(guard): axum::extract::State<FederationGuard>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let (mut parts, body) = request.into_parts();
+    // Read once. The bytes verified here are the bytes the handler receives.
+    let body = match axum::body::to_bytes(body, FEDERATION_BODY_LIMIT).await {
+        Ok(bytes) => bytes,
+        Err(_) => return refused_federation_body(),
+    };
+
+    let caller = match verified_federation_caller(
+        &guard.state,
+        &parts.method,
+        guard.path,
+        &body,
+        &parts.headers,
+    )
+    .await
+    {
+        Ok(caller) => caller,
+        Err(refusal) => return refusal,
+    };
+
+    let peers_dir = guard.state.data_dir.join("peers");
+    let fingerprint = caller.fingerprint.clone();
+    let registered = tokio::task::spawn_blocking(move || peers::get(&peers_dir, &fingerprint)).await;
+    let level = match registered {
+        Ok(Ok(Some(peer))) => peer.meta.level,
+        // A signature that verified against a directory this registry cannot read is a registry
+        // fault, not a verdict about the caller. A 403 would blame the peer's level for a broken
+        // file, and a 401 would say "not a peer" about one that just proved it is.
+        Ok(Ok(None)) | Err(_) => {
+            eprintln!(
+                "gentle-companion-server: a verified caller has no readable record in the peer \
+                 registry; refusing"
+            );
+            return peer_registry_unreadable("the caller's own record could not be read");
+        }
+        Ok(Err(error)) => return peer_registry_unreadable(&error),
+    };
+
+    if !peers::permits(&level, guard.access) {
+        return refused_federation_level(&level, guard.access.required_level());
+    }
+
+    parts
+        .extensions
+        .insert(FederationCaller { fingerprint: caller.fingerprint, level });
+    next.run(Request::from_parts(parts, axum::body::Body::from(body)))
+        .await
+}
+
+/// A body the guard could not read, or one too large to hash.
+///
+/// Refused rather than passed through: the signature covers the body, so a body that was not
+/// read is a body that was not verified.
+fn refused_federation_body() -> axum::response::Response {
+    use axum::response::IntoResponse;
+    eprintln!("gentle-companion-server: federation request body unreadable or over the limit");
+    (
+        axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+        axum::Json(serde_json::json!({ "error": "malformed federation request" })),
+    )
+        .into_response()
+}
+
+/// One entry of the federation surface: where it is, how it is reached, who may reach it.
+///
+/// `access` has no default and no `Option`, so an entry cannot be written without deciding it:
+/// a route added to this list does not compile until its author says read or write. The handler
+/// is not stored because an `async fn` returns a distinct type per function and a list has one
+/// type; `federation_handler` pairs each entry with its handler as the router is built.
+#[derive(Clone, Copy)]
+struct FederationRoute {
+    path: &'static str,
+    method: axum::routing::MethodFilter,
+    access: peers::Access,
+}
+
+/// **The single list** of what the federation surface answers and what each answer requires.
+///
+/// An explicit list per operation, not a rule of thumb. Read for any level this daemon stores:
+/// listing peers, reading activity, reading identity, measuring a peer. Write for `write` only:
+/// anything that changes this daemon's state at the peer's request.
+///
+/// There is deliberately **no product write route today**: with no write operation on this
+/// surface the list says so. `POST /federation/write-probe` below exists only in a test build,
+/// so the refusal path is provably reachable before the first real write route arrives.
+const FEDERATION_ROUTES: &[FederationRoute] = &[
+    FederationRoute {
+        path: "/federation/whoami",
+        method: axum::routing::MethodFilter::GET,
+        access: peers::Access::Read,
+    },
+    FederationRoute {
+        path: "/federation/peers",
+        method: axum::routing::MethodFilter::GET,
+        access: peers::Access::Read,
+    },
+    // Test only, and the only `Access::Write` in the daemon. Reaching this handler is the proof;
+    // it writes nothing. The day a real write route exists, this arm disappears and that route
+    // takes its place in the list, with the same guard, signature check and registry read.
+    #[cfg(test)]
+    FederationRoute {
+        path: "/federation/write-probe",
+        method: axum::routing::MethodFilter::POST,
+        access: peers::Access::Write,
+    },
+];
+
+/// The handler for one route, at the method its entry declares.
+///
+/// The method comes from the entry and not from the handler, so an entry that says `GET` and a
+/// handler mounted on `POST` cannot be two declarations of one thing.
+fn federation_handler(method: axum::routing::MethodFilter, path: &str) -> axum::routing::MethodRouter<AppState> {
+    // One `MethodRouter` per arm, built here rather than a handler chosen and mounted later:
+    // `MethodRouter` erases the handler's type, which is what lets a `match` return one type for
+    // three different `async fn`s.
+    match path {
+        "/federation/whoami" => axum::routing::on(method, federation_whoami),
+        "/federation/peers" => axum::routing::on(method, federation_peers),
+        #[cfg(test)]
+        "/federation/write-probe" => axum::routing::on(method, federation_write_probe),
+        // Unreachable: this is only called with paths taken from `FEDERATION_ROUTES`.
+        other => unreachable!("no handler for the federation route {other}"),
+    }
+}
+
+/// The only write route in this daemon, and it exists only in a test build.
+///
+/// It changes nothing: reaching this code is the whole point. It runs the same guard, the same
+/// signature check and the same registry read a real write route would, so a test can show a
+/// `read` peer refused today instead of on the day the first write route lands -- when it lands,
+/// the same `Access::Write` entry covers it. **The write side of the guard is therefore reachable
+/// only by a test today**; both product routes are reads.
+#[cfg(test)]
+async fn federation_write_probe(caller: FederationCaller) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    axum::Json(serde_json::json!({
+        "written": true,
+        "fingerprint": caller.fingerprint,
+        "level": caller.level,
+    }))
+    .into_response()
+}
+
 async fn federation_whoami(
     axum::extract::State(state): axum::extract::State<AppState>,
-    headers: axum::http::HeaderMap,
+    caller: FederationCaller,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
 
-    // The caller is verified and then not used: this route answers about this machine, and
-    // the caller only has to be someone we trust to hear it.
-    if let Err(refusal) = verified_federation_caller(&state, &headers, "/federation/whoami").await {
-        return refusal;
-    }
+    // The caller is verified and then not used: this route answers about this machine, and the
+    // caller only has to be someone we trust to hear it. The guard already checked that this
+    // level permits a read; this extraction is what makes it impossible to answer a caller the
+    // guard never saw.
+    let _ = caller;
     // Reporting the caller's fingerprint here would answer "my identity" with theirs, so
     // every comparison would fail -- and with one identity in the tests both values are the
     // same, which is why no test saw it.
@@ -861,13 +1101,13 @@ fn peer_registry_unreadable(error: &str) -> axum::response::Response {
 /// nothing was asked, and saying "offline" would name a cause nobody measured.
 async fn federation_peers(
     axum::extract::State(state): axum::extract::State<AppState>,
-    headers: axum::http::HeaderMap,
+    caller: FederationCaller,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
 
-    if let Err(refusal) = verified_federation_caller(&state, &headers, "/federation/peers").await {
-        return refusal;
-    }
+    // Every peer below is measured for this daemon's owner, not for the caller: the caller
+    // needed `read`, and the guard already decided that.
+    let _ = caller;
 
     let peers = match peers::list_peers(&state.data_dir.join("peers")) {
         Ok(peers) => peers,
@@ -1319,8 +1559,8 @@ async fn api_federation_measure(
     axum::Json(peer_report(&peer, Some(&measurement), NOT_MEASURED_REASON)).into_response()
 }
 
-/// One refusal shape for every cause. The cause is logged, never returned: a caller who
-/// is not a peer learns that it was refused, not which field it got wrong.
+/// One refusal shape for every authentication cause. The cause is logged, never returned: a
+/// caller who is not a peer learns that it was refused, not which field it got wrong.
 fn refused_federation_request(error: &federation_auth::AuthError) -> axum::response::Response {
     use axum::response::IntoResponse;
     eprintln!("gentle-companion-server: federation request refused ({}): {}", error.cause(), error.public_message());
@@ -1331,13 +1571,59 @@ fn refused_federation_request(error: &federation_auth::AuthError) -> axum::respo
         .into_response()
 }
 
+/// A refusal because of the level, and **not** an authentication failure.
+///
+/// Three things keep the two apart, and all three matter: the status is 403 rather than 401, the
+/// body carries the level stored here and the level the route requires instead of a generic
+/// "not authorised", and the log line says "refused by level". Confusing them makes an
+/// operator apply the wrong remedy -- pairing a peer that is already paired, instead of raising
+/// its level -- and a body without the two values gives that operator nothing to act on.
+///
+/// `level` is what we store for this peer, `required` is what the route it reached needs. Both
+/// are facts about this daemon's own registry, so reporting them tells the peer nothing it could
+/// not already infer from being refused.
+fn refused_federation_level(level: &str, required: &str) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    eprintln!("gentle-companion-server: {}", level_refusal_log(level, required));
+    (
+        axum::http::StatusCode::FORBIDDEN,
+        axum::Json(serde_json::json!({ "level": level, "required": required })),
+    )
+        .into_response()
+}
+
+/// The line a level refusal writes.
+///
+/// A function and not an inline `eprintln!` so the wording can be asserted: "refused by level"
+/// is the phrase an operator greps for, and the two words that must never appear here are the
+/// ones the authentication refusal uses, because they send the operator to pair a peer that is
+/// already paired instead of raising its level.
+fn level_refusal_log(level: &str, required: &str) -> String {
+    format!("federation request refused by level (stored {level:?}, required {required:?})")
+}
+
 /// The federation surface. Its own router on its own listener, never merged into the
 /// device router: a merged route is a route reachable from the wrong port.
+///
+/// Built **from [`FEDERATION_ROUTES`]**, and every entry gets a `FederationGuard` carrying the
+/// access that entry names. A route cannot enter that list without an access -- the field has no
+/// default -- and it is the router that applies the guard, so a handler author never mounts one
+/// and can never forget to.
 fn federation_router(state: AppState) -> Router {
-    Router::new()
-        .route("/federation/whoami", get(federation_whoami))
-        .route("/federation/peers", get(federation_peers))
-        .with_state(state)
+    let mut router = Router::new();
+    for route in FEDERATION_ROUTES {
+        let guard = FederationGuard {
+            state: state.clone(),
+            path: route.path,
+            access: route.access,
+        };
+        router = router.route(
+            route.path,
+            federation_handler(route.method, route.path)
+                .layer(middleware::from_fn_with_state(guard, federation_access_guard)),
+        );
+    }
+    router.with_state(state)
 }
 
 fn local_router(state: AppState) -> Router {
