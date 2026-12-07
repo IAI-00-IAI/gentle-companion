@@ -417,7 +417,10 @@
         hasMore: () => companion.hasOlderActivity(id),
         loadOne: () => companion.loadOlderActivity(id),
         cancelled: () => olderChainCancelled(container),
-        maxPages: 3
+        // One page per gesture. The window is 300 entries, so three pages would bring 150 and
+        // discard 150 at the other end: the scroll would move by tens of thousands of pixels in
+        // one step. One page of 50 slides; three jump. Raise it only with a measurement.
+        maxPages: 1
       });
       // An empty chain that was not cancelled is a fetch that produced nothing while
       // the daemon still said more existed: worth showing, and not retried.

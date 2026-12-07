@@ -92,7 +92,7 @@ test('the older-page gesture is a backfill chain, not a single fetch', () => {
 	assert.match(page, /hasMore: \(\) => companion\.hasOlderActivity\(id\)/, 'the backend answer is asked, not cached');
 	assert.match(page, /loadOne: \(\) => companion\.loadOlderActivity\(id\)/, 'one page per call');
 	assert.match(page, /cancelled: \(\) => olderChainCancelled\(container\)/, 'the chain needs a cancellation predicate');
-	assert.match(page, /maxPages: 3/, 'one gesture is capped');
+	assert.match(page, /maxPages: 1/, 'one gesture fetches one page, because the window is 300 and three pages would jump the scroll');
 });
 
 test('cancellation means the reader left the top, not that the position moved', () => {

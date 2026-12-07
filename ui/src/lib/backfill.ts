@@ -24,7 +24,14 @@ export interface BackfillOptions {
   loadOne: () => Promise<boolean>;
   /** True when the reader has left the top of the feed and the chain should stop. */
   cancelled: () => boolean;
-  /** Pages one gesture may fetch. Three: enough to feel continuous, few enough to stay a gesture. */
+  /**
+   * Pages one gesture may fetch. Defaults to 1.
+   *
+   * Not 3: the feed keeps a 300-entry window, so three pages bring 150 and discard 150 at the far
+   * end, and the scroll moves by tens of thousands of pixels in one step. One page of 50 slides;
+   * three jump. Raise this only with a measurement of how the scroll behaves, not because it feels
+   * smoother to fetch more.
+   */
   maxPages?: number;
 }
 
@@ -36,7 +43,7 @@ export interface BackfillOptions {
  * apart -- `0` with `hasMore()` true and no cancellation means the first load produced nothing,
  * which is an error worth showing; `0` because the reader left is nothing to report.
  */
-export async function backfill({ hasMore, loadOne, cancelled, maxPages = 3 }: BackfillOptions): Promise<number> {
+export async function backfill({ hasMore, loadOne, cancelled, maxPages = 1 }: BackfillOptions): Promise<number> {
   let fetched = 0;
   // Before the first page: a reader who is already back down should not cause a read.
   if (cancelled()) return 0;
