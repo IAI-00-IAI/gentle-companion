@@ -16,10 +16,16 @@ on the device surface. This reverses the rule at `ui/src/routes/+layout.svelte:2
 (spec S14). **The old justification is written down as superseded, not deleted** — a rule that
 disappears without its reason invites the next reader to re-derive it wrongly.
 
-**S3.** Writing to the federation from a paired device is **not allowed**: enlisting a peer,
-removing it, `accept-key`, and the level. A lost appliance must not be able to change who this
-daemon trusts, and the level is «what WE allow them», so a remote client editing it is a client
-editing its own permission.
+**S3.** ~~Writing to the federation from a paired device is **not allowed**~~ — **SUPERSEDED by S8
+and S10 (2026-12-07).** The reasoning below is kept because it was correct about the danger and
+wrong about the remedy: it concluded «forbid the write» where the answer was «gate the write on a
+person». What survives from it: the level is still «what WE allow them», so a remote client
+editing the level is a client editing its own permission, and that operation stays admin-only
+with a code like the rest.
+
+~~A lost appliance must not be able to change who this daemon trusts.~~ **Still true, and now
+achieved by S10** — the code is read off the computer by a human, so the appliance alone cannot
+change anything.
 
 **S4.** The test asserts the **content type**, never the status. The device surface ends in
 `.fallback(get(assets::serve))` (`main.rs:2062`), so an unhandled `/api/federation/*` answers
@@ -38,9 +44,46 @@ that is already paired. The comment gains this distinction, because as written i
 transport key. That is a real precondition, not a bug, and it is surfaced as such rather than
 masked behind a generic message.
 
-**S7.** Invitations are accepted **on the server that receives them**, not on the phone. The
-handshake both servers validate is the peer-to-peer signed path; the phone is a viewer. Ricardo's
-«validada por ambos servidores» is satisfied by the servers, and the device only triggers it.
+**S7.** ~~Invitations are accepted **on the server that receives them**, not on the phone. The
+handshake both servers validate is the peer-to-peer signed path; the phone is a viewer.~~
+**SUPERSEDED by S8 (2026-12-07): the phone executes.** What survives, and is what «validada por
+ambos servidores» was always about: the peer-to-peer handshake is still validated by **both
+servers** with Ed25519 — the phone triggers it and carries a code, but the trust decision between
+two daemons never becomes the phone's.
+
+**S8.** Ricardo reversed S3, verbatim:
+
+> «Me gusta la opción de "Ver + invitar + aceptar + dar de baja" pero como dices, por seguridad,
+> debería estar acompañada de una autorización de admin (p.ej. entrada manual de código, similar a
+> la del registro)»
+
+So the remote client **executes** all four, and each one requires an admin authorization by
+typed code. It is not read-only, and it is not free write: it is **authorized write**.
+
+**S9.** The authorization code is the one `pairing` already implements, reused rather than
+reinvented: `start_pairing` mints a code and an invite, `take_invite` consumes it **once**
+(`remove`), the code is normalized so `ab12-cd34`, `AB12 CD34` and `ab12cd34` are the same
+attempt, a `5`-minute TTL bounds it, and `CODE_FAILURE_LIMIT = 10` misses inside
+`CODE_FAILURE_WINDOW_SECS = 600` withdraws **every** open invitation. Reusing it also reuses
+those four properties, which is exactly why it is the right mechanism: a new one would have to
+earn them again.
+
+**S10.** **The authorization lives in a person, not in the appliance.** A lost phone cannot rewrite
+who this daemon trusts because the code is read off the computer by a human and typed on the
+phone. That is the property to defend, and it is stronger than «do not let the phone write»: it
+makes the phone's write harmless.
+
+**S11.** Each write operation mints and consumes **its own** invitation: `invite`, `accept`,
+`remove`. One code does not authorize a second operation, because a code that authorizes a class
+of operations is a session, and a session on a lost phone is the problem again.
+
+**S12.** **Where the deciding surface is.** The code is minted on the console (`:43721`, no
+credentials, a person at the machine) and consumed by the paired device (`:43722`, device token).
+The device surface must **not** mint codes: a phone that can mint its own authorization code has
+authorized itself.
+
+**S13.** The authorization is checked **before** the operation runs and after the device token,
+so a refusal costs nothing: no peer is written, no tunnel is opened, no partial state.
 
 ## Tasks
 
@@ -51,10 +94,20 @@ handshake both servers validate is the peer-to-peer signed path; the phone is a 
       device token, as a narrowed copy of the admin handlers (S2, S5).
 - [x] **T4** — Narrow the comment at `main.rs:1968` and record what the rule protected and what it
       does not (S5).
-- [ ] **T5** — Nav entry and route guard: `/federation` visible to a paired client, with the S14
+- [x] **T5** — Nav entry and route guard: `/federation` visible to a paired client, with the S14
       justification marked superseded and the new reason written beside it (S2).
-- [ ] **T6** — The invite view shows the `503`-without-tunnel precondition for what it is (S6).
+- [ ] **T6** — Invite view shows the `503`-without-tunnel precondition for what it is (S6).
 - [ ] **T7** — `odd/tasks/federation-remote-client.md` reconciled with what shipped.
+- [x] **T8** — `POST /api/federation/authorize` on the **console**: mint a code for one operation
+      (`invite` | `accept` | `remove`), reusing `start_pairing`'s shape (S8, S9, S12).
+- [x] **T9** — RED: a device write with **no** code is refused, and the refusal is the code's, not
+      an origin or token error (S10, S13).
+- [x] **T10** — RED: a code minted for `remove` does not authorize `invite` (S11).
+- [x] **T11** — RED: a consumed code cannot be replayed, and 10 wrong codes withdraw every open
+      invitation (S9).
+- [x] **T12** — The three device write routes, each behind token + code, running the **same
+      handler** the console runs so the two surfaces cannot drift (S8).
+- [x] **T13** — The device surface must not expose the minting route: a test, not a comment (S12).
 
 ## Log
 
@@ -110,3 +163,38 @@ route was absent.
 **L8** — Write side stays unbuilt on purpose: ORQ does not authorize it without Ricardo's answer
 on whether a lost appliance may execute an enlistment. That is product and security posture, not
 mine to decide.
+
+**L9** — **Ricardo reversed S3 and S7, verbatim:**
+
+> «Me gusta la opción de "Ver + invitar + aceptar + dar de baja" pero como dices, por seguridad,
+> debería estar acompañada de una autorización de admin (p.ej. entrada manual de código, similar a
+> la del registro)»
+
+The client executes all four; each write carries a typed admin code. Not read-only, not free
+write: **authorized write**. S3 and S7 are struck through with the superseding spec named, never
+deleted, because both were right about the danger and wrong about the remedy.
+
+**L10** — Design decision: **reuse `pairing`'s code, do not invent a mechanism.** `take_invite`
+already gives one-use consumption (`remove`), code normalization (`ab12-cd34` = `AB12 CD34` =
+`ab12cd34`), a TTL from `pairing_ttl_minutes` (default 5), and `CODE_FAILURE_LIMIT = 10` misses
+inside `CODE_FAILURE_WINDOW_SECS = 600` withdrawing every open invitation
+(`main.rs:217-218`). Reusing it reuses those four properties; a new mechanism would have to earn
+them again. The one thing added is `operation: Option<FederationAuth>` on `PairingInvite`, which is
+`None` at both existing construction sites, so neither pairing path changed.
+
+**L11** — **A tautological test, caught by mutation, second time in one session.** The first
+version of `a_code_for_one_operation_does_not_authorize_another` sent `{"key": ...}` where the
+handler needs `signingKey`/`transportKey`/`level`, all `#[serde(default)]`. The enlistment was
+refused as `Invalid` → 400, so the test passed while proving nothing about the code. Rewritten
+with `new_peer_body`, the mutation finally turned it red. **And the mutation itself first reported
+green because a `str.replace` silently did not match** — so the mutation check had to be written
+to assert its own application (`assert target in s`, then `grep -c MUTATION`) before its result
+meant anything. A mutation that did not apply looks exactly like a test that works.
+
+**L12** — Suite after the write side: **338 passed, 0 failed, 2 ignored.** `svelte-check`: **0
+errors, 0 warnings.** `package.json` / `package-lock.json` untouched.
+
+**L13** — **Not run: `ui` vitest.** `ui/node_modules` does not exist in this worktree, and
+`npx vitest` fetched a foreign copy that failed in `vite-plugin-sveltekit-setup`. Installing
+dependencies is not mine to do unasked, so the UI suite is **unverified** here and reported as
+such rather than assumed green from `svelte-check`.

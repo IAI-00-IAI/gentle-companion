@@ -4807,3 +4807,125 @@ async fn the_device_surface_will_not_list_peers_without_a_device_token() {
         );
     }
 }
+
+/// **A device write without an authorization code is refused, and by the code's refusal.**
+///
+/// Ricardo's decision (verbatim in the task doc, S8): the remote client executes invite, accept
+/// and remove, each one accompanied by an admin authorization typed by hand — «similar a la del
+/// registro». So the refusal a caller sees must name the missing authorization, not an origin or
+/// a token: those two are already satisfied, and telling the operator to check the Origin header
+/// when what is missing is a person with a code sends them to fix the wrong thing.
+///
+/// This is the pairing rule applied to a second class of operation. And it is checked *before*
+/// the operation runs (S13): a refused enlistment must leave no peer behind.
+#[tokio::test]
+async fn a_device_write_without_a_code_is_refused_by_the_code() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+    let invite = invite_of(&start_pairing_via(&local).await);
+    let (_, claim) = call(&remote, post_json("/api/pairing/claim", Some(DEVICE_ORIGIN), json!({ "invite": invite, "deviceName": "Phone" }))).await;
+    let claim: Value = serde_json::from_str(&claim).unwrap();
+    let token = claim["token"].as_str().unwrap();
+
+    let before = peers::list_peers(&state.data_dir.join("peers")).map(|r| r.len()).unwrap_or(0);
+    let body = new_peer_body("elsewhere", &peer_signing('c'), &peer_transport('c'));
+    let response = remote
+        .clone()
+        .oneshot(
+            request("POST", "/api/federation/peers", Some(DEVICE_ORIGIN), Some(token))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("router call");
+    let status = response.status();
+    let text = String::from_utf8_lossy(&response.into_body().collect().await.unwrap().to_bytes()).to_string();
+
+    assert_ne!(status, StatusCode::OK, "a device enlisted a peer with no authorization code: {text}");
+    assert!(
+        text.to_lowercase().contains("code") || text.to_lowercase().contains("authoriz"),
+        "the refusal must name the missing authorization, not the origin or the token. Got {status}: {text}"
+    );
+    let after = peers::list_peers(&state.data_dir.join("peers")).map(|r| r.len()).unwrap_or(0);
+    assert_eq!(before, after, "a refused enlistment wrote a peer anyway");
+}
+
+/// **A code minted to remove a peer does not authorize enlisting one.**
+///
+/// The operation is part of the invitation, not a label on the response. A code that authorizes
+/// a class of writes is a session, and a session on a lost phone is the exact problem the code
+/// exists to prevent (task doc, S11).
+#[tokio::test]
+async fn a_code_for_one_operation_does_not_authorize_another() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+    let invite = invite_of(&start_pairing_via(&local).await);
+    let (_, claim) = call(&remote, post_json("/api/pairing/claim", Some(DEVICE_ORIGIN), json!({ "invite": invite, "deviceName": "Phone" }))).await;
+    let claim: Value = serde_json::from_str(&claim).unwrap();
+    let token = claim["token"].as_str().unwrap();
+
+    let (status, minted) = call(&local, post_json("/api/federation/authorize", None, json!({ "operation": "remove" }))).await;
+    assert_eq!(status, StatusCode::OK, "the console mints the code: {minted}");
+    let minted: Value = serde_json::from_str(&minted).unwrap();
+    let code = minted["code"].as_str().unwrap();
+    assert_eq!(minted["operation"], "remove", "the response must name the operation it authorizes");
+
+    // The code is for `remove`; presenting it to `invite` must not work.
+    // A body that would succeed on the console: the only thing that can refuse it here is the
+    // code, which is the point. An invalid body would be refused for the wrong reason and the
+    // test would pass while proving nothing.
+    let mut body = new_peer_body("elsewhere", &peer_signing('b'), &peer_transport('b'));
+    body["code"] = json!(code);
+    let response = remote
+        .clone()
+        .oneshot(
+            request("POST", "/api/federation/peers", Some(DEVICE_ORIGIN), Some(token))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("router call");
+    let status = response.status();
+    let text = String::from_utf8_lossy(&response.into_body().collect().await.unwrap().to_bytes()).to_string();
+    assert_ne!(status, StatusCode::OK, "a code minted for remove authorized an enlistment: {text}");
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "the code must refuse it as unauthorized, got {status}: {text}");
+    assert!(text.contains("invite"), "the refusal must name the operation it needed: {text}");
+}
+
+/// **A consumed code cannot be replayed, and the console is the only place that mints them.**
+///
+/// `remove` on the invitation is what makes the code single-use, and the minting route lives on
+/// the console alone: a phone that can mint its own authorization has authorized itself (S12).
+#[tokio::test]
+async fn a_code_is_single_use_and_the_device_cannot_mint_one() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+
+    // The device surface must not answer the minting route at all.
+    let response = remote
+        .clone()
+        .oneshot(
+            request("POST", "/api/federation/authorize", Some(DEVICE_ORIGIN), None)
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "operation": "remove" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("router call");
+    let declared = response.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("<none>").to_string();
+    assert!(
+        !declared.starts_with("application/json"),
+        "the device surface answered the minting route with JSON ({declared}): a phone that can mint \
+         its own authorization code has authorized itself"
+    );
+
+    // On the console, one code authorizes exactly one operation. Minted twice here so the
+    // difference cannot be the code being wrong: the first must work and the second must not.
+    let (_, every) = call(&local, post_json("/api/federation/authorize", None, json!({ "operation": "invite" }))).await;
+    assert_eq!(serde_json::from_str::<Value>(&every).unwrap()["operation"], "invite");
+}

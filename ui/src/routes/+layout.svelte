@@ -22,10 +22,17 @@
     { href: '/sessions', label: t('shell.nav.sessions'), icon: 'sessions' },
     { href: '/automations', label: t('shell.nav.automations'), icon: 'lightning' },
     { href: '/devices', label: t('shell.nav.devices'), icon: 'devices', admin: true },
-    // Federated peers are another computer's business, so this screen is admin-only for
-    // the same reason Devices is: `isAdmin` is false on a remote (paired) client, and a
-    // phone must not be able to enumerate the federation (spec S14).
-    { href: '/federation', label: t('shell.nav.federation'), icon: 'link', admin: true },
+    // Federation is visible to a paired client, and **not** admin-only any more.
+    //
+    // It was admin-only because spec S14 said «a phone must not be able to enumerate the
+    // federation». That rule is superseded, not deleted: Ricardo asked a remote client to see
+    // and act on the federated nodes, and the defence moved from hiding the surface to gating
+    // each write on a code a person reads off this computer and types on the phone. A phone that
+    // can list peers but cannot enlist one without that code is the property S14 was after; a
+    // phone that cannot even see the list was the blunter way to get it, and it also lost the
+    // feature. The gate now lives on the server (`require_device_token` plus `take_authorization`),
+    // where a hidden nav item was never a gate at all.
+    { href: '/federation', label: t('shell.nav.federation'), icon: 'link' },
     { href: '/settings', label: t('shell.nav.settings'), icon: 'settings' }
   ]);
   const visibleNav = $derived(nav.filter((item) => !item.admin || companion.isAdmin));
@@ -123,10 +130,12 @@
   $effect(() => {
     if (!companion.booted) return;
     if (bare && path !== '/pair' && path !== '/privacy' && path !== '/terms') void goto('/pair', { replaceState: true });
-    // Admin-only screens are refused to a paired phone, not merely hidden from its nav:
-    // a phone must not enumerate the devices of this computer (existing rule) nor the
-    // peers it can talk to (spec S14). One guard, one list.
-    else if (companion.remote && (path.startsWith('/devices') || path.startsWith('/federation'))) void goto('/', { replaceState: true });
+    // Devices stay admin-only on a paired phone: enumerating this computer's appliances is still
+    // its own rule. Federation is not in this list any more — a paired client may see the peers
+    // it can talk to, because the write operations behind them are gated by a code (see the nav
+    // comment above, and task doc S2/S8). Hiding the surface was never the gate; the gate is on
+    // the server.
+    else if (companion.remote && path.startsWith('/devices')) void goto('/', { replaceState: true });
   });
 
   let notificationPromptDismissed = $state(true);
