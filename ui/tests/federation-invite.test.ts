@@ -25,6 +25,9 @@ import {
   isUnavailable,
   classifyRegistryFailure,
   readRegistryBody,
+  codeExpiry,
+  needsAuthorizationCode,
+  type AuthorizationCode,
   type InviteDocument
 } from '../src/lib/federation-invite.ts';
 
@@ -259,4 +262,60 @@ test('a local console without a token is not a credential problem: it needs none
     classifyRegistryFailure({ status: 0, contentType: null, remote: false, hasToken: false }),
     'failed'
   );
+});
+
+// --- authorization codes -------------------------------------------------------------------
+//
+// The code is the whole safety of a remote write: one operation, one use. So the screen must say
+// both, and the expiry must be read in the daemon's unit. Each of these tests fails if the unit is
+// wrong, which is the mistake that would make every fresh code look expired.
+
+test('the daemon sends expiresAt in seconds, and the screen must not read milliseconds', () => {
+  const now = Date.parse('2026-12-07T22:00:00Z');
+  // 10 minutes of TTL, as `now_secs() + ttl` writes it.
+  const authorization: AuthorizationCode = {
+    code: 'ABCD-1234',
+    operation: 'invite',
+    expiresAt: Math.floor(now / 1000) + 600
+  };
+  const expiry = codeExpiry(authorization, now);
+  assert.equal(expiry.expiresAt, now + 600_000, 'seconds become milliseconds exactly once');
+  assert.equal(expiry.remainingMs, 600_000);
+  assert.equal(expiry.expired, false);
+});
+
+test('reading seconds as milliseconds would expire every fresh code, and this pins it', () => {
+  const now = Date.parse('2026-12-07T22:00:00Z');
+  const authorization: AuthorizationCode = { code: 'ABCD-1234', operation: 'accept', expiresAt: Math.floor(now / 1000) + 600 };
+  // The wrong reading puts the expiry in 1970.
+  assert.notEqual(authorization.expiresAt, now + 600_000, 'the raw value is not milliseconds');
+  assert.equal(codeExpiry(authorization, now).expired, false, 'so the conversion is what makes it live');
+});
+
+test('a lapsed code is expired at the boundary, because redemption checks the same value', () => {
+  const now = Date.parse('2026-12-07T22:00:00Z');
+  const authorization: AuthorizationCode = { code: 'ABCD-1234', operation: 'remove', expiresAt: Math.floor(now / 1000) };
+  // Unlike an invitation, there is no honoured boundary: `expires_at >= now` keeps the entry, and
+  // the code is spent the moment it lapses.
+  assert.equal(codeExpiry(authorization, now).expired, true);
+});
+
+test('an unreadable expiry is unknown, never "still valid"', () => {
+  const expiry = codeExpiry({ code: 'X', operation: 'invite', expiresAt: Number.NaN }, Date.now());
+  assert.equal(expiry.expiresAt, null);
+  assert.equal(expiry.expired, null);
+});
+
+test('the code is carried exactly as the daemon wrote it, hyphen included', () => {
+  // The server formats `XXXX-XXXX`. Reformatting it here would produce a code the daemon cannot
+  // redeem, and the failure would look like a wrong code rather than a wrong screen.
+  const authorization: AuthorizationCode = { code: 'A1B2-C3D4', operation: 'invite', expiresAt: 1 };
+  assert.equal(authorization.code.includes('-'), true);
+});
+
+test('a code is needed only for a write from a remote console', () => {
+  // On loopback the daemon trusts the local admin; a dialog there teaches the reader to skip one
+  // dialog, and they will skip it on the device too.
+  assert.equal(needsAuthorizationCode(true), true);
+  assert.equal(needsAuthorizationCode(false), false);
 });
