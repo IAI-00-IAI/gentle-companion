@@ -235,3 +235,49 @@ application first (`assert target in s`, then `grep -c MUTATION`):
 
 **L17** — Suite: **341 passed, 0 failed, 2 ignored.** Three files, 264 lines added, 6 removed.
 Not rebased, not merged, not pushed.
+
+**L18** — **A privilege escalation, found while measuring A2 and worse than A2.** `take_authorization`
+matched on `operation == Some(needed)`; `take_invite` matched on the eight characters alone. Both
+read the same `pairings` map, so a code the console minted to authorize an enlistment was a valid
+pairing code:
+
+```
+POST /api/federation/authorize {"operation":"invite"}  -> code
+POST /api/pairing/claim       {"code": <that code>}    -> {"deviceId":"...","token":"636b39cb..."}
+```
+
+**Measured before fixing.** The weaker credential bought the stronger one — a device token opens
+sessions, files and the federation — and it consumed the human's authorization on the way out.
+
+**L19** — **The `Option<operation>` is a type that lies, and the reason is worth its own
+paragraph.** `None` does not mean "no operation"; **`None` means pairing.** A reader who sees
+`Option` and reads "optional" derives that a pairing invite authorizes whatever asks for it, which
+is exactly the hole L18 measured. Written here so the next reader does not have to find it:
+**the field is not optional, it is two variants spelled as an absence.** Two maps would say this in
+the type; one map with a filter says it in a comment, and comments do not fail tests.
+
+**L20** — **The invariant has two directions and only one had a test.** ORQ asked me to check
+rather than assume, and it was missing:
+
+```
+federation code -> pairing   : NO   (a_federation_code_cannot_pair_a_device)
+pairing code    -> federation: NO   (a_pairing_code_cannot_authorize_a_federation_write)  <- added
+```
+
+**A property with one direction is a filter, not a property.** Each is mutated: dropping the
+`operation.is_none()` filter in `take_invite` pairs a device (`{"token": ...}`), and dropping
+`operation == Some(needed)` in `take_authorization` enlists a peer (`201 Created {"label":
+"smuggled"}`). Both directions now fail for their own reason.
+
+**L21** — **A test is not finished until its mutation fails.** Three of my own tests passed today
+for the wrong reason and **all three were found by mutation, none by reading**: a body the registry
+refused as `Invalid` (proving nothing about the code), a mutation whose `replace` never applied
+(proving nothing about anything), and an A2 test that claimed by invitation token instead of by
+code, so it passed with the counters still shared. ORQ's `assert!(reply.contains(&fingerprint))` is
+the fourth of the same family, also found by someone else.
+
+> **A new test does not count as finished until its mutation fails. If it cannot be mutated, its
+> subject cannot be known.**
+
+The reason this belongs here and not in a retrospective: the failure mode is invisible. A test that
+passes for the wrong reason is green, and green is what everyone reads.

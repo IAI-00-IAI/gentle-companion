@@ -5191,3 +5191,69 @@ async fn exhausting_the_federation_brake_does_not_lock_pairing() {
     );
     assert!(body.contains("\"token\""), "the laptop must actually be paired: {body}");
 }
+
+/// **The other half of the invariant: a pairing code must not authorize a federation write.**
+///
+/// `a_federation_code_cannot_pair_a_device` proves one direction. This proves the other, and the
+/// pair is what makes it a property rather than a filter: two kinds of invitation share one map,
+/// so each direction needs its own guard *and* its own test, or the one nobody wrote is the one
+/// that opens.
+///
+/// The guard is `operation == Some(needed)` in `take_authorization`, which is easy to lose on a
+/// refactor because a pairing invite has `operation: None` and "no operation" reads like "any
+/// operation". It is not: `None` **means pairing**. When that field is read as optional, this test
+/// is what turns red.
+#[tokio::test]
+async fn a_pairing_code_cannot_authorize_a_federation_write() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+
+    // A device token first, so the request is not refused for the boring reason.
+    let first = start_pairing_via(&local).await;
+    let (_, claim) = call(&remote, post_json("/api/pairing/claim", Some(DEVICE_ORIGIN), json!({ "invite": invite_of(&first), "deviceName": "Phone" }))).await;
+    let token = serde_json::from_str::<Value>(&claim).unwrap()["token"].as_str().unwrap().to_string();
+
+    // Then a **fresh** pairing invitation, untouched, whose code is the credential under test.
+    // A separate one on purpose: the invitation used to claim above is legitimately consumed by
+    // that claim, so reusing it would measure the claim and not the federation write.
+    let pairing = start_pairing_via(&local).await;
+    let pairing_code = pairing["code"].as_str().unwrap().to_string();
+
+    let mut body = new_peer_body("smuggled", &peer_signing('8'), &peer_transport('8'));
+    body["code"] = json!(pairing_code);
+    let response = remote
+        .clone()
+        .oneshot(
+            request("POST", "/api/federation/peers", Some(DEVICE_ORIGIN), Some(&token))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("router call");
+    let status = response.status();
+    let text = String::from_utf8_lossy(&response.into_body().collect().await.unwrap().to_bytes()).to_string();
+
+    assert_ne!(
+        status,
+        StatusCode::CREATED,
+        "a pairing code authorized a federation enlistment: {status} {text}"
+    );
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "a foreign code must be refused as unauthorized, not {status}: {text}"
+    );
+    assert!(
+        text.contains("invite"),
+        "the refusal must name the operation it needed: {text}"
+    );
+    // And the pairing invitation is still usable: a refused federation write must not consume a
+    // credential it does not own.
+    assert_eq!(
+        state.pairings.read().await.len(),
+        1,
+        "the pairing invitation was consumed by a federation attempt"
+    );
+}
