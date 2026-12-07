@@ -303,7 +303,16 @@ fn write_peer_files(
 /// then leaves either no peer or a complete one, never a half peer that would make the
 /// whole registry unreadable. The staging name starts with `.`, and `list_peers` skips
 /// those names, so a crash between create and rename is invisible to the registry too.
-pub fn add_peer(peers_dir: &Path, request: &NewPeer) -> Result<Peer, AddError> {
+/// Everything about a new peer that can be refused **without writing anything**, in one place, so
+/// a caller can ask "would this be accepted?" before spending something it cannot get back.
+///
+/// The device surface needs exactly that: it consumes a one-use authorization code, and a body the
+/// registry would refuse must not burn the code a human read off a screen and typed on a phone.
+/// `add_peer` calls this first and then writes, so there is still one validator and no second set
+/// of rules that could drift.
+pub fn check_new_peer(
+    request: &NewPeer,
+) -> Result<(String, String, String, Option<String>, String), AddError> {
     let label = request.label.trim();
     if label.is_empty() {
         return Err(invalid(
@@ -324,8 +333,12 @@ pub fn add_peer(peers_dir: &Path, request: &NewPeer) -> Result<Peer, AddError> {
             format!("must be \"read\" or \"write\", found {:?}", request.level),
         ));
     }
-
     let fingerprint = fingerprint(&signing_key).map_err(|reason| invalid("signingKey", reason))?;
+    Ok((label.to_string(), signing_key, transport_key, address, fingerprint))
+}
+
+pub fn add_peer(peers_dir: &Path, request: &NewPeer) -> Result<Peer, AddError> {
+    let (label, signing_key, transport_key, address, fingerprint) = check_new_peer(request)?;
     let target = peers_dir.join(&fingerprint);
     if target.exists() {
         return Err(AddError::AlreadyExists { fingerprint });

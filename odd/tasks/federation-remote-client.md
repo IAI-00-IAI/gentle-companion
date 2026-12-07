@@ -198,3 +198,40 @@ errors, 0 warnings.** `package.json` / `package-lock.json` untouched.
 `npx vitest` fetched a foreign copy that failed in `vite-plugin-sveltekit-setup`. Installing
 dependencies is not mine to do unasked, so the UI suite is **unverified** here and reported as
 such rather than assumed green from `svelte-check`.
+
+**L14** — The independent verification ORQ ran confirmed the three findings by mutation of its own:
+the token guard is real and both sites are covered separately; the minting route is console-only
+(the device answers `405`, and mounting it fails the test with its own message); the `925cca5`
+merge is clean and the field survives. And the two tautological tests now fail for the right
+reason — removing the operation check fails with `201 Created`, an enlistment that went through,
+not the `400` that fooled the first version.
+
+**L15** — Three corrections, each with its own RED first.
+
+**B1 — `accept` was defined and never consumed.** `FederationAuth::Accept` existed at the enum and
+appeared at zero call sites, and the device surface mounted two writes where the spec asks three.
+A defined-but-unused variant is worse than a missing one: it reads as implemented. Now
+`device_import_invite` wraps `api_federation_import`, so the no-tunnel precondition a caller sees
+is the console's own `503`, not a `500` invented here.
+
+**A1 — the code was consumed before the body was validated.** A typo in `level` spent the person's
+authorization and answered `400`; the human who read that code off the screen had to walk back to
+the computer for a mistake that wrote nothing. The fix is order, and it needed one extraction:
+`add_peer`'s validation lived inside the writing function, so `check_new_peer` was pulled out and
+both callers now use it. Still one validator, no second rule set to drift.
+
+**A3 — the device chooses no level, and it is Ricardo's decision:** «el nivel lo fija el servidor
+con su `federationDefaultLevel`, y el device no puede subírselo». `new_peer.level = None` here and
+`unwrap_or(default_level)` in `api_federation_add_peer` does the rest. The console is untouched,
+because the level is the operator's decision on their own machine — and the test asserts **both**
+halves, since closing it too far is the other way to be wrong.
+
+**L16** — RED observed for all three before the fix: `"level":"write"` on a device enlistment, `401`
+with a burned code, `405` for the unmounted route. Then each mutation, each asserting its own
+application first (`assert target in s`, then `grep -c MUTATION`):
+- drop `new_peer.level = None` → A3 fails with `"level":"write"`.
+- consume the code before validating (the original order) → A1 fails with `401`, the burned code.
+- unmount `/api/federation/invite` → B1 fails with `405`.
+
+**L17** — Suite: **341 passed, 0 failed, 2 ignored.** Three files, 264 lines added, 6 removed.
+Not rebased, not merged, not pushed.

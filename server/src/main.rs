@@ -2136,6 +2136,11 @@ fn remote_router(state: AppState) -> Router {
             axum::routing::delete(device_remove_peer)
                 .route_layer(middleware::from_fn_with_state(state.clone(), require_device_token)),
         )
+        .route(
+            "/api/federation/invite",
+            axum::routing::post(device_import_invite)
+                .route_layer(middleware::from_fn_with_state(state.clone(), require_device_token)),
+        )
         .route("/api/pairing/claim", post(claim_pairing))
         .route("/api/sessions", get(list_sessions_remote))
         .route("/api/sessions/{session_id}", delete(delete_session_remote))
@@ -2479,13 +2484,50 @@ async fn device_add_peer(
         Ok(code) => code.to_string(),
         Err(error) => return error.into_response(),
     };
-    if let Err(error) = take_authorization(&state, &code, FederationAuth::Invite).await {
-        return error.into_response();
-    }
-    let new_peer: NewPeerBody = match serde_json::from_value(parsed) {
+    // Parse **before** consuming the code. A body the registry would refuse must not spend the
+    // authorization a human read off the screen and typed here: that turns a typo into a trip
+    // back to the computer for a mistake that wrote nothing. `take_authorization` runs after the
+    // shape is known to be acceptable, so the only thing a valid code can be spent on is an
+    // attempt that could actually have succeeded.
+    let mut new_peer: NewPeerBody = match serde_json::from_value(parsed) {
         Ok(body) => body,
         Err(error) => return (StatusCode::BAD_REQUEST, format!("invalid peer: {error}")).into_response(),
     };
+    // The level is the server's, not the device's (Ricardo: «el nivel lo fija el servidor con su
+    // `federationDefaultLevel`, y el device no puede subírselo»). Dropped here rather than in
+    // `api_federation_add_peer`, because the console *does* choose it: the level is the operator's
+    // decision on their own machine, and a phone asking for `write` is a phone editing its own
+    // permission. `unwrap_or(default_level)` there does the rest.
+    new_peer.level = None;
+    // **Validate before consuming.** `check_new_peer` is the registry's own validator, called
+    // here so a body it would refuse never reaches `take_authorization`. Without this the code is
+    // spent and the refusal is a `400`, which costs the person who typed it a walk back to the
+    // computer for a mistake that wrote nothing. `add_peer` calls the same function, so there is
+    // still one validator and no second set of rules to drift.
+    //
+    // The level the check sees is the one the registry will store, because the device's own
+    // `level` was dropped above: validating against a level that will not be written would refuse
+    // or accept the wrong body.
+    let default_level = state.settings.read().await.federation_default_level.clone();
+    let as_written = peers::NewPeer {
+        label: new_peer.label.clone(),
+        signing_key: new_peer.signing_key.clone(),
+        transport_key: new_peer.transport_key.clone(),
+        endpoint: new_peer.endpoint.clone(),
+        address: new_peer.address.clone(),
+        level: new_peer.level.clone().unwrap_or(default_level),
+    };
+    if let Err(error) = peers::check_new_peer(&as_written) {
+        let status = match error {
+            peers::AddError::Invalid { .. } => StatusCode::BAD_REQUEST,
+            peers::AddError::AlreadyExists { .. } => StatusCode::CONFLICT,
+            peers::AddError::Write { .. } => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        return (status, axum::Json(serde_json::json!({ "error": error.to_string() }))).into_response();
+    }
+    if let Err(error) = take_authorization(&state, &code, FederationAuth::Invite).await {
+        return error.into_response();
+    }
     api_federation_add_peer(axum::extract::State(state), axum::Json(new_peer)).await
 }
 
@@ -2508,6 +2550,42 @@ async fn device_remove_peer(
         return error.into_response();
     }
     api_federation_remove_peer(axum::extract::State(state), axum::extract::Path(fingerprint)).await
+}
+
+/// A device-surface invitation import: device token, then a code for `accept`, then the console
+/// handler itself.
+///
+/// Same shape as the other two, and the same reason for wrapping rather than reimplementing: one
+/// handler owns the writing, so the console and the device cannot answer one operation two ways.
+///
+/// The no-tunnel precondition is **not** invented here. `api_federation_import` refuses an
+/// invitation that does not parse, and an invitation only exists when this daemon has an identity
+/// and a transport key to publish; the `503` a caller sees is the console's own, not a new one.
+async fn device_import_invite(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    let parsed: Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(error) => return (StatusCode::BAD_REQUEST, format!("invalid JSON body: {error}")).into_response(),
+    };
+    let code = match federation_code(&headers, Some(&parsed)) {
+        Ok(code) => code.to_string(),
+        Err(error) => return error.into_response(),
+    };
+    let import: ImportInviteBody = match serde_json::from_value(parsed) {
+        Ok(body) => body,
+        Err(error) => return (StatusCode::BAD_REQUEST, format!("invalid invitation: {error}")).into_response(),
+    };
+    // Parse before consuming, for the reason `device_add_peer` states: a refused body must not
+    // burn the code a person typed.
+    if let Err(error) = take_authorization(&state, &code, FederationAuth::Accept).await {
+        return error.into_response();
+    }
+    api_federation_import(axum::extract::State(state), axum::Json(import)).await
 }
 
 fn forbidden_origin() -> Response {
