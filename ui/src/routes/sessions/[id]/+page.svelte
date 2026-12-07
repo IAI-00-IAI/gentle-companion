@@ -13,6 +13,7 @@
   import Icon from '#lib/Icon.svelte';
   import ArchiveSession from '#lib/ArchiveSession.svelte';
   import { companion } from '#lib/companion.svelte.ts';
+  import { backfill } from '#lib/backfill.ts';
   import { elapsedTime, formatBytes, prettyPath, relativeTime, sessionTitle, statusLabel } from '#lib/format.ts';
   import { contextUsage, estimatedCost } from '#lib/usage.ts';
   import { t , langStore} from '#lib/i18n.svelte.ts';;
@@ -369,15 +370,30 @@
   let loadingOlder = $state(false);
   let olderError = $state(false);
 
+  /**
+   * What cancels a walking chain: **the reader has gone back down to the newest entry, or the
+   * feed is gone** - never "the scroll position moved".
+   *
+   * `follow` is that latch already: it is set by a real gesture toward the bottom (and by Jump to
+   * latest) and cleared by scrolling up. A positional test such as `scrollTop < 160` would be
+   * wrong, because prepending pushes the reading position down by the height of the new block;
+   * after the first page the reader is no longer near the top in raw pixels, and the chain would
+   * cancel itself on the measurement of its own work.
+   */
+  function olderChainCancelled(container: HTMLDivElement | null): boolean {
+    return follow || feedEl !== container;
+  }
+
   function onFeedScroll() {
     if (!feedEl) return;
     if (feedEl.scrollTop === pinnedTop) return;
     pinnedTop = -1;
     follow = feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight < 48;
     if (follow) unseen = 0;
-    // Near the top: ask for one older page. The guard inside the store means a
-    // flick cannot drain the log, and `loadingOlder` keeps the indicator honest
-    // without blocking a second request the store would reject anyway.
+    // Near the top: ask for older pages. The chain decides how many one gesture may
+    // fetch, and the guard inside the store means a flick cannot drain the log;
+    // `loadingOlder` keeps the indicator honest without blocking a second request the
+    // store would reject anyway.
     if (feedEl.scrollTop < 160) void loadOlder();
   }
 
@@ -389,11 +405,26 @@
     // before and after, then restore the reader's position - otherwise the text
     // they were reading jumps out from under them. There is no anchor element to
     // scrollIntoView: the feed re-renders as one list.
+    //
+    // Measured around the whole chain, not per page: one gesture restores the
+    // position once, so the reader is not thrown around between pages.
     const container = feedEl;
     const before = container ? container.scrollHeight : 0;
     try {
-      const more = await companion.loadOlderActivity(id);
-      if (more === false && !companion.hasOlderActivity(id)) return;
+      // One gesture, up to three pages: the chain stops when the daemon says there
+      // is nothing older, when a page produced nothing, or when the reader left.
+      const fetched = await backfill({
+        hasMore: () => companion.hasOlderActivity(id),
+        loadOne: () => companion.loadOlderActivity(id),
+        cancelled: () => olderChainCancelled(container),
+        // One page per gesture. The window is 300 entries, so three pages would bring 150 and
+        // discard 150 at the other end: the scroll would move by tens of thousands of pixels in
+        // one step. One page of 50 slides; three jump. Raise it only with a measurement.
+        maxPages: 1
+      });
+      // An empty chain that was not cancelled is a fetch that produced nothing while
+      // the daemon still said more existed: worth showing, and not retried.
+      if (fetched === 0 && !olderChainCancelled(container) && companion.hasOlderActivity(id)) olderError = true;
       await tick();
       if (!container) return;
       const after = container.scrollHeight;

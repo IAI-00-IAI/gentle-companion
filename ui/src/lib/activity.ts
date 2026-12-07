@@ -11,7 +11,21 @@ export type ActivityEntry = {
   at: number;
 };
 
-const MAX_ENTRIES = 300;
+/**
+ * How many entries the feed keeps in the DOM.
+ *
+ * This is a window, not an archive. Every rendered entry is real nodes and real memory: a full
+ * walk of a long session measured 3,267 entries at 184,171 nodes and 51 MB, still growing. The cap
+ * has to apply wherever entries are ADDED -- the reducer, a refetch, and the backwards pager -- or
+ * one path becomes a way around it, which is exactly what happened: the pager prepended without
+ * capping and the ceiling only existed on the live path.
+ *
+ * The number is the one the live path already used: 300. Raising it would be inventing a second
+ * budget when the first one works -- the pager was the path that skipped the ceiling, not a path
+ * that needed a bigger one. Losing entries at the far end is not losing: they can be asked for
+ * again, and the archive is the source of truth, not the DOM.
+ */
+export const MAX_ENTRIES = 300;
 let nextId = 1;
 
 /** Daemon timestamp of the message being reduced (replays keep their original times). */
