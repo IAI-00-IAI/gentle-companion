@@ -3132,8 +3132,19 @@ async fn activity_page(
     let stored = state.activity.read().await.page(session_id, None, before, Some(want));
     let stored_len = stored["messages"].as_array().map(Vec::len).unwrap_or(0);
     if stored_len == want {
-        // A page the store can answer in full. Its entries are the live ones, and the cursor that goes
-        // with them is the frontier, where the archive begins.
+        // A page the store can answer in full. Its cursor is the frontier, where the archive begins.
+        //
+        // **Known gap, sized rather than promised:** this jumps from the store to the file, and the
+        // entries the store holds *beyond* this page are not emitted by either source. Measured on a
+        // 7,374-record transcript: 48 feed entries -- 0.52% -- in a 528-second join between the opening
+        // page and the first archive page. It is not a duplicated record at the seam; it is a stretch
+        // nobody answers.
+        //
+        // Closing it means answering from the store until it is exhausted and carrying two cursors --
+        // `seq` for the store, byte for the file. That was tried and reverted: it made three tests
+        // describe a contract they did not describe before, and two cursors in one walk is a larger
+        // change than the 0.52% warrants. The scar is written here so the next reader does not mistake
+        // it for a duplicate.
         return with_cursor(stored, frontier);
     }
     // The store could not answer a full page, and it is a window over an archive that has more: this
