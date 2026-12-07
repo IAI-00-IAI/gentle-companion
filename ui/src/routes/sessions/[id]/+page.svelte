@@ -14,6 +14,7 @@
   import ArchiveSession from '#lib/ArchiveSession.svelte';
   import { companion } from '#lib/companion.svelte.ts';
   import { backfill } from '#lib/backfill.ts';
+  import { pageKeyDecision } from '#lib/feed-keys.ts';
   import { elapsedTime, formatBytes, prettyPath, relativeTime, sessionTitle, statusLabel } from '#lib/format.ts';
   import { contextUsage, estimatedCost } from '#lib/usage.ts';
   import { t , langStore} from '#lib/i18n.svelte.ts';;
@@ -384,6 +385,33 @@
     return follow || feedEl !== container;
   }
 
+  /**
+   * Page Up / Page Down, for the reader whose focus is in the composer.
+   *
+   * The feed is focusable (`tabindex="0"`, WCAG 2.1.1) and the browser scrolls it when it holds
+   * the focus, but the composer takes the focus on open, so those keys moved the textarea and the
+   * feed stood still while the wheel worked. `feed-keys.ts` decides; this only supplies the state.
+   */
+  function onFeedKey(event: KeyboardEvent) {
+    const element = feedEl;
+    if (!element) return;
+    const active = document.activeElement;
+    const decision = pageKeyDecision({
+      pressed: event.key,
+      focusInFeed: active === element,
+      focusInComposer: active === promptEl,
+      // The honest test for "the composer needs this key itself": it can scroll on its own.
+      composerScrollable: promptEl !== null && promptEl.scrollHeight > promptEl.clientHeight + 1,
+      dialogOpen: element.closest('dialog[open]') !== null || document.querySelector('dialog[open]') !== null,
+      scrollTop: element.scrollTop,
+      clientHeight: element.clientHeight,
+      scrollHeight: element.scrollHeight
+    });
+    if (!decision.handled) return;
+    event.preventDefault();
+    element.scrollTop = decision.top;
+  }
+
   function onFeedScroll() {
     if (!feedEl) return;
     if (feedEl.scrollTop === pinnedTop) return;
@@ -654,7 +682,7 @@
 $effect(() => { $langStore; });
 </script>
 
-<svelte:window onkeydown={(event) => { if (!recallQueued(event)) menuKey(event); }} onpointerdown={closeMenuOutside} />
+<svelte:window onkeydown={(event) => { onFeedKey(event); if (!recallQueued(event)) menuKey(event); }} onpointerdown={closeMenuOutside} />
 <svelte:head><title>{session ? sessionTitle(session) : t('session.detail.title')} · Gentle Companion</title></svelte:head>
 
 {#if !session}
