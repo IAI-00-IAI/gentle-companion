@@ -85,3 +85,24 @@ nuevo** (S3 cumplida sin inventar nada).
 **L3** — Medido el desajuste de S6: el alta manual da `409`, el import da `400` para el mismo hecho,
 porque `api_federation_import` mapea todo `Err` a `400` sin mirar `AlreadyExists`. **Propuesto a ORQ
 el `match` de cuatro líneas; `main.rs` es su zona.** T6 queda bloqueado hasta su respuesta.
+
+**L4** — ORQ arregló el desajuste en `eca8e2a` (`dev/main`), **y encontró el hermano que yo no vi**: `/peers`
+mandaba `AddError::Write` (nuestro) y `Invalid` (del que llama) los dos como `500`. Ahora las tres familias
+están separadas. **Mi rama rebasó limpia.**
+
+**L5** — Ajustado a lo que el servidor manda ahora: `refusalFamily(status)` lee **sólo el estado**, y el
+fallback que leía `already registered` en la prosa **se borró**. Era una regla prestada del texto que sólo
+era necesaria mientras el estado estaba mal; mantenerla dejaría que una redacción reclasifique un rechazo.
+
+**L6** — El `503` es **estado, no fallo**: `role="status"` con el paso que lo despeja, en las dos mitades.
+
+**L7** — Verificado contra un daemon real (`verify/invite-e2e.sh`, 13 chequeos, todos verdes): caducada,
+huella que no corresponde (nombrando las dos), campo faltante, duplicado con 409 y registro intacto, y
+texto crudo. **El primer intento dio `503` de verdad** — identidad sin túnel — y el test crea el fichero
+de `tailcat` con su forma real, que es la entrada, no un documento a la medida del código.
+
+**L8** — **Hallazgo no tocado:** el 409 del import no manda `fingerprint` como campo, sólo dentro de la
+frase. Escribí un helper que leía ese campo, comprobé que no existe y lo borré en vez de inventarlo.
+
+**Números:** 575 TS (antes 554: 21 nuevos) · 332 Rust · `svelte-check` 0 errores · árbol idéntico
+(`2ea82ff3…`) antes y después · `feat/federation-invite-ui` en `dev`, `a76b2d0` + `07c4561`.
