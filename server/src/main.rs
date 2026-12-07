@@ -1163,9 +1163,15 @@ async fn api_federation_import(
         // The same fact the other route reports gets the same answer here: importing an invitation
         // for a peer that is already registered is a conflict, not a bad document. The parser
         // refuses the paper; the registry refuses the row, and these are two different errors.
-        Err(error @ peers::AddError::AlreadyExists { .. }) => (
+        // The fingerprint travels as a field, not only inside the sentence: a client that has to
+        // read it back out of prose borrows a rule from the wording, and a reworded message would
+        // silently reclassify the refusal.
+        Err(peers::AddError::AlreadyExists { fingerprint }) => (
             axum::http::StatusCode::CONFLICT,
-            axum::Json(serde_json::json!({ "error": error.to_string() })),
+            axum::Json(serde_json::json!({
+                "error": format!("peer {fingerprint} is already registered"),
+                "fingerprint": fingerprint,
+            })),
         )
             .into_response(),
         // A write failure is ours, not the caller's: it stays a server error, as it does on the

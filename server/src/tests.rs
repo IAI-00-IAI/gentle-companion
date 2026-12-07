@@ -4397,9 +4397,15 @@ async fn importing_a_peer_that_is_already_registered_is_a_conflict() {
 
     // The same answer `/peers` gives for the same fact, so one fact has one status.
     assert_eq!(status, StatusCode::CONFLICT, "{reply}");
-    // And the fingerprint travels, so the client can name the peer it already has instead of
-    // parsing it out of a sentence.
-    assert!(reply.contains(&fingerprint), "the reply names it: {reply}");
+    // The fingerprint travels as a field. Asserting it appears *somewhere* in the body would pass
+    // while it lives only inside the sentence, which is the same as not sending it: the client
+    // would still be reading prose.
+    let refusal: Value = serde_json::from_str(&reply).expect("json");
+    assert_eq!(
+        refusal["fingerprint"].as_str(),
+        Some(fingerprint.as_str()),
+        "the conflict carries the fingerprint as a field: {reply}"
+    );
 
     // A refused import leaves the registry as it was.
     let listed = peers::list_peers(&state.data_dir.join("peers")).expect("registry");
