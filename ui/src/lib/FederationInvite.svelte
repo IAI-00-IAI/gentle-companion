@@ -163,7 +163,7 @@
       const status = cause instanceof ApiError ? cause.status : 0;
       // The body carries `field`, which `parse_invite` sends so a caller does not have to read
       // the sentence. Taken only when it is there; never guessed from the wording.
-      const body = cause instanceof ApiError ? cause.body : null;
+      const body: Record<string, unknown> | null = cause instanceof ApiError ? cause.body : null;
       refusal = {
         family: refusalFamily(status),
         field: refusalField(body),
@@ -444,7 +444,11 @@
     resize: vertical;
   }
 
-  .field.invalid textarea {
+  /* The class lands on the `textarea` (`class:invalid` above), not on the `.field` label, so the
+     descendant selector matched nothing: the border was written and never applied, and only the
+     `role="alert"` was telling the reader anything. `svelte-check` reported it as an unused
+     selector, which is the only reason it was found. */
+  .field textarea.invalid {
     border-color: var(--danger-ink, #b3261e);
   }
 </style>
