@@ -5,6 +5,7 @@
   import FederationPanel from '#lib/FederationPanel.svelte';
   import FederationPeerForm from '#lib/FederationPeerForm.svelte';
   import FederationInvite from '#lib/FederationInvite.svelte';
+  import FederationAuthorize from '#lib/FederationAuthorize.svelte';
   import { classifyRegistryFailure, type RegistryOutcome } from '#lib/federation-invite.ts';
   import clayIcon from '../../assets/clay/chat-bubble.webp';
   import { ApiError, companion } from '#lib/companion.svelte.ts';
@@ -52,6 +53,14 @@
   let formOpen = $state(false);
   /** The invitation sheet. Issuing and accepting are one dialog, two halves (spec S2). */
   let inviteOpen = $state(false);
+  /**
+   * The authorization code sheet.
+   *
+   * Offered from the ADMIN console, not the remote one: the admin issues the code here and the
+   * person types it on the other device. A remote console is the one that has to enter one, and
+   * that input belongs to the write it authorizes, not to a screen of its own.
+   */
+  let authorizeOpen = $state(false);
   /**
    * Whether the registry was actually read. Only `'ok'` may render an empty list.
    *
@@ -431,6 +440,14 @@
         aria-haspopup="dialog"
         onclick={() => (inviteOpen = true)}
       ><Icon name="link" />{t('federation.invite.action')}</button>
+      <!-- Always offered, and that is the point: the code is issued HERE, on the admin console,
+           and typed on the other device. It is the remote client that has to enter one. -->
+      <button
+        class="btn-bento authorize-code"
+        type="button"
+        aria-haspopup="dialog"
+        onclick={() => (authorizeOpen = true)}
+      ><Icon name="check" />{t('federation.authorize.action')}</button>
       <button
         class="btn-bento primary settings-trigger"
         type="button"
@@ -455,6 +472,9 @@
        uses -- `peers::add_peer` is the single writer (spec S3) -- so a peer arriving this way
        is appended to the list exactly like one added by hand. -->
   <FederationInvite bind:open={inviteOpen} onaccepted={addPeer} />
+
+  <!-- The code that authorizes one remote write, issued here for the other device to type. -->
+  <FederationAuthorize bind:open={authorizeOpen} />
 
   <!-- The rotation confirmation. One dialog for the whole page, not one per row: it names ONE
        peer, and two of them on screen would be two identities to compare by eye. Native
