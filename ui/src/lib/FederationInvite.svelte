@@ -19,6 +19,7 @@
     inviteExpiry,
     parseInviteText,
     readInviteValue,
+    isUnavailable,
     refusalFamily,
     refusalField,
     refusalText,
@@ -49,6 +50,13 @@
    * starting the tunnel, not by anything on this screen.
    */
   let issueError = $state('');
+  /**
+   * True when the daemon cannot issue at all, as opposed to a request that went wrong.
+   *
+   * The two are shown differently on purpose: "start the tunnel" is an instruction the reader can
+   * follow, while "the request failed" leaves them with nothing to do.
+   */
+  let issueUnavailable = $state(false);
   let copied = $state(false);
   /** Ticks once a minute so the countdown re-reads; the value is derived, never stored. */
   let now = $state(Date.now());
@@ -109,6 +117,7 @@
       // The daemon's own sentence: it names which of the two 503s this is, and rewording it
       // would lose the instruction ("start the tunnel").
       issueError = errorMessage(cause);
+      issueUnavailable = cause instanceof ApiError && isUnavailable(cause.status);
       issued = null;
     } finally {
       issuing = false;
@@ -156,7 +165,7 @@
       // the sentence. Taken only when it is there; never guessed from the wording.
       const body = cause instanceof ApiError ? cause.body : null;
       refusal = {
-        family: refusalFamily(status, body),
+        family: refusalFamily(status),
         field: refusalField(body),
         message: backendText(errorMessage(cause)),
         status
@@ -207,6 +216,7 @@
     copied = false;
     issued = null;
     issueError = '';
+    issueUnavailable = false;
     mode = 'issue';
   });
 
@@ -261,8 +271,11 @@
       <p class="intro">{t('federation.invite.issue.intro')}</p>
 
       {#if issueError !== ''}
-        <div class="blocked" role="alert">
-          <strong>{t('federation.invite.issue.error.title')}</strong>
+        <!-- A 503 here is not a failure of the request: the daemon has no identity or no tunnel
+             key, and both are fixed in the panel above. ORQ's rule: a state the reader can clear
+             is shown as a state, with the step, not as an error. -->
+        <div class="blocked" role="status">
+          <strong>{t(issueUnavailable ? 'federation.invite.issue.unavailable.title' : 'federation.invite.issue.error.title')}</strong>
           <!-- The daemon's sentence verbatim: it is the one that says whether the tunnel is
                missing or the identity is, and those are fixed in different places. -->
           <code class="mono backend">{issueError}</code>
@@ -337,7 +350,7 @@
       {/if}
 
       {#if refusal !== null}
-        <div class="blocked" role="alert">
+        <div class="blocked" role={refusal.family === 'unavailable' ? 'status' : 'alert'}>
           <strong>{t(`federation.invite.accept.refused.${refusal.family}`)}</strong>
           <!-- The daemon's sentence verbatim: it carries the two fingerprints on a mismatch,
                which is the whole point of that refusal. -->

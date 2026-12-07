@@ -22,6 +22,7 @@ import {
   refusalFamily,
   refusalField,
   refusalText,
+  isUnavailable,
   type InviteDocument
 } from '../src/lib/federation-invite.ts';
 
@@ -140,33 +141,31 @@ test('an unreadable date is unknown, never "still valid"', () => {
 // --- which side refused --------------------------------------------------------------------
 
 test('409 is the registry, whatever the sentence says', () => {
-  assert.equal(refusalFamily(409, { error: 'peer abc is already registered' }), 'registry');
+  // `eca8e2a` made the status the whole answer, so the sentence is no longer consulted.
+  assert.equal(refusalFamily(409), 'registry');
 });
 
 test('400 is the document: the daemon looked at the paper and refused it', () => {
-  assert.equal(
-    refusalFamily(400, { error: 'issuedAt: this invitation expired 3 hours ago', field: 'issuedAt' }),
-    'document'
-  );
-  assert.equal(
-    refusalFamily(400, { error: 'fingerprint: declared aaa, computed bbb', field: 'fingerprint' }),
-    'document'
-  );
+  assert.equal(refusalFamily(400), 'document');
 });
 
 test('503 has not looked at the document yet, so it cannot be the document', () => {
-  assert.equal(refusalFamily(503, { error: 'an invitation needs this daemon\'s transport key' }), 'unavailable');
+  assert.equal(refusalFamily(503), 'unavailable');
+  // And it is a state, not a failure: the reader can clear it by starting the tunnel.
+  assert.equal(isUnavailable(503), true);
+  assert.equal(isUnavailable(400), false);
 });
 
-test('a duplicate answered with 400 is still the registry, because the sentence says so', () => {
-  // Today the import maps every `AddError` to 400, so a duplicate arrives as 400. Reading the
-  // sentence keeps the screen honest until that status is fixed; it is a fallback and is tested
-  // as one.
-  assert.equal(refusalFamily(400, { error: 'peer abcdef is already registered' }), 'registry');
+test('a duplicate is never read out of the sentence any more', () => {
+  // While the import mapped every error to 400, `already registered` in the text was the only
+  // way to tell a duplicate from a bad paper. That was a rule borrowed from prose, and it is
+  // gone: a 400 is a document, and the server now sends the fingerprint with a 409.
+  assert.equal(refusalFamily(400), 'document');
 });
 
 test('an unheard-of status is unknown instead of being guessed into a family', () => {
-  assert.equal(refusalFamily(418, { error: 'teapot' }), 'unknown');
+  assert.equal(refusalFamily(418), 'unknown');
+  assert.equal(refusalFamily(500), 'unknown');
 });
 
 test('the field the daemon named is taken, and never guessed from the sentence', () => {

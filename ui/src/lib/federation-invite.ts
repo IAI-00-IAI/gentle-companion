@@ -144,23 +144,39 @@ export function inviteExpiry(invite: InviteDocument, now: number): InviteExpiry 
 export type RefusalFamily = 'document' | 'registry' | 'unavailable' | 'unknown';
 
 /**
- * Classify a refusal by what the daemon said, not by an assumption about status codes.
+ * Classify a refusal by the status the daemon chose, which is now the whole answer.
  *
- * A `409` is the registry by definition. A `400` is the document -- today. A `503` cannot be the
- * document's fault: the daemon has not looked at it yet. Anything else stays `unknown` instead of
- * being folded into a family it was never observed to belong to.
+ * `eca8e2a` separated the families in the server, so this reads codes and no longer sentences:
+ *
+ * ```
+ * 400  the parser refused the document (InviteError, with its `field`)
+ * 409  the registry refused the row (AddError::AlreadyExists, with the fingerprint)
+ * 500  our fault, not the caller's (AddError::Write)
+ * 503  this daemon cannot look at the document yet (no identity, no transport key)
+ * ```
+ *
+ * The sentence fallback that used to live here is gone on purpose: while the import mapped
+ * every error to 400, reading `already registered` out of the text was the only way to tell a
+ * duplicate from a bad paper -- a rule borrowed from prose. With the status fixed, keeping that
+ * fallback would let a wording change silently reclassify a refusal.
  */
-export function refusalFamily(status: number, body: unknown): RefusalFamily {
+export function refusalFamily(status: number): RefusalFamily {
   if (status === 409) return 'registry';
-  if (status === 503) return 'unavailable';
-  // The sentence is more specific evidence than the status, so it is read first among the
-  // remaining codes. The registry currently answers 400 for a duplicate because the import maps
-  // every `AddError` to 400; reading the sentence keeps the screen honest until that status is
-  // fixed, and stops being load-bearing the moment it is.
-  const text = refusalText(body);
-  if (text !== null && /already registered/i.test(text)) return 'registry';
   if (status === 400) return 'document';
+  if (status === 503) return 'unavailable';
   return 'unknown';
+}
+
+/**
+ * A refusal this daemon cannot fix by the reader retrying the same document.
+ *
+ * The two `503`s are not failures of the request: one means there is no identity, the other that
+ * the tunnel is not running, and both are fixed elsewhere in the console. ORQ's rule: a 503 the
+ * user cannot resolve by reading "error" is a dead end, so the screen shows it as a state with
+ * the step that clears it.
+ */
+export function isUnavailable(status: number): boolean {
+  return status === 503;
 }
 
 /**
@@ -175,7 +191,13 @@ export function refusalField(body: unknown): string | null {
   return typeof field === 'string' && field !== '' ? field : null;
 }
 
-/** The daemon's own sentence, verbatim. Never reworded: it carries the two fingerprints. */
+/**
+ * The daemon's sentence, verbatim. Never reworded: it carries the two fingerprints.
+ *
+ * On the 409 this is the only place the fingerprint appears -- the body is `{ error }`, with the
+ * fingerprint inside the sentence (`peer <fp> is already registered`), not next to it. Inventing
+ * a `fingerprint` field here would be a contract this daemon does not have.
+ */
 export function refusalText(body: unknown): string | null {
   if (typeof body === 'string') return body === '' ? null : body;
   if (typeof body !== 'object' || body === null) return null;
