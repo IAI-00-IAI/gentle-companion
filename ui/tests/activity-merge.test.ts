@@ -69,3 +69,67 @@ test('a full window drops the newest entries when older ones arrive at the top',
   const newestHeld = 100 + MAX_ENTRIES - 1;
   assert.ok(!merged.some((e) => e.id === newestHeld), 'the bottom is what gave way');
 });
+
+// --- the same record arriving twice ---------------------------------------------------------
+//
+// The owner saw the same blocks twice in the feed and said to match them by date and time.
+// This is the mechanism, and it is not the pager's byte cursor: it is that `id` is a client
+// counter (`activity.ts` `nextId++`), so the dedupe cannot fire whenever the identical record
+// was replayed. Two paths do exactly that, and both are ordinary:
+//
+//   1. a refetch replays the same store window, and every replayed entry gets a fresh id;
+//   2. the backwards pager replays older records that are already on screen, for the same reason.
+//
+// The result is two entries with different ids, the same text and the same `at` -- which is why
+// the timestamp is the only thing that identifies them to a reader.
+const stamped = (id: number, text: string, at: number) => ({ id, kind: 'message', text, at });
+
+test('the bug this fixes: two records replayed with new ids used to render four', () => {
+  const at = 1_700_000_000_000;
+  // Already on screen, from the live path.
+  const rendered = [stamped(1, 'Build finished', at), stamped(2, 'Tests passed', at + 1)];
+  // The same two records, replayed: same text, same timestamps, ids from the counter again.
+  // Before the content key, `seen` matched ids and this produced four entries with two ids
+  // each -- the duplicate blocks the owner reported, identifiable only by timestamp.
+  const replayed = [stamped(9, 'Build finished', at), stamped(10, 'Tests passed', at + 1)];
+  const merged = mergeActivityById(rendered, replayed);
+  assert.equal(merged.length, 2, 'two records are two records, however many times they replay');
+});
+
+test('the fix: identical text and timestamp is the same record, whatever the id says', () => {
+  const at = 1_700_000_000_000;
+  const rendered = [stamped(1, 'Build finished', at), stamped(2, 'Tests passed', at + 1)];
+  const replayed = [stamped(9, 'Build finished', at), stamped(10, 'Tests passed', at + 1)];
+  const merged = mergeActivityById(rendered, replayed);
+  assert.equal(merged.length, 2, 'two records stay two records');
+  assert.deepEqual(
+    merged.map((item) => item.id),
+    [1, 2],
+    'the rendered copy wins: it is what the reader is looking at'
+  );
+});
+
+test('two different records with the same timestamp are still two records', () => {
+  // `at` alone is not an identity, and a session can emit several entries in the same
+  // millisecond. Keying on the timestamp would collapse a burst into one line -- trading
+  // duplicates for a silent loss, which is worse because nobody can see it.
+  const at = 1_700_000_000_500;
+  const rendered = [stamped(1, 'thinking', at)];
+  const replayed = [stamped(2, 'tool call', at)];
+  assert.equal(mergeActivityById(rendered, replayed).length, 2);
+});
+
+test('the same text at a different time is a different record', () => {
+  // A repeated message ("ok", "continue") is ordinary in a session. Time separates them.
+  const rendered = [stamped(1, 'ok', 1_000)];
+  const replayed = [stamped(2, 'ok', 2_000)];
+  assert.equal(mergeActivityById(rendered, replayed).length, 2);
+});
+
+test('an entry with no id and no timestamp is kept, because it cannot be keyed', () => {
+  // Already the rule for a missing id: "cannot key it" is not "duplicate". The same applies
+  // once the key includes `at`.
+  const rendered = [{ kind: 'message', text: 'orphan' }];
+  const fresh = [{ kind: 'message', text: 'orphan' }];
+  assert.equal(mergeActivityById(rendered as unknown as { id: unknown }[], fresh as unknown as { id: unknown }[]).length, 2);
+});
