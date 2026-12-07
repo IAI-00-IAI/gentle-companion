@@ -1160,6 +1160,21 @@ async fn api_federation_import(
             let report = peer_report(&peer, None, NOT_MEASURED_REASON);
             (axum::http::StatusCode::CREATED, axum::Json(report)).into_response()
         }
+        // The same fact the other route reports gets the same answer here: importing an invitation
+        // for a peer that is already registered is a conflict, not a bad document. The parser
+        // refuses the paper; the registry refuses the row, and these are two different errors.
+        Err(error @ peers::AddError::AlreadyExists { .. }) => (
+            axum::http::StatusCode::CONFLICT,
+            axum::Json(serde_json::json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+        // A write failure is ours, not the caller's: it stays a server error, as it does on the
+        // `/peers` route. Only a bad field is the request's fault.
+        Err(error @ peers::AddError::Write { .. }) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": error.to_string() })),
+        )
+            .into_response(),
         Err(error) => (
             axum::http::StatusCode::BAD_REQUEST,
             axum::Json(serde_json::json!({ "error": error.to_string() })),

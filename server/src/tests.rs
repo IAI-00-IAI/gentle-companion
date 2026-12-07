@@ -4369,6 +4369,43 @@ async fn importing_registers_the_peer_through_the_same_writer() {
     assert_eq!(listed[0].meta.address.as_deref(), Some("tcpGFwWCDexample"));
 }
 
+// Importing is the other way a peer gets registered, and the two routes answer the same fact
+// differently: `/peers` says 409 and the invitation says 400. A client cannot tell "this is
+// already registered" from "this document is wrong", and the distinction is the whole point of
+// inviting someone you already have. Both routes go through `add_peer`, so both can say it.
+#[tokio::test]
+async fn importing_a_peer_that_is_already_registered_is_a_conflict() {
+    let state = test_state();
+    let key = peer_signing('a');
+    let document = invitation_for(&key, chrono::Utc::now());
+    let fingerprint = peers::fingerprint(&key).expect("fingerprint");
+
+    let first = post_json(
+        INVITE_PATH,
+        Some(CONSOLE_ORIGIN),
+        json!({ "invitation": document.clone() }),
+    );
+    let (status, reply) = call(&local_router(state.clone()), first).await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+
+    let again = post_json(
+        INVITE_PATH,
+        Some(CONSOLE_ORIGIN),
+        json!({ "invitation": document }),
+    );
+    let (status, reply) = call(&local_router(state.clone()), again).await;
+
+    // The same answer `/peers` gives for the same fact, so one fact has one status.
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    // And the fingerprint travels, so the client can name the peer it already has instead of
+    // parsing it out of a sentence.
+    assert!(reply.contains(&fingerprint), "the reply names it: {reply}");
+
+    // A refused import leaves the registry as it was.
+    let listed = peers::list_peers(&state.data_dir.join("peers")).expect("registry");
+    assert_eq!(listed.len(), 1, "a refused import adds nothing");
+}
+
 #[tokio::test]
 async fn fetching_an_invitation_registers_nothing() {
     let state = test_state();
