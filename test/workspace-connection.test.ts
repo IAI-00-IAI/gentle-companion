@@ -98,3 +98,85 @@ test('timeouts are bounded and caller cancellation is not mislabeled as a tunnel
     await assert.rejects(pending, { name: 'AbortError', message: 'Cancelled by caller' });
   });
 });
+
+// --- the refusal's body, not just its sentence ---------------------------------------------
+//
+// `ApiError` carried a status and a message: the body was read as text, flattened and truncated
+// at 300 characters. So a caller that needed a FIELD the daemon named -- `parse_invite` sends
+// `{"error": ..., "field": "signingPublicKey"}` -- had to read it back out of prose, and the
+// console ended up reading a property (`cause.body`) that did not exist on the type.
+//
+// The field is data. These tests assert it arrives as data, and that `body` is not the kind of
+// member that exists and is always empty.
+
+test('a refused request carries the parsed body, so a field can be read as a field', async () => {
+  await withFetch(
+    async () =>
+      new Response(JSON.stringify({ error: 'signingPublicKey: an invitation must carry the key', field: 'signingPublicKey' }), {
+        status: 400,
+        headers: { 'content-type': 'application/json' }
+      }),
+    async () => {
+      const error = await workspaceRequest('/api/federation/invite', { method: 'POST' }).then(
+        () => assert.fail('a 400 must reject'),
+        (rejection: unknown) => rejection
+      );
+      assert.ok(error instanceof ApiError);
+      assert.equal(error.status, 400);
+      assert.equal(error.body?.field, 'signingPublicKey');
+      // The sentence is still there, unchanged and untruncated for this length: the two travel
+      // together because a reader needs the daemon's words AND the pointer to the input.
+      assert.match(error.message, /an invitation must carry the key/);
+    }
+  );
+});
+
+test('a duplicate carries the fingerprint as a field, not only inside the sentence', async () => {
+  // `925cca5` made the 409 send it as a member. Read as a field, it does not depend on wording.
+  const fingerprint = 'e0e77a50'.repeat(8);
+  await withFetch(
+    async () =>
+      new Response(JSON.stringify({ error: `peer ${fingerprint} is already registered`, fingerprint }), {
+        status: 409,
+        headers: { 'content-type': 'application/json' }
+      }),
+    async () => {
+      const error = await workspaceRequest('/api/federation/invite', { method: 'POST' }).then(
+        () => assert.fail('a 409 must reject'),
+        (rejection: unknown) => rejection
+      );
+      assert.ok(error instanceof ApiError);
+      assert.equal(error.status, 409);
+      assert.equal(error.body?.fingerprint, fingerprint);
+    }
+  );
+});
+
+test('a refusal that is not JSON has no body, and does not pretend to have one', async () => {
+  // `null`, not `{}`: an empty object would let a caller read `.field` and get `undefined`
+  // as though the daemon had said nothing about a field, which is a different statement from
+  // "this refusal was not JSON at all".
+  await withFetch(
+    async () => new Response('<html>portal</html>', { status: 502, headers: { 'content-type': 'text/html' } }),
+    async () => {
+      const error = await workspaceRequest('/api/sessions').then(
+        () => assert.fail('a 502 must reject'),
+        (rejection: unknown) => rejection
+      );
+      // 502 is a tunnel status, so it is a connection error, not an ApiError with no body.
+      assert.ok(error instanceof WorkspaceConnectionError);
+    }
+  );
+  await withFetch(
+    async () => new Response('plain text refusal', { status: 400, headers: { 'content-type': 'text/plain' } }),
+    async () => {
+      const error = await workspaceRequest('/api/sessions').then(
+        () => assert.fail('a 400 must reject'),
+        (rejection: unknown) => rejection
+      );
+      assert.ok(error instanceof ApiError);
+      assert.equal(error.body, null, 'text that is not JSON is not a body');
+      assert.match(error.message, /plain text refusal/, 'the sentence still reaches the reader');
+    }
+  );
+});

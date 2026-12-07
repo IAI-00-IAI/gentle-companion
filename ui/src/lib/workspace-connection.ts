@@ -1,9 +1,24 @@
 export class ApiError extends Error {
   readonly status: number;
+  /**
+   * The refusal's body when it was JSON, `null` when it was not.
+   *
+   * The message is the body read as text, flattened and cut at 300 characters, which is right for
+   * showing a sentence and wrong for reading a field: `parse_invite` sends
+   * `{"error": …, "field": "signingPublicKey"}` precisely so a caller does not have to find the
+   * field in the wording. Without this member the console read `cause.body`, a property that did
+   * not exist on the type, and only `svelte-check` could see it.
+   *
+   * `null` rather than `{}`: an empty object would let a caller read `.field` and get `undefined`
+   * as though the daemon had been silent about a field, which is not the same statement as
+   * "this refusal was not JSON".
+   */
+  readonly body: Record<string, unknown> | null;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, body: Record<string, unknown> | null = null) {
     super(message);
     this.status = status;
+    this.body = body;
   }
 }
 
@@ -57,7 +72,20 @@ export async function workspaceRequest<T>(path: string, init: RequestInit = {}, 
       const text = await response.text();
       const html = response.headers.get('content-type')?.includes('text/html') || /<!doctype|<html|<head/i.test(text);
       const message = html ? '' : text.replace(/\s+/g, ' ').trim().slice(0, 300);
-      throw new ApiError(response.status, message || `The workspace rejected this request (HTTP ${response.status}).`);
+      // Parsed from the SAME text the message came from, so the two cannot describe different
+      // answers. An object only: a JSON array or a bare string is not a refusal with fields.
+      let body: Record<string, unknown> | null = null;
+      if (!html) {
+        try {
+          const parsed: unknown = JSON.parse(text);
+          if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+            body = parsed as Record<string, unknown>;
+          }
+        } catch {
+          // Not JSON: `body` stays null and the sentence above is all the daemon gave.
+        }
+      }
+      throw new ApiError(response.status, message || `The workspace rejected this request (HTTP ${response.status}).`, body);
     }
     if (response.status === 204) return undefined as T;
     if (responseType === 'blob') {
