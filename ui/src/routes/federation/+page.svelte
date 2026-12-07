@@ -4,6 +4,7 @@
   import Icon from '#lib/Icon.svelte';
   import FederationPanel from '#lib/FederationPanel.svelte';
   import FederationPeerForm from '#lib/FederationPeerForm.svelte';
+  import FederationInvite from '#lib/FederationInvite.svelte';
   import clayIcon from '../../assets/clay/chat-bubble.webp';
   import { ApiError, companion } from '#lib/companion.svelte.ts';
   import { relativeTime } from '#lib/format.ts';
@@ -48,6 +49,8 @@
   // The enrolment form. Same convention as the settings panel: this page owns the open
   // flag, the form owns its own dialog, and the trigger gets focus back when it closes.
   let formOpen = $state(false);
+  /** The invitation sheet. Issuing and accepting are one dialog, two halves (spec S2). */
+  let inviteOpen = $state(false);
 
   // One entry per peer being measured right now, keyed by fingerprint. Per row and not a
   // single flag: measuring one peer must leave every other row usable, since each
@@ -400,6 +403,12 @@
         onclick={() => (formOpen = true)}
       ><Icon name="plus" />{t('federation.peer.add')}</button>
       <button
+        class="btn-bento invite-peer"
+        type="button"
+        aria-haspopup="dialog"
+        onclick={() => (inviteOpen = true)}
+      ><Icon name="link" />{t('federation.invite.action')}</button>
+      <button
         class="btn-bento primary settings-trigger"
         type="button"
         aria-haspopup="dialog"
@@ -416,6 +425,13 @@
        comes back to the "Add peer" button that opened it. On 201 the page only has to
        append the peer it returns. -->
   <FederationPeerForm bind:open={formOpen} onadded={addPeer} />
+
+  <!-- The invitation, both halves. One dialog for the whole page: the document only exists to
+       travel to another node, so issuing it and accepting one are one exchange, not two
+       screens. Acceptance goes through the same endpoint the enrolment form's peer already
+       uses -- `peers::add_peer` is the single writer (spec S3) -- so a peer arriving this way
+       is appended to the list exactly like one added by hand. -->
+  <FederationInvite bind:open={inviteOpen} onaccepted={addPeer} />
 
   <!-- The rotation confirmation. One dialog for the whole page, not one per row: it names ONE
        peer, and two of them on screen would be two identities to compare by eye. Native
