@@ -276,3 +276,64 @@ export function readRegistryBody<T>(contentType: string | null, body: string): R
     return { outcome: 'not-json', peers: [], detail: null };
   }
 }
+
+// --- authorization codes --------------------------------------------------------------------
+//
+// A remote client may invite, accept and remove, but each write needs an admin code typed in by a
+// person, the same way pairing works. The server issues the code, redeems it once and ties it to
+// one operation. That "one operation, one use" is the whole of its safety, so the screen has to
+// say BOTH things or the reader will try to reuse it and get a 401 they cannot interpret.
+
+/** The operations the daemon accepts. Exactly these three; anything else is a 400. */
+export type FederationOperation = 'invite' | 'accept' | 'remove';
+
+export const FEDERATION_OPERATIONS: FederationOperation[] = ['invite', 'accept', 'remove'];
+
+/** `POST /api/federation/authorize` answer, with the backend's exact names. */
+export interface AuthorizationCode {
+  /** Shown as `XXXX-XXXX`. Carry it as the daemon sent it: the hyphen is part of the answer. */
+  code: string;
+  operation: string;
+  /**
+   * Epoch SECONDS, not milliseconds -- `now_secs() + ttl` on the server. Milliseconds here would
+   * place the expiry in 1970 and the screen would say every fresh code is expired.
+   */
+  expiresAt: number;
+}
+
+export interface CodeExpiry {
+  expiresAt: number | null;
+  remainingMs: number | null;
+  /** `null` when the field cannot be read: unknown is not "still valid". */
+  expired: boolean | null;
+}
+
+/**
+ * When the code stops working, converted from the daemon's seconds.
+ *
+ * A code expires at the same moment its pairing entry does, so this is the daemon's own answer and
+ * not a second opinion about the TTL.
+ */
+export function codeExpiry(authorization: AuthorizationCode, now: number): CodeExpiry {
+  if (!Number.isFinite(authorization.expiresAt)) {
+    return { expiresAt: null, remainingMs: null, expired: null };
+  }
+  const expiresAt = authorization.expiresAt * 1000;
+  const remainingMs = expiresAt - now;
+  // `<= 0` here, unlike the invitation: a code is consumed and gone the instant it lapses, and
+  // there is no boundary the daemon still honours (it compares `expires_at >= now` to keep, and
+  // redemption checks the same value, so exactly zero is already unusable).
+  return { expiresAt, remainingMs, expired: remainingMs <= 0 };
+}
+
+/**
+ * Whether a WRITE from this console would need a code entered first.
+ *
+ * This is about consuming a code, not issuing one: the admin issues it on the local console and
+ * the remote client types it. On loopback the daemon trusts the local admin, so demanding a code
+ * there would be a step that changes nothing -- and a reader who learns to skip one dialog skips
+ * it on the device too.
+ */
+export function needsAuthorizationCode(remote: boolean): boolean {
+  return remote;
+}

@@ -181,5 +181,44 @@ console.log("  note  the daemon answers: "+(b.error||"").slice(0,60)+"… (field
 ' || FAILED=$((FAILED + 1))
 
 echo
+echo "== a code is issued for one operation, and says which =="
+# This is the half the console performs. Redemption lives on the device surface behind a device
+# token, and is covered by the server's own tests; asserting it here would mean forging a device
+# session to re-test the daemon, not to test this screen.
+issue_code() {
+  curl -s --max-time 5 -H "$ORIGIN" -H 'content-type: application/json' -X POST \
+    --data "{\"operation\":\"$1\"}" http://127.0.0.1:48921/api/federation/authorize
+}
+
+for op in invite accept remove; do
+  CODE_JSON=$(issue_code "$op")
+  CODE=$(printf '%s' "$CODE_JSON" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const j=JSON.parse(s);process.stdout.write(String(j.code??""))})')
+  check "'$op' issues a code" "true" "$([ -n "$CODE" ] && echo true || echo false)"
+  check "'$op' code is XXXX-XXXX" "true" "$(printf '%s' "$CODE" | grep -Eq '^[A-Z0-9]{4}-[A-Z0-9]{4}$' && echo true || echo false)"
+  check "'$op' names its operation" "$op" \
+    "$(printf '%s' "$CODE_JSON" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(String(JSON.parse(s).operation)))')"
+  check "'$op' carries an expiry in seconds" "true" \
+    "$(printf '%s' "$CODE_JSON" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const j=JSON.parse(s);const n=Number(j.expiresAt);process.stdout.write(String(n>1e9 && n<4e9))})')"
+done
+
+# Two codes must not be the same code: the counter is per issuance, not per operation.
+A=$(issue_code invite | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).code))')
+B=$(issue_code invite | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).code))')
+check "two invitations get two codes" "true" "$([ "$A" != "$B" ] && echo true || echo false)"
+
+echo
+echo "== an operation the daemon does not know is refused at issue time =="
+code=$(curl -s --max-time 5 -H "$ORIGIN" -H 'content-type: application/json' -X POST \
+  --data '{"operation":"promote"}' http://127.0.0.1:48921/api/federation/authorize -o "$HOME_DIR/badop.json" -w '%{http_code}')
+check "an unknown operation is 400" 400 "$code"
+# The 400 body is plain text here, not JSON: this route answers with the sentence alone.
+if grep -q "invite, accept, remove" "$HOME_DIR/badop.json"; then
+  echo "  ok    and it lists the three that exist"
+else
+  echo "  FAIL  the sentence does not name the three: $(cat "$HOME_DIR/badop.json")"
+  FAILED=$((FAILED + 1))
+fi
+
+echo
 if [ "$FAILED" -eq 0 ]; then echo "ALL CHECKS PASSED"; else echo "$FAILED CHECK(S) FAILED"; fi
 exit "$FAILED"
