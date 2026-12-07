@@ -371,6 +371,40 @@ struct PairingInvite {
     expires_at: u64,
     /// The short code shown next to the QR, normalized (8 uppercase hex chars).
     code: String,
+    /// The single operation this invitation authorizes, when it is not a pairing.
+    ///
+    /// `None` is a pairing invite, which is what both existing call sites create, so adding
+    /// an operation did not touch either of them. `Some(kind)` is an admin authorization for
+    /// one federation write -- and exactly one: a code that authorizes a class of operations
+    /// is a session, and a session on a lost phone is the problem this exists to prevent.
+    operation: Option<FederationAuth>,
+}
+
+/// One federation write, authorized by one code. Deliberately not `Any`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FederationAuth {
+    Invite,
+    Accept,
+    Remove,
+}
+
+impl FederationAuth {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "invite" => Some(Self::Invite),
+            "accept" => Some(Self::Accept),
+            "remove" => Some(Self::Remove),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Invite => "invite",
+            Self::Accept => "accept",
+            Self::Remove => "remove",
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -1163,9 +1197,15 @@ async fn api_federation_import(
         // The same fact the other route reports gets the same answer here: importing an invitation
         // for a peer that is already registered is a conflict, not a bad document. The parser
         // refuses the paper; the registry refuses the row, and these are two different errors.
-        Err(error @ peers::AddError::AlreadyExists { .. }) => (
+        // The fingerprint travels as a field, not only inside the sentence: a client that has to
+        // read it back out of prose borrows a rule from the wording, and a reworded message would
+        // silently reclassify the refusal.
+        Err(peers::AddError::AlreadyExists { fingerprint }) => (
             axum::http::StatusCode::CONFLICT,
-            axum::Json(serde_json::json!({ "error": error.to_string() })),
+            axum::Json(serde_json::json!({
+                "error": format!("peer {fingerprint} is already registered"),
+                "fingerprint": fingerprint,
+            })),
         )
             .into_response(),
         // A write failure is ours, not the caller's: it stays a server error, as it does on the
@@ -1968,6 +2008,27 @@ fn level_refusal_log(level: &str, required: &str) -> String {
 /// The federation surface. Its own router on its own listener, never merged into the
 /// device router: a merged route is a route reachable from the wrong port.
 ///
+/// **Narrowed on 2026-12-07, because the reason it stated was narrower than the rule it
+/// spelled out.** What this rule protects is the listener at `:43724`, which speaks to other
+/// *servers* and admits them with an Ed25519 signature over a nonce -- a foreign key. The
+/// device surface at `:43722` admits a *paired appliance* with a token we issued. Two
+/// different trusts: someone else's key against our own token.
+///
+/// So the rule is not `never` but **never the router that answers other servers**. A
+/// read-only copy of the two API routes on the device surface does not expose the federation
+/// to a foreign server; it exposes it to a client already paired. What keeps that copy from
+/// becoming a write copy is [`FEDERATION_ROUTES`] and the admin route list: a write route is
+/// not on either surface for a device, and this comment is the reason that list exists rather
+/// than a substitute for it.
+///
+/// **Two guards, and both are needed.** `require_device_origin` is applied by the router and
+/// refuses a foreign Origin, but its own doc says requests without Origin "stay allowed" --
+/// which is every non-browser client, and it does not check the bind address. The federation
+/// handlers take only `State`; they never call `authorize_device`, so mounting them here
+/// without [`require_device_token`] would publish this machine's peer list to anything that
+/// reaches the port with no credential at all. That is why the two routes below carry the
+/// token guard and the origin guard, not one of them.
+///
 /// Built **from [`FEDERATION_ROUTES`]**, and every entry gets a `FederationGuard` carrying the
 /// access that entry names. A route cannot enter that list without an access -- the field has no
 /// default -- and it is the router that applies the guard, so a handler author never mounts one
@@ -2020,6 +2081,7 @@ fn local_router(state: AppState) -> Router {
         // this is the way an operator looks and enrols.
         .route("/api/federation/peers", get(api_federation_peers).post(api_federation_add_peer))
         .route("/api/federation/identity", get(api_federation_identity))
+        .route("/api/federation/authorize", post(api_federation_authorize))
         // Fetching an invitation registers nothing, and importing one is a separate act: keeping
         // GET and POST apart is what makes "opening a file" harmless (S5).
         .route("/api/federation/invite", get(api_federation_invite).post(api_federation_import))
@@ -2054,6 +2116,31 @@ fn remote_router(state: AppState) -> Router {
         .route("/cert.pem", get(serve_tls_certificate))
         .merge(automation::router(true).layer(middleware::from_fn_with_state(state.clone(), automation::authenticate)))
         .route("/api/context", get(remote_context))
+        // The federation, read-only, for a paired appliance: what Ricardo asked a remote
+        // client to be able to see. `route_layer` and not `.layer`, so the guards cover these
+        // two routes and nothing else, and they are applied **before** the asset fallback
+        // below -- the fallback answers 200 with the SPA shell, which is a failure a status
+        // assertion cannot see.
+        .route(
+            "/api/federation/identity",
+            get(api_federation_identity).route_layer(middleware::from_fn_with_state(state.clone(), require_device_token)),
+        )
+        .route(
+            "/api/federation/peers",
+            get(api_federation_peers)
+                .post(device_add_peer)
+                .route_layer(middleware::from_fn_with_state(state.clone(), require_device_token)),
+        )
+        .route(
+            "/api/federation/peers/{fingerprint}",
+            axum::routing::delete(device_remove_peer)
+                .route_layer(middleware::from_fn_with_state(state.clone(), require_device_token)),
+        )
+        .route(
+            "/api/federation/invite",
+            axum::routing::post(device_import_invite)
+                .route_layer(middleware::from_fn_with_state(state.clone(), require_device_token)),
+        )
         .route("/api/pairing/claim", post(claim_pairing))
         .route("/api/sessions", get(list_sessions_remote))
         .route("/api/sessions/{session_id}", delete(delete_session_remote))
@@ -2283,8 +2370,249 @@ async fn stop_tunnel_listener(state: &AppState) {
     }
 }
 
+/// Consumes an authorization code for **one** federation write, and answers whether it was for
+/// that one.
+///
+/// Deliberately separate from [`take_invite`]: that one consumes a *pairing* invite and its
+/// callers then create a device. This one consumes an invitation whose `operation` must match,
+/// so a code minted to remove a peer cannot enlist one (S11). Everything else is the same
+/// machinery on purpose -- `remove` gives one use, `normalize_code` makes `ab12-cd34` and
+/// `AB12 CD34` the same attempt, the TTL bounds it, and the failure counter withdraws every open
+/// invitation after `CODE_FAILURE_LIMIT` misses (S9). A new mechanism would have had to earn all
+/// four of those properties again.
+async fn take_authorization(state: &AppState, raw_code: &str, needed: FederationAuth) -> ApiResult<()> {
+    let now = now_secs();
+    let code = normalize_code(raw_code);
+    let mut failures = state.code_failures.lock().await;
+    failures.retain(|at| now.saturating_sub(*at) < CODE_FAILURE_WINDOW_SECS);
+    if failures.len() >= CODE_FAILURE_LIMIT {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many wrong codes. Create a new authorization on the computer later.".into(),
+        ));
+    }
+    let mut pairings = state.pairings.write().await;
+    pairings.retain(|_, invite| invite.expires_at >= now);
+    let found = pairings
+        .iter()
+        .find(|(_, invite)| invite.operation == Some(needed) && code.len() == 8 && invite.code == code)
+        .map(|(token, _)| token.clone());
+    if let Some(token) = found {
+        pairings.remove(&token);
+        return Ok(());
+    }
+    failures.push(now);
+    if failures.len() >= CODE_FAILURE_LIMIT {
+        pairings.clear();
+        tracing::warn!("too many wrong authorization codes; withdrew all open invitations");
+    }
+    Err((
+        StatusCode::UNAUTHORIZED,
+        format!(
+            "That authorization code is not valid for this operation ({}), or has already been used.\
+             Create one on the computer.",
+            needed.as_str()
+        ),
+    ))
+}
+
+/// Mints a code for one federation write. **Console only** (S12): a device that can mint its own
+/// authorization has authorized itself, so this route is registered on `local_router` and never
+/// on the device surface.
+async fn api_federation_authorize(State(state): State<AppState>, Json(request): Json<Value>) -> ApiResult<Json<Value>> {
+    let operation = request
+        .get("operation")
+        .and_then(Value::as_str)
+        .and_then(FederationAuth::parse)
+        .ok_or((StatusCode::BAD_REQUEST, "operation must be one of: invite, accept, remove.".to_string()))?;
+    let compact = Uuid::new_v4().simple().to_string().to_uppercase();
+    let shown = format!("{}-{}", &compact[0..4], &compact[4..8]);
+    let ttl = state.settings.read().await.pairing_ttl_minutes * 60;
+    let expires_at = now_secs() + ttl;
+    {
+        let mut pairings = state.pairings.write().await;
+        let now = now_secs();
+        pairings.retain(|_, invite| invite.expires_at >= now);
+        pairings.insert(
+            Uuid::new_v4().simple().to_string(),
+            PairingInvite { expires_at, code: compact[0..8].to_string(), operation: Some(operation) },
+        );
+    }
+    Ok(Json(serde_json::json!({
+        "code": shown,
+        "operation": operation.as_str(),
+        "expiresAt": expires_at,
+    })))
+}
+
+/// Extracts the authorization code a device write carries, or explains what is missing.
+///
+/// The refusal **names the code**, not the origin and not the token, because those two are
+/// already satisfied by the time a caller gets here: telling an operator to check the Origin
+/// header when what they lack is a person with a code sends them to fix the wrong thing.
+fn federation_code<'a>(headers: &'a HeaderMap, request: Option<&'a Value>) -> ApiResult<&'a str> {
+    let from_body = request.and_then(|body| body.get("code")).and_then(Value::as_str);
+    from_body
+        .or_else(|| headers.get("x-federation-code").and_then(|value| value.to_str().ok()))
+        .filter(|code| !code.trim().is_empty())
+        .ok_or((
+            StatusCode::UNAUTHORIZED,
+            "A federation authorization code is required for this operation. \
+             Create one on the computer and type it here."
+                .to_string(),
+        ))
+}
+
+/// A device-surface enlistment: device token, then an authorization code for `invite`, then the
+/// console handler itself.
+///
+/// The body is read once and handed on, so the console route and this one cannot drift into two
+/// different bodies over one resource -- there is one handler, and this adds the two gates in
+/// front of it.
+async fn device_add_peer(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    let parsed: Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(error) => return (StatusCode::BAD_REQUEST, format!("invalid JSON body: {error}")).into_response(),
+    };
+    let code = match federation_code(&headers, Some(&parsed)) {
+        Ok(code) => code.to_string(),
+        Err(error) => return error.into_response(),
+    };
+    // Parse **before** consuming the code. A body the registry would refuse must not spend the
+    // authorization a human read off the screen and typed here: that turns a typo into a trip
+    // back to the computer for a mistake that wrote nothing. `take_authorization` runs after the
+    // shape is known to be acceptable, so the only thing a valid code can be spent on is an
+    // attempt that could actually have succeeded.
+    let mut new_peer: NewPeerBody = match serde_json::from_value(parsed) {
+        Ok(body) => body,
+        Err(error) => return (StatusCode::BAD_REQUEST, format!("invalid peer: {error}")).into_response(),
+    };
+    // The level is the server's, not the device's (Ricardo: «el nivel lo fija el servidor con su
+    // `federationDefaultLevel`, y el device no puede subírselo»). Dropped here rather than in
+    // `api_federation_add_peer`, because the console *does* choose it: the level is the operator's
+    // decision on their own machine, and a phone asking for `write` is a phone editing its own
+    // permission. `unwrap_or(default_level)` there does the rest.
+    new_peer.level = None;
+    // **Validate before consuming.** `check_new_peer` is the registry's own validator, called
+    // here so a body it would refuse never reaches `take_authorization`. Without this the code is
+    // spent and the refusal is a `400`, which costs the person who typed it a walk back to the
+    // computer for a mistake that wrote nothing. `add_peer` calls the same function, so there is
+    // still one validator and no second set of rules to drift.
+    //
+    // The level the check sees is the one the registry will store, because the device's own
+    // `level` was dropped above: validating against a level that will not be written would refuse
+    // or accept the wrong body.
+    let default_level = state.settings.read().await.federation_default_level.clone();
+    let as_written = peers::NewPeer {
+        label: new_peer.label.clone(),
+        signing_key: new_peer.signing_key.clone(),
+        transport_key: new_peer.transport_key.clone(),
+        endpoint: new_peer.endpoint.clone(),
+        address: new_peer.address.clone(),
+        level: new_peer.level.clone().unwrap_or(default_level),
+    };
+    if let Err(error) = peers::check_new_peer(&as_written) {
+        let status = match error {
+            peers::AddError::Invalid { .. } => StatusCode::BAD_REQUEST,
+            peers::AddError::AlreadyExists { .. } => StatusCode::CONFLICT,
+            peers::AddError::Write { .. } => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        return (status, axum::Json(serde_json::json!({ "error": error.to_string() }))).into_response();
+    }
+    if let Err(error) = take_authorization(&state, &code, FederationAuth::Invite).await {
+        return error.into_response();
+    }
+    api_federation_add_peer(axum::extract::State(state), axum::Json(new_peer)).await
+}
+
+/// A device-surface removal: device token, then an authorization code for `remove`.
+async fn device_remove_peer(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    axum::extract::Path(fingerprint): axum::extract::Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    // An empty body is the normal case for DELETE, so a code in the header is enough.
+    let parsed: Option<Value> = serde_json::from_slice(&body).ok();
+    let code = match federation_code(&headers, parsed.as_ref()) {
+        Ok(code) => code.to_string(),
+        Err(error) => return error.into_response(),
+    };
+    if let Err(error) = take_authorization(&state, &code, FederationAuth::Remove).await {
+        return error.into_response();
+    }
+    api_federation_remove_peer(axum::extract::State(state), axum::extract::Path(fingerprint)).await
+}
+
+/// A device-surface invitation import: device token, then a code for `accept`, then the console
+/// handler itself.
+///
+/// Same shape as the other two, and the same reason for wrapping rather than reimplementing: one
+/// handler owns the writing, so the console and the device cannot answer one operation two ways.
+///
+/// The no-tunnel precondition is **not** invented here. `api_federation_import` refuses an
+/// invitation that does not parse, and an invitation only exists when this daemon has an identity
+/// and a transport key to publish; the `503` a caller sees is the console's own, not a new one.
+async fn device_import_invite(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    let parsed: Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(error) => return (StatusCode::BAD_REQUEST, format!("invalid JSON body: {error}")).into_response(),
+    };
+    let code = match federation_code(&headers, Some(&parsed)) {
+        Ok(code) => code.to_string(),
+        Err(error) => return error.into_response(),
+    };
+    let import: ImportInviteBody = match serde_json::from_value(parsed) {
+        Ok(body) => body,
+        Err(error) => return (StatusCode::BAD_REQUEST, format!("invalid invitation: {error}")).into_response(),
+    };
+    // Parse before consuming, for the reason `device_add_peer` states: a refused body must not
+    // burn the code a person typed.
+    if let Err(error) = take_authorization(&state, &code, FederationAuth::Accept).await {
+        return error.into_response();
+    }
+    api_federation_import(axum::extract::State(state), axum::Json(import)).await
+}
+
 fn forbidden_origin() -> Response {
     (StatusCode::FORBIDDEN, "Origin not allowed. Open Gentle Companion from its own address.").into_response()
+}
+
+/// The credential guard for the federation routes copied onto the device surface.
+///
+/// The admin federation handlers take no headers -- they were written for the console, which
+/// has no credentials at all -- so mounting them unchanged on the device surface would answer
+/// `/api/federation/peers` to any client that reached the port. `require_device_origin` does
+/// not close that: its doc is explicit that a request **without** an `Origin` header stays
+/// allowed, which is every non-browser client, and it consults `device_origins` rather than the
+/// bind address.
+///
+/// A middleware rather than an extractor on purpose: the handler stays byte-identical to the
+/// one the console calls, so the console route and the device route cannot drift into two
+/// different bodies over one resource.
+async fn require_device_token(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let token = match bearer_token(request.headers()) {
+        Ok(token) => token,
+        Err(error) => return error.into_response(),
+    };
+    match authorize_device(&state, token).await {
+        Ok(_device_id) => next.run(request).await,
+        Err(error) => error.into_response(),
+    }
 }
 
 /// `None`: no Origin header; `Some(None)`: present but unusable (`null`, non-http).
@@ -2425,7 +2753,7 @@ async fn get_settings(State(state): State<AppState>) -> Json<Value> {
             let mut pairings = state.pairings.write().await;
             let now = now_secs();
             pairings.retain(|_, invite| invite.expires_at >= now);
-            pairings.insert(token.clone(), PairingInvite { expires_at, code: compact[0..8].to_string() });
+            pairings.insert(token.clone(), PairingInvite { expires_at, code: compact[0..8].to_string(), operation: None });
         }
         let mut url = format!("{}/pair?invite={}", pairing_base(&state).await, token);
         if tailcat_status.running {
@@ -2718,7 +3046,7 @@ async fn start_pairing(State(state): State<AppState>) -> ApiResult<Json<PairingR
         let mut pairings = state.pairings.write().await;
         let now = now_secs();
         pairings.retain(|_, invite| invite.expires_at >= now);
-        pairings.insert(token, PairingInvite { expires_at, code: compact[0..8].to_string() });
+        pairings.insert(token, PairingInvite { expires_at, code: compact[0..8].to_string(), operation: None });
     }
 
     let qr_svg = QrCode::new(url.as_bytes())

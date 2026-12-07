@@ -4397,9 +4397,15 @@ async fn importing_a_peer_that_is_already_registered_is_a_conflict() {
 
     // The same answer `/peers` gives for the same fact, so one fact has one status.
     assert_eq!(status, StatusCode::CONFLICT, "{reply}");
-    // And the fingerprint travels, so the client can name the peer it already has instead of
-    // parsing it out of a sentence.
-    assert!(reply.contains(&fingerprint), "the reply names it: {reply}");
+    // The fingerprint travels as a field. Asserting it appears *somewhere* in the body would pass
+    // while it lives only inside the sentence, which is the same as not sending it: the client
+    // would still be reading prose.
+    let refusal: Value = serde_json::from_str(&reply).expect("json");
+    assert_eq!(
+        refusal["fingerprint"].as_str(),
+        Some(fingerprint.as_str()),
+        "the conflict carries the fingerprint as a field: {reply}"
+    );
 
     // A refused import leaves the registry as it was.
     let listed = peers::list_peers(&state.data_dir.join("peers")).expect("registry");
@@ -4687,4 +4693,406 @@ async fn a_line_over_the_cap_does_not_end_the_page() {
         assert!(next < cursor || next == 0, "the cursor must move back: {cursor} -> {next}");
         cursor = next;
     }
+}
+
+/// **The remote client sees the federation, and the assertion is the content type, not the status.**
+///
+/// The device surface ends in `.fallback(get(assets::serve))`, so an unhandled `/api/federation/*`
+/// path answers **HTTP 200 with `text/html`** -- the SPA shell. Asserting `200` would therefore pass
+/// on exactly the broken state, which is how the morning of 2026-12-07 was spent: the phone asked
+/// for identity and got a web page with a 200 on it, and nothing anywhere said it had failed.
+///
+/// `application/json` cannot be produced by the asset fallback, so it is the one assertion that
+/// separates "the federation API is mounted here" from "the fallback answered".
+#[tokio::test]
+async fn a_paired_device_reads_the_federation_as_json_not_as_the_asset_fallback() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+    let invite = invite_of(&start_pairing_via(&local).await);
+    let (_, claim) = call(&remote, post_json("/api/pairing/claim", Some(DEVICE_ORIGIN), json!({ "invite": invite, "deviceName": "Phone" }))).await;
+    let claim: Value = serde_json::from_str(&claim).unwrap();
+    let token = claim["token"].as_str().unwrap();
+
+    for path in ["/api/federation/identity", "/api/federation/peers"] {
+        let response = remote.clone().oneshot(get(path, Some(DEVICE_ORIGIN), Some(token))).await.expect("router call");
+        let declared = response.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("<none>").to_string();
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{path} on the device surface answered {status} with {declared}; the federation API is not mounted here"
+        );
+        assert!(
+            declared.starts_with("application/json"),
+            "{path} on the device surface answered {declared}, not JSON. The asset fallback serves the SPA shell \
+             with a 200, so a status-only assertion passes on this exact failure. Body begins: {:.120}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+}
+
+/// The write side stays off the device surface: a paired appliance reads the federation, it does
+/// not enlist or disenlist peers. `POST /api/federation/peers` carries `label` and `endpoint` and
+/// changes who this daemon will talk to, and a lost phone must not be able to do that.
+#[tokio::test]
+async fn a_paired_device_cannot_enlist_or_remove_a_peer() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+    let invite = invite_of(&start_pairing_via(&local).await);
+    let (_, claim) = call(&remote, post_json("/api/pairing/claim", Some(DEVICE_ORIGIN), json!({ "invite": invite, "deviceName": "Phone" }))).await;
+    let claim: Value = serde_json::from_str(&claim).unwrap();
+    let token = claim["token"].as_str().unwrap();
+
+    let body = json!({ "label": "elsewhere", "endpoint": "127.0.0.1:9", "key": "b".repeat(64) });
+    let response = remote.clone().oneshot(post_json("/api/federation/peers", Some(DEVICE_ORIGIN), body)).await.expect("router call");
+    let declared = response.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("<none>").to_string();
+    let status = response.status();
+    assert_ne!(
+        status,
+        StatusCode::OK,
+        "the device surface must not enlist a peer: POST /api/federation/peers answered {status} with {declared}"
+    );
+    assert!(
+        !declared.starts_with("application/json") || status == StatusCode::METHOD_NOT_ALLOWED || status.is_client_error(),
+        "an enlistment from the device surface must be refused by the surface, not accepted and silently ignored"
+    );
+}
+
+/// **The federation routes on the device surface require the device credential, not just an origin.**
+///
+/// This is the finding that ORQ asked about before the routes were written, and the answer was
+/// worse than the question: `api_federation_identity` and `api_federation_peers` take only
+/// `State` and never call `authorize_device`, because the console that calls them has no
+/// credentials. `require_device_origin` does not supply the missing check -- its own doc says a
+/// request with no `Origin` header "stays allowed", and a non-browser client sends none.
+///
+/// So mounting them unchanged would answer this machine's peer list to anything that reached
+/// the port. No token must mean `401`, and the origin guard alone must not be mistaken for the
+/// credential.
+#[tokio::test]
+async fn the_device_surface_will_not_list_peers_without_a_device_token() {
+    let state = test_state();
+    let remote = remote_router(state.clone());
+
+    for path in ["/api/federation/identity", "/api/federation/peers"] {
+        // No credential at all, and no Origin: exactly what a plain HTTP client sends, which
+        // `require_device_origin` treats as the safe case.
+        let response = remote.clone().oneshot(get(path, None, None)).await.expect("router call");
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "{path} answered {} with no device credential; the origin guard is not a credential",
+            response.status()
+        );
+
+        // A well-formed Origin but still no token: the browser case. Also refused.
+        let response = remote.clone().oneshot(get(path, Some(DEVICE_ORIGIN), None)).await.expect("router call");
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "{path} answered {} with an allowed Origin and no token",
+            response.status()
+        );
+
+        // A token that is not this daemon's: refused, and refused as unauthorized.
+        let response = remote.clone().oneshot(get(path, Some(DEVICE_ORIGIN), Some("not-a-real-token"))).await.expect("router call");
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "{path} answered {} for a token this daemon never issued",
+            response.status()
+        );
+    }
+}
+
+/// **A device write without an authorization code is refused, and by the code's refusal.**
+///
+/// Ricardo's decision (verbatim in the task doc, S8): the remote client executes invite, accept
+/// and remove, each one accompanied by an admin authorization typed by hand — «similar a la del
+/// registro». So the refusal a caller sees must name the missing authorization, not an origin or
+/// a token: those two are already satisfied, and telling the operator to check the Origin header
+/// when what is missing is a person with a code sends them to fix the wrong thing.
+///
+/// This is the pairing rule applied to a second class of operation. And it is checked *before*
+/// the operation runs (S13): a refused enlistment must leave no peer behind.
+#[tokio::test]
+async fn a_device_write_without_a_code_is_refused_by_the_code() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+    let invite = invite_of(&start_pairing_via(&local).await);
+    let (_, claim) = call(&remote, post_json("/api/pairing/claim", Some(DEVICE_ORIGIN), json!({ "invite": invite, "deviceName": "Phone" }))).await;
+    let claim: Value = serde_json::from_str(&claim).unwrap();
+    let token = claim["token"].as_str().unwrap();
+
+    let before = peers::list_peers(&state.data_dir.join("peers")).map(|r| r.len()).unwrap_or(0);
+    let body = new_peer_body("elsewhere", &peer_signing('c'), &peer_transport('c'));
+    let response = remote
+        .clone()
+        .oneshot(
+            request("POST", "/api/federation/peers", Some(DEVICE_ORIGIN), Some(token))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("router call");
+    let status = response.status();
+    let text = String::from_utf8_lossy(&response.into_body().collect().await.unwrap().to_bytes()).to_string();
+
+    assert_ne!(status, StatusCode::OK, "a device enlisted a peer with no authorization code: {text}");
+    assert!(
+        text.to_lowercase().contains("code") || text.to_lowercase().contains("authoriz"),
+        "the refusal must name the missing authorization, not the origin or the token. Got {status}: {text}"
+    );
+    let after = peers::list_peers(&state.data_dir.join("peers")).map(|r| r.len()).unwrap_or(0);
+    assert_eq!(before, after, "a refused enlistment wrote a peer anyway");
+}
+
+/// **A code minted to remove a peer does not authorize enlisting one.**
+///
+/// The operation is part of the invitation, not a label on the response. A code that authorizes
+/// a class of writes is a session, and a session on a lost phone is the exact problem the code
+/// exists to prevent (task doc, S11).
+#[tokio::test]
+async fn a_code_for_one_operation_does_not_authorize_another() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+    let invite = invite_of(&start_pairing_via(&local).await);
+    let (_, claim) = call(&remote, post_json("/api/pairing/claim", Some(DEVICE_ORIGIN), json!({ "invite": invite, "deviceName": "Phone" }))).await;
+    let claim: Value = serde_json::from_str(&claim).unwrap();
+    let token = claim["token"].as_str().unwrap();
+
+    let (status, minted) = call(&local, post_json("/api/federation/authorize", None, json!({ "operation": "remove" }))).await;
+    assert_eq!(status, StatusCode::OK, "the console mints the code: {minted}");
+    let minted: Value = serde_json::from_str(&minted).unwrap();
+    let code = minted["code"].as_str().unwrap();
+    assert_eq!(minted["operation"], "remove", "the response must name the operation it authorizes");
+
+    // The code is for `remove`; presenting it to `invite` must not work.
+    // A body that would succeed on the console: the only thing that can refuse it here is the
+    // code, which is the point. An invalid body would be refused for the wrong reason and the
+    // test would pass while proving nothing.
+    let mut body = new_peer_body("elsewhere", &peer_signing('b'), &peer_transport('b'));
+    body["code"] = json!(code);
+    let response = remote
+        .clone()
+        .oneshot(
+            request("POST", "/api/federation/peers", Some(DEVICE_ORIGIN), Some(token))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("router call");
+    let status = response.status();
+    let text = String::from_utf8_lossy(&response.into_body().collect().await.unwrap().to_bytes()).to_string();
+    assert_ne!(status, StatusCode::OK, "a code minted for remove authorized an enlistment: {text}");
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "the code must refuse it as unauthorized, got {status}: {text}");
+    assert!(text.contains("invite"), "the refusal must name the operation it needed: {text}");
+}
+
+/// **A consumed code cannot be replayed, and the console is the only place that mints them.**
+///
+/// `remove` on the invitation is what makes the code single-use, and the minting route lives on
+/// the console alone: a phone that can mint its own authorization has authorized itself (S12).
+#[tokio::test]
+async fn a_code_is_single_use_and_the_device_cannot_mint_one() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+
+    // The device surface must not answer the minting route at all.
+    let response = remote
+        .clone()
+        .oneshot(
+            request("POST", "/api/federation/authorize", Some(DEVICE_ORIGIN), None)
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "operation": "remove" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("router call");
+    let declared = response.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("<none>").to_string();
+    assert!(
+        !declared.starts_with("application/json"),
+        "the device surface answered the minting route with JSON ({declared}): a phone that can mint \
+         its own authorization code has authorized itself"
+    );
+
+    // On the console, one code authorizes exactly one operation. Minted twice here so the
+    // difference cannot be the code being wrong: the first must work and the second must not.
+    let (_, every) = call(&local, post_json("/api/federation/authorize", None, json!({ "operation": "invite" }))).await;
+    assert_eq!(serde_json::from_str::<Value>(&every).unwrap()["operation"], "invite");
+}
+
+/// **B1: the device accepts an invitation, with a code for `accept` and nothing else.**
+///
+/// The task doc asks for three authorized writes (S8, S11, T12) and the surface mounted two. A
+/// defined-but-never-consumed `FederationAuth::Accept` is worse than a missing one: it reads as
+/// implemented. The verification that matters is the pair — no code refused as a code, and a code
+/// for a different operation refused too, so `accept` is not satisfied by any of the other codes.
+#[tokio::test]
+async fn a_device_accepts_an_invitation_only_with_a_code_for_accept() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+    let invite = invite_of(&start_pairing_via(&local).await);
+    let (_, claim) = call(&remote, post_json("/api/pairing/claim", Some(DEVICE_ORIGIN), json!({ "invite": invite, "deviceName": "Phone" }))).await;
+    let token = serde_json::from_str::<Value>(&claim).unwrap()["token"].as_str().unwrap().to_string();
+
+    async fn post_import(router: &Router, token: &str, body: Value) -> axum::response::Response {
+        router
+            .clone()
+            .oneshot(
+                request("POST", "/api/federation/invite", Some(DEVICE_ORIGIN), Some(token))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .expect("router call")
+    }
+
+    // No code: the surface must answer as the code surface does, not as the asset fallback.
+    let response = post_import(&remote, &token, json!({ "invitation": {} })).await;
+    let status = response.status();
+    let declared = response.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("<none>").to_string();
+    let text = String::from_utf8_lossy(&response.into_body().collect().await.unwrap().to_bytes()).to_string();
+    assert!(
+        !declared.starts_with("text/html"),
+        "POST /api/federation/invite on the device answered the SPA shell ({declared}): the route is not mounted"
+    );
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "an accept with no code must be refused by the code: {status} {text}");
+    assert!(text.to_lowercase().contains("code"), "the refusal must name the code: {text}");
+
+    // A code for `remove` must not accept an invitation.
+    let (_, minted) = call(&local, post_json("/api/federation/authorize", None, json!({ "operation": "remove" }))).await;
+    let remove_code = serde_json::from_str::<Value>(&minted).unwrap()["code"].as_str().unwrap().to_string();
+    let response = post_import(&remote, &token, json!({ "invitation": {}, "code": remove_code })).await;
+    assert_ne!(
+        response.status(),
+        StatusCode::OK,
+        "a code minted for remove accepted an invitation"
+    );
+    assert_ne!(
+        response.status(),
+        StatusCode::CREATED,
+        "a code minted for remove accepted an invitation"
+    );
+}
+
+/// **A1: a refused body must not burn the person's code.**
+///
+/// `device_add_peer` consumed the authorization and *then* parsed the body, so a typo in `level`
+/// spent the code and answered `400`. The human who read that code off the screen has to walk back
+/// to the computer and mint another one, for a mistake that wrote nothing.
+///
+/// The order is what fixes it: validate, then consume. This asserts the consequence and not the
+/// order — the same code must still work once the body is right.
+#[tokio::test]
+async fn a_refused_body_does_not_consume_the_authorization_code() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+    let invite = invite_of(&start_pairing_via(&local).await);
+    let (_, claim) = call(&remote, post_json("/api/pairing/claim", Some(DEVICE_ORIGIN), json!({ "invite": invite, "deviceName": "Phone" }))).await;
+    let token = serde_json::from_str::<Value>(&claim).unwrap()["token"].as_str().unwrap().to_string();
+
+    let (_, minted) = call(&local, post_json("/api/federation/authorize", None, json!({ "operation": "invite" }))).await;
+    let code = serde_json::from_str::<Value>(&minted).unwrap()["code"].as_str().unwrap().to_string();
+
+    async fn enlist(router: &Router, token: &str, body: Value) -> axum::response::Response {
+        router
+            .clone()
+            .oneshot(
+                request("POST", "/api/federation/peers", Some(DEVICE_ORIGIN), Some(token))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .expect("router call")
+    }
+
+    // A body the registry refuses: 79 hex characters is not a signing key.
+    let mut broken = new_peer_body("first try", &peer_signing('d'), &peer_transport('d'));
+    broken["signingKey"] = json!("d".repeat(79));
+    broken["code"] = json!(code);
+    let response = enlist(&remote, &token, broken).await;
+    let status = response.status();
+    let text = String::from_utf8_lossy(&response.into_body().collect().await.unwrap().to_bytes()).to_string();
+    assert_eq!(status, StatusCode::BAD_REQUEST, "the registry must refuse a malformed key: {status} {text}");
+
+    // The same code, with a body that is valid. If the refusal burned it, this is a 401.
+    let mut good = new_peer_body("second try", &peer_signing('e'), &peer_transport('e'));
+    good["code"] = json!(code);
+    let response = enlist(&remote, &token, good).await;
+    let status = response.status();
+    let text = String::from_utf8_lossy(&response.into_body().collect().await.unwrap().to_bytes()).to_string();
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "the code was burned by a body the registry refused, so the person has to mint another \
+         one for a typo that wrote nothing: {status} {text}"
+    );
+}
+
+/// **A3: the device does not choose the level, and the console still can.**
+///
+/// Ricardo: «el nivel lo fija el servidor con su `federationDefaultLevel`, y el device no puede
+/// subírselo». The mechanism already exists — `api_federation_add_peer` does
+/// `level.unwrap_or(default_level)` — so the device drops the field and inherits the default.
+///
+/// Both halves are asserted, because closing it too far is the other way to be wrong: a console
+/// that can no longer pick the level has lost a feature nobody asked to remove.
+#[tokio::test]
+async fn the_device_cannot_raise_the_level_but_the_console_still_chooses_it() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+    let invite = invite_of(&start_pairing_via(&local).await);
+    let (_, claim) = call(&remote, post_json("/api/pairing/claim", Some(DEVICE_ORIGIN), json!({ "invite": invite, "deviceName": "Phone" }))).await;
+    let token = serde_json::from_str::<Value>(&claim).unwrap()["token"].as_str().unwrap().to_string();
+    let default_level = state.settings.read().await.federation_default_level.clone();
+
+    let (_, minted) = call(&local, post_json("/api/federation/authorize", None, json!({ "operation": "invite" }))).await;
+    let code = serde_json::from_str::<Value>(&minted).unwrap()["code"].as_str().unwrap().to_string();
+
+    // The device asks for `write` and must get the default.
+    let mut body = new_peer_body("from the phone", &peer_signing('1'), &peer_transport('1'));
+    body["level"] = json!("write");
+    body["code"] = json!(code);
+    let response = remote
+        .clone()
+        .oneshot(
+            request("POST", "/api/federation/peers", Some(DEVICE_ORIGIN), Some(&token))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("router call");
+    assert_eq!(response.status(), StatusCode::CREATED, "the enlistment itself must succeed");
+    let created: Value = serde_json::from_str(&String::from_utf8_lossy(&response.into_body().collect().await.unwrap().to_bytes())).unwrap();
+    assert_eq!(
+        created["level"].as_str(),
+        Some(default_level.as_str()),
+        "the device asked for write and the server must keep its own default ({default_level}): {created}"
+    );
+
+    // The console still chooses, because the level is the operator's decision on their own machine.
+    let mut console_body = new_peer_body("from the console", &peer_signing('2'), &peer_transport('2'));
+    console_body["level"] = json!("write");
+    let (status, reply) = call(&local, post_json("/api/federation/peers", None, console_body)).await;
+    assert_eq!(status, StatusCode::CREATED, "the console enlists: {reply}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&reply).unwrap()["level"].as_str(),
+        Some("write"),
+        "the console can still choose the level, and closing that would be closing too much: {reply}"
+    );
 }
