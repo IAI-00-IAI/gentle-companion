@@ -23,6 +23,8 @@ import {
   refusalField,
   refusalText,
   isUnavailable,
+  classifyRegistryFailure,
+  readRegistryBody,
   type InviteDocument
 } from '../src/lib/federation-invite.ts';
 
@@ -187,4 +189,74 @@ test('readInviteValue and parseInviteText agree about the same bytes', () => {
   const fromText = parseInviteText(JSON.stringify(document));
   const fromValue = readInviteValue(JSON.parse(JSON.stringify(document)));
   assert.deepEqual(fromText, fromValue);
+});
+
+// --- "no credential" is not "no peers" -----------------------------------------------------
+//
+// ORQ's point, one layer above the invitation. On the device, /api/federation/peers answers
+// HTML with a 200 today. When the device routes are mounted it will answer JSON with a token,
+// and a console that does not carry the credential keeps receiving HTML and keeps showing an
+// empty registry. The screen would be reporting a fact it never read.
+
+test('a remote console with no token cannot even ask', () => {
+  assert.equal(
+    classifyRegistryFailure({ status: null, contentType: null, remote: true, hasToken: false }),
+    'no-credential'
+  );
+});
+
+test('a token this console cannot use is also a credential problem, not an empty registry', () => {
+  // The route exists and refuses: that is the daemon looking at the request, not finding nothing.
+  assert.equal(
+    classifyRegistryFailure({ status: 401, contentType: 'text/html', remote: true, hasToken: true }),
+    'denied'
+  );
+  assert.equal(
+    classifyRegistryFailure({ status: 403, contentType: 'text/html', remote: true, hasToken: true }),
+    'denied'
+  );
+});
+
+test('a 200 that is not JSON is not an empty registry', () => {
+  // The exact shape of today's failure: the App Router falls through to the app shell.
+  assert.equal(
+    classifyRegistryFailure({ status: 200, contentType: 'text/html; charset=utf-8', remote: true, hasToken: true }),
+    'not-json'
+  );
+  // And a 200 that IS JSON but has no `peers` array is still not an empty registry: an absent
+  // field is not an empty list, the same distinction the settings panel keeps for booleans.
+  const read = readRegistryBody('application/json', '{"ok":true}');
+  assert.equal(read.outcome, 'not-json');
+  assert.deepEqual(read.peers, []);
+});
+
+test('an unreachable tunnel is neither a credential problem nor an empty registry', () => {
+  assert.equal(
+    classifyRegistryFailure({ status: 504, contentType: null, remote: true, hasToken: true }),
+    'unreachable'
+  );
+});
+
+test('the only outcome that may render an empty registry is a real empty list', () => {
+  const empty = readRegistryBody('application/json', '{"peers":[]}');
+  assert.equal(empty.outcome, 'ok');
+  assert.deepEqual(empty.peers, []);
+
+  const listed = readRegistryBody<{ label: string }>('application/json', '{"peers":[{"label":"nodo"}]}');
+  assert.equal(listed.outcome, 'ok');
+  assert.deepEqual(listed.peers, [{ label: 'nodo' }]);
+});
+
+test('unreadable JSON is not an empty registry either', () => {
+  const read = readRegistryBody('application/json', '{"peers":[');
+  assert.equal(read.outcome, 'not-json');
+});
+
+test('a local console without a token is not a credential problem: it needs none', () => {
+  // The distinction is about being remote. On loopback there is no token to miss, so blaming
+  // the credential there would send the reader to pair a device that is already paired.
+  assert.equal(
+    classifyRegistryFailure({ status: 0, contentType: null, remote: false, hasToken: false }),
+    'failed'
+  );
 });

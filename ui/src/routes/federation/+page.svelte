@@ -5,6 +5,7 @@
   import FederationPanel from '#lib/FederationPanel.svelte';
   import FederationPeerForm from '#lib/FederationPeerForm.svelte';
   import FederationInvite from '#lib/FederationInvite.svelte';
+  import { classifyRegistryFailure, type RegistryOutcome } from '#lib/federation-invite.ts';
   import clayIcon from '../../assets/clay/chat-bubble.webp';
   import { ApiError, companion } from '#lib/companion.svelte.ts';
   import { relativeTime } from '#lib/format.ts';
@@ -51,6 +52,13 @@
   let formOpen = $state(false);
   /** The invitation sheet. Issuing and accepting are one dialog, two halves (spec S2). */
   let inviteOpen = $state(false);
+  /**
+   * Whether the registry was actually read. Only `'ok'` may render an empty list.
+   *
+   * A remote console without a device token gets HTML with a 200 from `/api/federation/peers`,
+   * so failure and emptiness arrive looking identical. This keeps them apart on screen.
+   */
+  let registryOutcome = $state<RegistryOutcome>('ok');
 
   // One entry per peer being measured right now, keyed by fingerprint. Per row and not a
   // single flag: measuring one peer must leave every other row usable, since each
@@ -113,7 +121,14 @@
     try {
       // Cached registry only: the backend does not probe the network on this route, so
       // opening the screen cannot stall on an unreachable peer.
-      peers = (await companion.request<{ peers: Peer[] }>('/api/federation/peers')).peers;
+      //
+      // A remote console without a device token gets HTML with a 200 from this route, and an
+      // empty list would be indistinguishable from a registry that answered. So the outcome is
+      // classified before anything is rendered: `registryOutcome !== 'ok'` keeps the rows empty
+      // on purpose and shows why, instead of showing "no peers" about a question never asked.
+      const response = await companion.request<{ peers: Peer[] }>('/api/federation/peers');
+      peers = response.peers;
+      registryOutcome = 'ok';
       loadedAt = Date.now();
       // Per-row state belongs to the rows that were just replaced: a 404 kept across a
       // reload would point at a peer the registry has already dropped.
@@ -123,6 +138,14 @@
       refusals = {};
       accepting = {};
     } catch (cause) {
+      // Classified, not flattened: "this console has no credential" and "the registry is
+      // empty" are the two answers a reader must never have to tell apart by guessing.
+      registryOutcome = classifyRegistryFailure({
+        status: cause instanceof ApiError ? cause.status : null,
+        contentType: null,
+        remote: companion.remote,
+        hasToken: Boolean(companion.token)
+      });
       error = errorMessage(cause);
       throw cause;
     } finally {
@@ -580,6 +603,24 @@
   {:else if loading}
     <div class="card empty" role="status">
       <p>{t('federation.loading')}</p>
+    </div>
+  {:else if registryOutcome === 'no-credential'}
+    <!-- The one case where "no peers" would be a lie about a question never asked. A remote
+         console without a device token gets HTML with a 200 from this route, so the emptiness
+         is the absence of an answer, not an empty registry. -->
+    <div class="card empty" role="status">
+      <span class="empty-icon"><Icon name="user" /></span>
+      <h2>{t('federation.noCredential.title')}</h2>
+      <p>{t('federation.noCredential.body')}</p>
+    </div>
+  {:else if registryOutcome === 'not-json' || registryOutcome === 'denied'}
+    <!-- The route answered with something that is not a registry. Distinct from the error
+         card below: this is not a request that failed, it is an answer that cannot be read. -->
+    <div class="card empty" role="alert">
+      <span class="empty-icon"><Icon name="alert" /></span>
+      <h2>{t('federation.notRegistry.title')}</h2>
+      <p>{t(registryOutcome === 'denied' ? 'federation.notRegistry.denied' : 'federation.notRegistry.body')}</p>
+      <button class="btn btn-primary" onclick={() => void load().catch(() => {})}>{t('federation.retry')}</button>
     </div>
   {:else}
     <!-- The summary is a menu made of numbers, not a search bar: each counter filters

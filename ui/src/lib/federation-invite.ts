@@ -204,3 +204,75 @@ export function refusalText(body: unknown): string | null {
   const error = (body as Record<string, unknown>).error;
   return typeof error === 'string' && error !== '' ? error : null;
 }
+
+/**
+ * Why the registry could not be read, as distinct from an empty registry.
+ *
+ * ORQ's point, one layer above the invitation: on the device the console asks
+ * `/api/federation/peers`, and today that route answers **HTML with a 200**. When the device
+ * routes are mounted it will answer JSON with a token, and a console that does not send the
+ * credential will keep receiving HTML and keep showing "no peers" -- a `200` again, and the most
+ * expensive kind of wrong: the screen looks like a fact.
+ *
+ * `no-credential` is therefore its own outcome, not an error and not emptiness:
+ *
+ * ```
+ * ok          the registry answered with a list, even an empty one
+ * no-credential  this console has no device token, so it cannot even ask
+ * not-json    the route answered 200 with something that is not a registry
+ * denied      401/403: the daemon looked at the request and refused it
+ * unreachable 502-504 and friends: the tunnel, not the registry
+ * failed      anything else, reported as what it was
+ * ```
+ */
+export type RegistryOutcome = 'ok' | 'no-credential' | 'not-json' | 'denied' | 'unreachable' | 'failed';
+
+export interface RegistryRead<T> {
+  outcome: RegistryOutcome;
+  /** The list when `outcome === 'ok'`; empty otherwise, so a caller cannot render a stale list. */
+  peers: T[];
+  /** The daemon's sentence when there is one. Never invented for an outcome that has none. */
+  detail: string | null;
+}
+
+/** Statuses that describe the tunnel, not the registry, and are already a named error. */
+const UNREACHABLE_STATUSES = [502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 527, 530];
+
+/**
+ * Classify a failed registry read.
+ *
+ * The distinction this exists for is `no-credential` against `not-json`: both arrive as a
+ * success-looking response, and only the second is the daemon's fault. The first one is
+ * answered by pairing this device, and telling the reader "no peers yet" instead would send them
+ * to look for a problem in the registry that is not there.
+ */
+export function classifyRegistryFailure(input: {
+  status: number | null;
+  contentType: string | null;
+  remote: boolean;
+  hasToken: boolean;
+}): RegistryOutcome {
+  const { status, contentType, remote, hasToken } = input;
+  // A remote console without a token never got an answer worth interpreting.
+  if (remote && !hasToken) return 'no-credential';
+  if (status !== null && UNREACHABLE_STATUSES.includes(status)) return 'unreachable';
+  if (status === 401 || status === 403) return 'denied';
+  // 200 with HTML is the case that matters: the route does not exist for this caller, or the
+  // token was not accepted, and the daemon fell through to serving the app shell.
+  if (contentType !== null && !/\bapplication\/(?:[\w.-]+\+)?json\b/i.test(contentType)) return 'not-json';
+  return 'failed';
+}
+
+/** Read a registry response that arrived as text, so `not-json` is detected instead of thrown. */
+export function readRegistryBody<T>(contentType: string | null, body: string): RegistryRead<T> {
+  const isJson = contentType !== null && /\bapplication\/(?:[\w.-]+\+)?json\b/i.test(contentType);
+  if (!isJson) return { outcome: 'not-json', peers: [], detail: null };
+  try {
+    const parsed: unknown = JSON.parse(body);
+    const peers = (parsed as { peers?: unknown } | null)?.peers;
+    if (!Array.isArray(peers)) return { outcome: 'not-json', peers: [], detail: null };
+    return { outcome: 'ok', peers: peers as T[], detail: null };
+  } catch {
+    return { outcome: 'not-json', peers: [], detail: null };
+  }
+}
