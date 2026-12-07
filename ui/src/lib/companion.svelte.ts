@@ -1,4 +1,4 @@
-import { reduceBridgeMessage, replayActivity, type ActivityEntry } from './activity.ts';
+import { MAX_ENTRIES, reduceBridgeMessage, replayActivity, type ActivityEntry } from './activity.ts';
 import { mergeActivityById } from './activity-merge.ts';
 import { sortSessions } from './format.ts';
 import { retainUsageSnapshots, type UsageSnapshot } from './usage.ts';
@@ -117,6 +117,23 @@ class Companion {
    * that is gone - the page bound is a payload limit, not an archive.
    */
   private activityOlder = new Map<string, boolean>();
+  /**
+   * Where the next older page begins, per session: the `next_before_offset` the daemon
+   * answered with, in bytes, in that session's transcript.
+   *
+   * Why this replaced `ActivityEntry.id`: `id` is a client counter that starts at 1 in every
+   * process (activity.ts:15), not the daemon's `seq`. Using it as a cursor works only while
+   * `id` and `seq` happen to track each other, which holds while one refill produces entries in
+   * the order the daemon numbered them - and breaks with a second load, or with a
+   * `replayActivity` that restarts the counter, at which point the cursor silently points into
+   * the wrong region of the history. Two numbers that coincide by accident are not a cursor.
+   *
+   * A byte offset is one: Pi only appends to the transcript and never rewrites a line, so the
+   * byte where a page begins keeps meaning that page. `next_before_offset` is exact by
+   * construction, not a guess the client has to adjust; `0` means the walk reached the start of
+   * the file, and past that there is nothing to ask for.
+   */
+  private activityCursor = new Map<string, number>();
   /** In-flight guard so a scroll gesture cannot fire two pages at once. */
   private activityLoadingOlder = new Set<string>();
   static readonly ACTIVITY_PAGE = 50;
@@ -336,17 +353,34 @@ class Companion {
       // Ask for one page rather than the whole log: measured at 640 KB and 800
       // messages on a long session. The daemon answers a request without `limit`
       // exactly as before, so an older daemon still works.
+      // `first_seq` is deliberately not read: a page read from the archive has no `seq` to
+      // report and the field is absent there, not zero. Presence is the thing to look for, and
+      // nothing here needs it - the cursor below carries the continuity.
       const log = await this.request<{
-        seq: number; messages: unknown[]; hasMore?: boolean; oldestSeq?: number | null;
+        seq: number; messages: unknown[]; hasMore?: boolean; oldestSeq?: number | null; next_before_offset?: number;
       }>('/api/sessions/' + encodeURIComponent(sessionId) + '/activity?limit=' + Companion.ACTIVITY_PAGE);
       if (!log || !Array.isArray(log.messages)) return;
       const fresh = replayActivity(log.messages);
       // Only a non-empty answer is evidence about history. An empty one can mean the
       // daemon restarted and its in-memory store forgot the session, not that the
-      // session began here, so it must not clear the "older available" flag either.
-      if (fresh.length > 0) this.activityOlder.set(sessionId, log.hasMore === true);
+      // session began here, so it must not clear the "older available" flag - nor the
+      // cursor, which would claim the walk had reached the start of the file.
+      if (fresh.length > 0) {
+        this.activityOlder.set(sessionId, log.hasMore === true);
+        // Keep the cursor this first page returns. It is where the archive begins, so it is the
+        // highest offset the walk started from; a refetch answers with the newest page again,
+        // and adopting its (higher) cursor after the reader has already paged back would make
+        // the next gesture re-read pages that are on screen. Hence: the lower one wins.
+        const cursor = log.next_before_offset;
+        if (typeof cursor === 'number') {
+          const held = this.activityCursor.get(sessionId);
+          if (held === undefined || cursor < held) this.activityCursor.set(sessionId, cursor);
+        }
+      }
       // Never take away what is already rendered: a refetch adds. See activity-merge.ts.
-      let entries = mergeActivityById(this.activity[sessionId] ?? [], fresh);
+      // A refetch brings newer entries at the bottom: if the window is full, the oldest are the
+      // ones further from what the reader is looking at.
+      let entries = mergeActivityById(this.activity[sessionId] ?? [], fresh, MAX_ENTRIES, 'oldest');
       // Likewise the sequence: an empty answer reports seq 0 because the daemon is new,
       // and adopting that would make live messages from its fresh counter look newer
       // than they are.
@@ -364,47 +398,60 @@ class Companion {
   }
 
   /**
-   * Prepend one page of older activity. Called when the feed is scrolled toward
-   * the top; one page only, so a flick cannot drain the log.
+   * Prepend one page of older activity, walking the transcript by file offset. The gesture that
+   * decides how many pages this may fetch lives in the page (backfill.ts); this is one page.
    *
-   * Returns false when there is nothing more, so the caller can stop asking.
-   * "Nothing more" means the daemon's store is exhausted, not that the session
-   * began - see the note on activityOlder.
+   * Returns false when the fetch produced nothing, which is what stops a backfill chain: either
+   * the daemon has no more archive for this session, or a page came back empty. It is not an
+   * error, and it is not retried - a page that failed to arrive has failed.
    */
   async loadOlderActivity(sessionId: string): Promise<boolean> {
-    if (this.activityLoadingOlder.has(sessionId)) return true;
+    // Someone else is already fetching this session. Not a page produced, so the chain stops
+    // rather than spinning on a fetch another gesture owns.
+    if (this.activityLoadingOlder.has(sessionId)) return false;
     if (this.activityOlder.get(sessionId) !== true) return false;
     const current = this.activity[sessionId];
     if (!current || current.length === 0) return false;
-    // Oldest seq we hold: the cursor for "give me what is before this".
-    // ActivityEntry carries the sequence as `id`, not `seq` (activity.ts:4).
-    const oldest = current.reduce<number | null>(
-      (low, entry) => (typeof entry.id === 'number' && (low === null || entry.id < low) ? entry.id : low),
-      null
-    );
-    if (oldest === null || oldest <= 1) {
-      this.activityOlder.set(sessionId, false);
-      return false;
-    }
     this.activityLoadingOlder.add(sessionId);
     try {
-      // `before`, not `since`: this walks into the past. `since` would be wrong
-      // here for two reasons - it would return newer entries, and seq is not
-      // stable (activity.rs:65 reassigns a merged delta's seq), so a message
-      // already delivered can move. INFRA caught that.
+      // A byte offset, not `before=<seq>`: `before` names a position in the daemon's in-memory
+      // counter, which `merge_delta` can renumber, and it stops at the frontier of the store.
+      // With no cursor stored yet the parameter is omitted, and the daemon answers its default
+      // page - the tail - which is what the first gesture after an open gets.
+      const cursor = this.activityCursor.get(sessionId);
+      const params = ['limit=' + Companion.ACTIVITY_PAGE];
+      if (typeof cursor === 'number') params.unshift('before_offset=' + cursor);
       const page = await this.request<{
-        seq: number; messages: unknown[]; hasMore?: boolean;
-      }>('/api/sessions/' + encodeURIComponent(sessionId) + '/activity?before=' + oldest + '&limit=' + Companion.ACTIVITY_PAGE);
+        seq: number; messages: unknown[]; hasMore?: boolean; next_before_offset?: number;
+      }>('/api/sessions/' + encodeURIComponent(sessionId) + '/activity?' + params.join('&'));
       if (!page || !Array.isArray(page.messages) || page.messages.length === 0) {
         this.activityOlder.set(sessionId, false);
         return false;
       }
       const older = replayActivity(page.messages);
-      // Prepend: older entries go before what we already render.
-      const merged = [...older, ...current];
-      this.activity = { ...this.activity, [sessionId]: merged };
-      this.activityOlder.set(sessionId, page.hasMore === true);
-      return page.hasMore === true;
+      // Where this page begins, in bytes. `undefined` means a daemon that cannot say, and such a
+      // page cannot be walked: the next request would ask the same question again and prepend the
+      // same entries a second time. Stop rather than repeat it.
+      // `0` is the start of the file: nothing exists before byte 0, so the walk is over whatever
+      // `hasMore` says. The daemon already refuses to claim more from offset 0; stating it here too
+      // costs one comparison and keeps a daemon that ever disagreed from asking for a page that
+      // cannot exist.
+      const next = page.next_before_offset;
+      if (typeof next !== 'number') {
+        this.activityOlder.set(sessionId, false);
+        return false;
+      }
+      // Prepend, and let the merge do it: it keeps what is already rendered and only adds what is
+      // not (activity-merge.ts). A page that overlaps what we hold costs nothing here; a page
+      // that replaced the feed would lose the reader's place.
+      // Paging back brings OLDER entries at the top, so the window gives way at the bottom: the
+      // newest are the ones the reader already scrolled past to get here. Dropping the other end
+      // would throw away the page just fetched before it could be read, and the walk would go
+      // nowhere while claiming to work.
+      this.activity = { ...this.activity, [sessionId]: mergeActivityById(older, current, MAX_ENTRIES, 'newest') };
+      this.activityCursor.set(sessionId, next);
+      this.activityOlder.set(sessionId, page.hasMore === true && next > 0);
+      return true;
     } finally {
       this.activityLoadingOlder.delete(sessionId);
     }
