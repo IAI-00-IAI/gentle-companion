@@ -243,8 +243,16 @@ struct AppState {
     /// Caps how many bridged files are copied at once.
     bridge_copy_permits: Arc<tokio::sync::Semaphore>,
     pairings: Arc<RwLock<HashMap<String, PairingInvite>>>,
-    /// Times of recent wrong pairing-code attempts (brute-force brake).
+    /// Times of recent wrong **pairing**-code attempts (brute-force brake).
+    ///
+    /// Kept apart from [`Self::federation_code_failures`] on purpose. The two surfaces take
+    /// different codes from different places and the operator's remedy differs, so one counter
+    /// would make a phone's federation misses lock out pairing for ten minutes and answer
+    /// «create a new invitation on the computer» -- a remedy that does not unlock what was never
+    /// the lock. A brute-force brake protects the mechanism that owns it and no other.
     code_failures: Arc<Mutex<Vec<u64>>>,
+    /// Times of recent wrong **federation authorization** attempts, for the same reason.
+    federation_code_failures: Arc<Mutex<Vec<u64>>>,
     devices: Arc<RwLock<HashMap<String, StoredDevice>>>,
     /// Open paired-device sockets per device id.
     device_connections: Arc<RwLock<HashMap<String, usize>>>,
@@ -322,6 +330,7 @@ impl AppState {
             bridge_copy_permits: Arc::new(tokio::sync::Semaphore::new(bridge::MAX_CONCURRENT_COPIES)),
             pairings: Arc::new(RwLock::new(HashMap::new())),
             code_failures: Arc::new(Mutex::new(Vec::new())),
+            federation_code_failures: Arc::new(Mutex::new(Vec::new())),
             devices: Arc::new(RwLock::new(devices)),
             device_connections: Arc::new(RwLock::new(HashMap::new())),
             settings: Arc::new(RwLock::new(settings)),
@@ -2383,12 +2392,14 @@ async fn stop_tunnel_listener(state: &AppState) {
 async fn take_authorization(state: &AppState, raw_code: &str, needed: FederationAuth) -> ApiResult<()> {
     let now = now_secs();
     let code = normalize_code(raw_code);
-    let mut failures = state.code_failures.lock().await;
+    // Its own counter, not the pairing one: see `federation_code_failures`. A phone fat-fingering
+    // an enlistment code must not stop the operator from pairing a laptop.
+    let mut failures = state.federation_code_failures.lock().await;
     failures.retain(|at| now.saturating_sub(*at) < CODE_FAILURE_WINDOW_SECS);
     if failures.len() >= CODE_FAILURE_LIMIT {
         return Err((
             StatusCode::TOO_MANY_REQUESTS,
-            "Too many wrong codes. Create a new authorization on the computer later.".into(),
+            "Too many wrong authorization codes. Create a new authorization on the computer later.".into(),
         ));
     }
     let mut pairings = state.pairings.write().await;
@@ -2403,8 +2414,8 @@ async fn take_authorization(state: &AppState, raw_code: &str, needed: Federation
     }
     failures.push(now);
     if failures.len() >= CODE_FAILURE_LIMIT {
-        pairings.clear();
-        tracing::warn!("too many wrong authorization codes; withdrew all open invitations");
+        pairings.retain(|_, invite| invite.operation.is_none());
+        tracing::warn!("too many wrong authorization codes; withdrew the open federation authorizations");
     }
     Err((
         StatusCode::UNAUTHORIZED,
@@ -3090,14 +3101,20 @@ async fn take_invite(state: &AppState, claim: &PairClaim) -> ApiResult<PairingIn
             }
             let code = normalize_code(code);
             let mut pairings = state.pairings.write().await;
-            let token = pairings.iter().find(|(_, invite)| code.len() == 8 && invite.code == code).map(|(token, _)| token.clone());
+            // `operation.is_none()` is a pairing invite. Without it a code the console minted
+            // to authorize a federation write pairs a device and hands back a device token --
+            // the weaker credential swapped for the stronger one.
+            let token = pairings
+                .iter()
+                .find(|(_, invite)| invite.operation.is_none() && code.len() == 8 && invite.code == code)
+                .map(|(token, _)| token.clone());
             if let Some(invite) = token.and_then(|token| pairings.remove(&token)) {
                 return Ok(invite);
             }
             failures.push(now);
             if failures.len() >= CODE_FAILURE_LIMIT {
-                pairings.clear();
-                tracing::warn!("too many wrong pairing codes; withdrew all open invitations");
+                pairings.retain(|_, invite| invite.operation.is_some());
+                tracing::warn!("too many wrong pairing codes; withdrew the open pairing invitations");
             }
             Err((StatusCode::UNAUTHORIZED, "That code is not valid or has already been used.".into()))
         }

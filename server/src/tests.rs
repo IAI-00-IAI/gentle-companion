@@ -5096,3 +5096,98 @@ async fn the_device_cannot_raise_the_level_but_the_console_still_chooses_it() {
         "the console can still choose the level, and closing that would be closing too much: {reply}"
     );
 }
+
+/// **A code minted for a federation write must not pair a device.**
+///
+/// `take_authorization` filters by `operation == Some(needed)`; `take_invite` filters by nothing.
+/// Both search the same `pairings` map, so a code the console minted for `invite`/`accept`/`remove`
+/// is a valid pairing code: presenting it to `/api/pairing/claim` consumes it and answers with a
+/// **device token**. That is a privilege escalation — the stronger credential (a device token opens
+/// sessions, files and the federation) obtained with the weaker one (authorize one enlistment).
+///
+/// A code is authorization for one operation, and pairing is an operation too.
+#[tokio::test]
+async fn a_federation_code_cannot_pair_a_device() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+
+    let (_, minted) = call(&local, post_json("/api/federation/authorize", None, json!({ "operation": "invite" }))).await;
+    let minted: Value = serde_json::from_str(&minted).unwrap();
+    let code = minted["code"].as_str().unwrap().to_string();
+
+    // The pairing claim takes a code, and this one was minted to authorize an enlistment.
+    let (status, body) = call(
+        &remote,
+        post_json("/api/pairing/claim", Some(DEVICE_ORIGIN), json!({ "code": code, "deviceName": "Attacker" })),
+    )
+    .await;
+
+    assert_ne!(
+        status,
+        StatusCode::OK,
+        "a code minted to authorize an enlistment paired a device and answered with a token: {body}"
+    );
+    assert!(
+        !body.contains("\"token\""),
+        "the response carries a device token obtained with a federation code: {body}"
+    );
+    assert!(
+        state.devices.read().await.is_empty(),
+        "a device was paired using a code minted for another operation"
+    );
+}
+
+/// **A2: exhausting the federation brake must not lock pairing, and the message must be true.**
+///
+/// Both surfaces took the same `Vec` of failure times, so ten wrong federation codes from a phone
+/// stopped the operator from pairing a laptop for ten minutes — and the refusal said «create a new
+/// invitation on the computer later», a remedy for a different lock. Separate counters, and each
+/// message names its own mechanism.
+#[tokio::test]
+async fn exhausting_the_federation_brake_does_not_lock_pairing() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+    let invite = invite_of(&start_pairing_via(&local).await);
+    let (_, claim) = call(&remote, post_json("/api/pairing/claim", Some(DEVICE_ORIGIN), json!({ "invite": invite, "deviceName": "Phone" }))).await;
+    let token = serde_json::from_str::<Value>(&claim).unwrap()["token"].as_str().unwrap().to_string();
+
+    // Wrong federation codes until the brake trips. `CODE_FAILURE_LIMIT` attempts are allowed and
+    // the refusal arrives on the next one, because the check runs before the push -- so the loop
+    // reads the status rather than assuming which attempt is the last.
+    let mut last = StatusCode::UNAUTHORIZED;
+    for _ in 0..=CODE_FAILURE_LIMIT {
+        if last == StatusCode::TOO_MANY_REQUESTS {
+            break;
+        }
+        let mut body = new_peer_body("wrong", &peer_signing('7'), &peer_transport('7'));
+        body["code"] = json!("ZZZZ-ZZZZ");
+        let response = remote
+            .clone()
+            .oneshot(
+                request("POST", "/api/federation/peers", Some(DEVICE_ORIGIN), Some(&token))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .expect("router call");
+        last = response.status();
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS, "wrong codes must trip the federation brake, got {last}");
+
+    // And pairing is untouched: a fresh **code** still pairs.
+    //
+    // The code path and not the invite path, because only the code path consults the brake --
+    // `(Some(invite), None)` removes the invitation without counting failures. Claiming by invite
+    // would pass with the counters shared, which is what the mutation showed.
+    let fresh = start_pairing_via(&local).await;
+    let (status, body) = call(&remote, post_json("/api/pairing/claim", Some(DEVICE_ORIGIN), json!({ "code": fresh["code"], "deviceName": "Laptop" }))).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the federation brake locked pairing with a message about invitations: {status} {body}"
+    );
+    assert!(body.contains("\"token\""), "the laptop must actually be paired: {body}");
+}
