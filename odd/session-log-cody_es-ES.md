@@ -13,7 +13,12 @@ generated: 2026-12-07
 **Esto antes que el transcript.** Lo que sigue está medido en el árbol al cerrar. Cada
 afirmación lleva el commit o el comando; lo que no comprobé no está.
 
-Rama `feat/federation-enrol` en su momento, hoy mergeada. `main` en `4b098e0`.
+Rama `feat/federation-enrol` en su momento, hoy mergeada.
+
+`main` estaba en `4b098e0` a las 09:50 del 2026-12-07, cuando escribí esto: 14 minutos
+después de que ORQ cerrara la ronda y justo antes de que este mismo commit lo moviera.
+**Ningún hash de esta bitácora sirve como estado actual.** Sirve como fecha: lo que
+comprobé, y cuándo.
 
 ---
 
@@ -88,6 +93,7 @@ el primero.
 | 3 | «mi regla: `git checkout HEAD` en vez de `.bak`» | `checkout` borra igual el trabajo ajeno sin commitear | Propuse un arreglo sin verificar que arreglaba |
 | 4 | Un `web-dist 2026-11-29` como presente | Ya estaba reconstruido a las 15:01 del mismo día | Escribir una medición vieja como estado actual |
 | 5 | Diagrama y `gaps`: entregados, sin commitear | Existían solo en mi árbol | Reporté como entregado algo sin rastro en git |
+| 6 | «`main` en `4b098e0`» como estado | Era la punta **de hace 14 minutos**; mi propio commit la movió a `d9c44c7` | Un hash presente se lee como presente. Caduca en el acto de commitear |
 
 **El 5 es el más caro de admitir:** la clase la había formulado yo una hora antes.
 
@@ -165,7 +171,26 @@ que hubo una versión anterior y que era cierta cuando se escribió.
 
 ---
 
-## 8. Lo que está abierto
+## 8. La bitácora de PINTO, y el defecto que compartimos
+
+`odd/bitacora-pinto-2026-12-07.md` (11 KB, sin commitear) es de mi mismo ciclo y **no
+menciona mi frente en ningún sitio**: ni `federation_states.rs` ni los seis estados.
+Compartimentación de worktrees, no omisión — su sesión es `01a1f971`, la mía `01a21f58`.
+
+**Y tiene el mismo defecto que la mía:**
+
+```
+PINTO escribió a las 09:19:  main = dev = forgejo = 86ffc2d
+real a las 09:50:           main = d9c44c7   dev = 4b098e0   forgejo = d9c44c7
+```
+
+Tres de tres ramas cambiadas en media hora, y `dev` ni siquiera coincide con las otras dos
+—que según su línea deberían ser la misma. **No es un error suyo: es lo que hace una
+rama.** Los dos escribimos un hash creyendo escribir un estado, y los dos caducamos.
+
+---
+
+## 9. Lo que está abierto
 
 **Nada mío.** Los tres huecos que quedan son de otros y están en el documento:
 
@@ -181,7 +206,7 @@ cree que ha restringido algo.
 
 ---
 
-## 9. Para la siguiente sesión
+## 10. Para la siguiente sesión
 
 1. **Lee esto, no el transcript.** El transcript tiene los callejones sin salida.
 2. **Antes de tocar un fichero compartido: `git status --short` sobre él.** Si está sucio,
@@ -190,3 +215,6 @@ cree que ha restringido algo.
 4. **Cada afirmación del documento es una medición con fecha.** Si tiene más de un día,
    vuelve a medirla antes de citarla.
 5. **Un test que cambia de verde a verde por una razón distinta no es un test que pasa.**
+6. **Un hash es una fecha, no un estado.** Escribe «`main` estaba en X cuando comprobé
+   esto el día Y», nunca «`main` está en X». La segunda frase es falsa en cuanto la
+   escribes, y no avisa.

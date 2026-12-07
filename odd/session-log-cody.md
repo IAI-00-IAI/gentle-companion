@@ -13,7 +13,11 @@ generated: 2026-12-07
 **This before the transcript.** Everything below was measured in the tree at close. Each
 claim carries its commit or command; what I did not check is not here.
 
-Branch `feat/federation-enrol` at the time, now merged. `main` at `4b098e0`.
+Branch `feat/federation-enrol` at the time, now merged.
+
+`main` was at `4b098e0` at 09:50 on 2026-12-07 when I wrote this: fourteen minutes after
+ORQ closed the round, and just before this very commit moved it. **No hash in this log
+works as current state.** It works as a date: what I checked, and when.
 
 ---
 
@@ -88,6 +92,7 @@ name claimed the first.
 | 3 | "my rule: `git checkout HEAD` instead of a `.bak`" | `checkout` deletes someone else's uncommitted work just the same | I proposed a fix without checking that it fixed anything |
 | 4 | A `web-dist 2026-11-29` stated as present | It had already been rebuilt at 15:01 the same day | Writing an old measurement as current state |
 | 5 | Diagram and `gaps`: delivered, uncommitted | They existed only in my tree | I reported as delivered something with no trace in git |
+| 6 | "`main` at `4b098e0`" as state | It was the tip **from fourteen minutes earlier**; my own commit moved it to `d9c44c7` | A present-tense hash reads as present. It expires in the act of committing |
 
 **5 is the costliest to admit:** I had formulated that class myself an hour earlier.
 
@@ -166,7 +171,26 @@ see that an earlier version existed and was true when written.
 
 ---
 
-## 8. What is open
+## 8. PINTO's log, and the defect we share
+
+`odd/bitacora-pinto-2026-12-07.md` (11 KB, uncommitted) is from my own cycle and **never
+mentions my front**: neither `federation_states.rs` nor the six states. Worktree
+compartmentalisation, not omission — their session is `01a1f971`, mine is `01a21f58`.
+
+**And it carries the same defect as mine:**
+
+```
+PINTO wrote at 09:19:  main = dev = forgejo = 86ffc2d
+actual at 09:50:       main = d9c44c7   dev = 4b098e0   forgejo = d9c44c7
+```
+
+Three of three branches changed in half an hour, and `dev` does not even match the other
+two — which by their line should be the same one. **Not their error: that is what a
+branch does.** We both wrote a hash believing we were writing a state, and both expired.
+
+---
+
+## 9. What is open
 
 **Nothing of mine.** The three remaining gaps belong to others and are in the document:
 
@@ -182,7 +206,7 @@ operator who sets it believes they have restricted something.
 
 ---
 
-## 9. For the next session
+## 10. For the next session
 
 1. **Read this, not the transcript.** The transcript holds the dead ends.
 2. **Before touching a shared file: `git status --short` on it.** If it is dirty, it is not
@@ -191,3 +215,6 @@ operator who sets it believes they have restricted something.
 4. **Every claim in the document is a measurement with a date.** If it is older than a day,
    re-measure before citing it.
 5. **A test that goes green to green for a different reason is not a test that passes.**
+6. **A hash is a date, not a state.** Write "`main` was at X when I checked this on day
+   Y", never "`main` is at X". The second sentence is false the moment you write it, and
+   it does not warn you.
