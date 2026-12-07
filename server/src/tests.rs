@@ -4593,3 +4593,61 @@ async fn paging_reaches_the_beginning_of_a_long_transcript() {
          declared itself the end while the file still had history before it"
     );
 }
+
+/// A line over the cap costs one record, not the whole page.
+///
+/// A 1.1 MB `toolResult` is ordinary in a working session. The page used to abort on it and return
+/// the cursor it was given, so the client asked the same byte forever while the response said
+/// `hasMore: true` -- the one combination reserved for a real fault.
+#[tokio::test]
+async fn a_line_over_the_cap_does_not_end_the_page() {
+    let state = test_state();
+    let session = "01a1f971-4770-7474-98fb-41d01a3fc661";
+    let home = state.sessions_home.clone();
+    write_activity_transcript(&home, "/work/project", session, 40);
+
+    // Append one record far past the cap, then ordinary records after it, so the walk meets it going
+    // back and has history beyond.
+    let cwd_encoded = format!("--{}--", "/work/project".trim_matches('/').replace('/', "-"));
+    let path = std::fs::read_dir(home.join("sessions").join(&cwd_encoded)).unwrap()
+        .filter_map(|entry| entry.ok()).map(|entry| entry.path())
+        .find(|path| path.to_string_lossy().contains(session)).expect("the transcript");
+    let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    use std::io::Write;
+    let huge = "x".repeat(1_200_000);
+    writeln!(file, "{}", json!({ "type": "message", "id": "huge", "parentId": null,
+        "timestamp": "2026-01-03T00:00:00.000Z",
+        "message": { "role": "user", "content": [{ "type": "text", "text": huge }] } })).unwrap();
+    for index in 0..40 {
+        writeln!(file, "{}", json!({ "type": "message", "id": format!("after{index}"), "parentId": null,
+            "timestamp": "2026-01-03T00:01:00.000Z",
+            "message": { "role": "user", "content": [{ "type": "text", "text": format!("after-{index}") }] } })).unwrap();
+    }
+
+    add_activity_test_session(&state, session).await;
+    let router = local_router(state.clone());
+    let mut cursor = {
+        let (_, body) = call(&router, get(&format!("/api/sessions/{session}/activity?limit=10"), None, None)).await;
+        let page: Value = serde_json::from_str(&body).expect("json");
+        page["next_before_offset"].as_u64().expect("a cursor")
+    };
+
+    // Walk back. The oversized line must not produce an empty page that claims more.
+    for _ in 0..50 {
+        if cursor == 0 { break; }
+        let (_, body) = call(
+            &router,
+            get(&format!("/api/sessions/{session}/activity?before_offset={cursor}&limit=10"), None, None),
+        )
+        .await;
+        let page: Value = serde_json::from_str(&body).expect("json");
+        let empty = page["messages"].as_array().is_none_or(|messages| messages.is_empty());
+        assert!(
+            !empty || page["hasMore"] == false,
+            "an empty page must not claim there is more: {body}"
+        );
+        let next = page["next_before_offset"].as_u64().expect("a cursor");
+        assert!(next < cursor || next == 0, "the cursor must move back: {cursor} -> {next}");
+        cursor = next;
+    }
+}

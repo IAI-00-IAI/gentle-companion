@@ -2945,7 +2945,10 @@ struct TranscriptPage {
 /// do not parse are dropped, so the cursor never points at a record nobody can read -- which would
 /// otherwise answer the same unreadable page forever.
 async fn read_transcript_page(path: &FsPath, end: Option<u64>, want: usize) -> TranscriptPage {
-    let fallback = TranscriptPage { records: Vec::new(), page_offset: end.unwrap_or(0), read_to: end };
+    // A failed read is not "nothing more": it is a read that failed, and the caller decides. It must
+    // never look like a page with `has_more: true`, because that combination is reserved for a real
+    // fault and a client that receives it re-asks the same byte forever.
+    let fallback = TranscriptPage { records: Vec::new(), page_offset: 0, read_to: end };
     let Ok(mut file) = fs::File::open(path).await else { return fallback };
     let Ok(length) = file.metadata().await.map(|metadata| metadata.len()) else { return fallback };
     // Clamped to the length: the archive only grows, so a cursor past the end would read nothing
@@ -2953,6 +2956,7 @@ async fn read_transcript_page(path: &FsPath, end: Option<u64>, want: usize) -> T
     let stop = end.unwrap_or(length).min(length);
     let mut position = stop;
     let mut pending = Vec::new();
+    let mut oversized = false;
     let mut lines: Vec<(u64, Vec<u8>)> = Vec::with_capacity(want);
     while position > 0 && lines.len() < want {
         let start = position.saturating_sub(8192);
@@ -2971,7 +2975,15 @@ async fn read_transcript_page(path: &FsPath, end: Option<u64>, want: usize) -> T
                 }
             } else {
                 pending.push(chunk[index]);
-                if pending.len() as u64 > MAX_TRANSCRIPT_LINE_BYTES { return fallback }
+                // A line past the cap is dropped, not fatal. One oversized line -- a 1.1 MB tool
+                // result is ordinary in a working session -- used to abort the page, and the abort
+                // returned the cursor it was given: the client asked the same byte forever while the
+                // response said `hasMore: true`. Dropping it costs one record; keeping the abort cost
+                // every record before it.
+                if pending.len() as u64 > MAX_TRANSCRIPT_LINE_BYTES {
+                    oversized = true;
+                    pending.clear();
+                }
             }
         }
     }
@@ -2988,6 +3000,14 @@ async fn read_transcript_page(path: &FsPath, end: Option<u64>, want: usize) -> T
         .filter_map(|(_, line)| serde_json::from_slice::<Value>(&line).ok())
         .collect::<Vec<_>>();
     parsed.reverse();
+    // A page that dropped lines says so: the caller can then report "this page skipped an unreadable
+    // record" instead of presenting a short page as a complete one.
+    if oversized {
+        eprintln!(
+            "gentle-companion-server: transcript page at {} skipped at least one line over the {} byte cap",
+            page_offset, MAX_TRANSCRIPT_LINE_BYTES
+        );
+    }
     TranscriptPage { records: parsed, page_offset, read_to: end }
 }
 
