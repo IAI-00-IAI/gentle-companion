@@ -1974,6 +1974,27 @@ fn level_refusal_log(level: &str, required: &str) -> String {
 /// The federation surface. Its own router on its own listener, never merged into the
 /// device router: a merged route is a route reachable from the wrong port.
 ///
+/// **Narrowed on 2026-12-07, because the reason it stated was narrower than the rule it
+/// spelled out.** What this rule protects is the listener at `:43724`, which speaks to other
+/// *servers* and admits them with an Ed25519 signature over a nonce -- a foreign key. The
+/// device surface at `:43722` admits a *paired appliance* with a token we issued. Two
+/// different trusts: someone else's key against our own token.
+///
+/// So the rule is not `never` but **never the router that answers other servers**. A
+/// read-only copy of the two API routes on the device surface does not expose the federation
+/// to a foreign server; it exposes it to a client already paired. What keeps that copy from
+/// becoming a write copy is [`FEDERATION_ROUTES`] and the admin route list: a write route is
+/// not on either surface for a device, and this comment is the reason that list exists rather
+/// than a substitute for it.
+///
+/// **Two guards, and both are needed.** `require_device_origin` is applied by the router and
+/// refuses a foreign Origin, but its own doc says requests without Origin "stay allowed" --
+/// which is every non-browser client, and it does not check the bind address. The federation
+/// handlers take only `State`; they never call `authorize_device`, so mounting them here
+/// without [`require_device_token`] would publish this machine's peer list to anything that
+/// reaches the port with no credential at all. That is why the two routes below carry the
+/// token guard and the origin guard, not one of them.
+///
 /// Built **from [`FEDERATION_ROUTES`]**, and every entry gets a `FederationGuard` carrying the
 /// access that entry names. A route cannot enter that list without an access -- the field has no
 /// default -- and it is the router that applies the guard, so a handler author never mounts one
@@ -2060,6 +2081,19 @@ fn remote_router(state: AppState) -> Router {
         .route("/cert.pem", get(serve_tls_certificate))
         .merge(automation::router(true).layer(middleware::from_fn_with_state(state.clone(), automation::authenticate)))
         .route("/api/context", get(remote_context))
+        // The federation, read-only, for a paired appliance: what Ricardo asked a remote
+        // client to be able to see. `route_layer` and not `.layer`, so the guards cover these
+        // two routes and nothing else, and they are applied **before** the asset fallback
+        // below -- the fallback answers 200 with the SPA shell, which is a failure a status
+        // assertion cannot see.
+        .route(
+            "/api/federation/identity",
+            get(api_federation_identity).route_layer(middleware::from_fn_with_state(state.clone(), require_device_token)),
+        )
+        .route(
+            "/api/federation/peers",
+            get(api_federation_peers).route_layer(middleware::from_fn_with_state(state.clone(), require_device_token)),
+        )
         .route("/api/pairing/claim", post(claim_pairing))
         .route("/api/sessions", get(list_sessions_remote))
         .route("/api/sessions/{session_id}", delete(delete_session_remote))
@@ -2291,6 +2325,29 @@ async fn stop_tunnel_listener(state: &AppState) {
 
 fn forbidden_origin() -> Response {
     (StatusCode::FORBIDDEN, "Origin not allowed. Open Gentle Companion from its own address.").into_response()
+}
+
+/// The credential guard for the federation routes copied onto the device surface.
+///
+/// The admin federation handlers take no headers -- they were written for the console, which
+/// has no credentials at all -- so mounting them unchanged on the device surface would answer
+/// `/api/federation/peers` to any client that reached the port. `require_device_origin` does
+/// not close that: its doc is explicit that a request **without** an `Origin` header stays
+/// allowed, which is every non-browser client, and it consults `device_origins` rather than the
+/// bind address.
+///
+/// A middleware rather than an extractor on purpose: the handler stays byte-identical to the
+/// one the console calls, so the console route and the device route cannot drift into two
+/// different bodies over one resource.
+async fn require_device_token(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let token = match bearer_token(request.headers()) {
+        Ok(token) => token,
+        Err(error) => return error.into_response(),
+    };
+    match authorize_device(&state, token).await {
+        Ok(_device_id) => next.run(request).await,
+        Err(error) => error.into_response(),
+    }
 }
 
 /// `None`: no Origin header; `Some(None)`: present but unusable (`null`, non-http).

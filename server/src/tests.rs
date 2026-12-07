@@ -4694,3 +4694,116 @@ async fn a_line_over_the_cap_does_not_end_the_page() {
         cursor = next;
     }
 }
+
+/// **The remote client sees the federation, and the assertion is the content type, not the status.**
+///
+/// The device surface ends in `.fallback(get(assets::serve))`, so an unhandled `/api/federation/*`
+/// path answers **HTTP 200 with `text/html`** -- the SPA shell. Asserting `200` would therefore pass
+/// on exactly the broken state, which is how the morning of 2026-12-07 was spent: the phone asked
+/// for identity and got a web page with a 200 on it, and nothing anywhere said it had failed.
+///
+/// `application/json` cannot be produced by the asset fallback, so it is the one assertion that
+/// separates "the federation API is mounted here" from "the fallback answered".
+#[tokio::test]
+async fn a_paired_device_reads_the_federation_as_json_not_as_the_asset_fallback() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+    let invite = invite_of(&start_pairing_via(&local).await);
+    let (_, claim) = call(&remote, post_json("/api/pairing/claim", Some(DEVICE_ORIGIN), json!({ "invite": invite, "deviceName": "Phone" }))).await;
+    let claim: Value = serde_json::from_str(&claim).unwrap();
+    let token = claim["token"].as_str().unwrap();
+
+    for path in ["/api/federation/identity", "/api/federation/peers"] {
+        let response = remote.clone().oneshot(get(path, Some(DEVICE_ORIGIN), Some(token))).await.expect("router call");
+        let declared = response.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("<none>").to_string();
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{path} on the device surface answered {status} with {declared}; the federation API is not mounted here"
+        );
+        assert!(
+            declared.starts_with("application/json"),
+            "{path} on the device surface answered {declared}, not JSON. The asset fallback serves the SPA shell \
+             with a 200, so a status-only assertion passes on this exact failure. Body begins: {:.120}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+}
+
+/// The write side stays off the device surface: a paired appliance reads the federation, it does
+/// not enlist or disenlist peers. `POST /api/federation/peers` carries `label` and `endpoint` and
+/// changes who this daemon will talk to, and a lost phone must not be able to do that.
+#[tokio::test]
+async fn a_paired_device_cannot_enlist_or_remove_a_peer() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+    let invite = invite_of(&start_pairing_via(&local).await);
+    let (_, claim) = call(&remote, post_json("/api/pairing/claim", Some(DEVICE_ORIGIN), json!({ "invite": invite, "deviceName": "Phone" }))).await;
+    let claim: Value = serde_json::from_str(&claim).unwrap();
+    let token = claim["token"].as_str().unwrap();
+
+    let body = json!({ "label": "elsewhere", "endpoint": "127.0.0.1:9", "key": "b".repeat(64) });
+    let response = remote.clone().oneshot(post_json("/api/federation/peers", Some(DEVICE_ORIGIN), body)).await.expect("router call");
+    let declared = response.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("<none>").to_string();
+    let status = response.status();
+    assert_ne!(
+        status,
+        StatusCode::OK,
+        "the device surface must not enlist a peer: POST /api/federation/peers answered {status} with {declared}"
+    );
+    assert!(
+        !declared.starts_with("application/json") || status == StatusCode::METHOD_NOT_ALLOWED || status.is_client_error(),
+        "an enlistment from the device surface must be refused by the surface, not accepted and silently ignored"
+    );
+}
+
+/// **The federation routes on the device surface require the device credential, not just an origin.**
+///
+/// This is the finding that ORQ asked about before the routes were written, and the answer was
+/// worse than the question: `api_federation_identity` and `api_federation_peers` take only
+/// `State` and never call `authorize_device`, because the console that calls them has no
+/// credentials. `require_device_origin` does not supply the missing check -- its own doc says a
+/// request with no `Origin` header "stays allowed", and a non-browser client sends none.
+///
+/// So mounting them unchanged would answer this machine's peer list to anything that reached
+/// the port. No token must mean `401`, and the origin guard alone must not be mistaken for the
+/// credential.
+#[tokio::test]
+async fn the_device_surface_will_not_list_peers_without_a_device_token() {
+    let state = test_state();
+    let remote = remote_router(state.clone());
+
+    for path in ["/api/federation/identity", "/api/federation/peers"] {
+        // No credential at all, and no Origin: exactly what a plain HTTP client sends, which
+        // `require_device_origin` treats as the safe case.
+        let response = remote.clone().oneshot(get(path, None, None)).await.expect("router call");
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "{path} answered {} with no device credential; the origin guard is not a credential",
+            response.status()
+        );
+
+        // A well-formed Origin but still no token: the browser case. Also refused.
+        let response = remote.clone().oneshot(get(path, Some(DEVICE_ORIGIN), None)).await.expect("router call");
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "{path} answered {} with an allowed Origin and no token",
+            response.status()
+        );
+
+        // A token that is not this daemon's: refused, and refused as unauthorized.
+        let response = remote.clone().oneshot(get(path, Some(DEVICE_ORIGIN), Some("not-a-real-token"))).await.expect("router call");
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "{path} answered {} for a token this daemon never issued",
+            response.status()
+        );
+    }
+}
