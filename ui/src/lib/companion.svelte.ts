@@ -134,6 +134,17 @@ class Companion {
    * the file, and past that there is nothing to ask for.
    */
   private activityCursor = new Map<string, number>();
+  /**
+   * The seq to walk back from, for a session whose store answers `hasMore: true` with no byte
+   * cursor.
+   *
+   * A session that was already live when the daemon started never had its transcript read into
+   * the store, so no archive frontier is recorded and the tail page comes back with
+   * `next_before_offset: null` while honestly saying more exists. Measured on a live CODY session:
+   * `hasMore: true`, no cursor, and `before=192` then answered 22 older messages from the store.
+   * Without this the walk stopped at the first page and the feed could not scroll back at all.
+   */
+  private activitySeqCursor = new Map<string, number>();
   /** In-flight guard so a scroll gesture cannot fire two pages at once. */
   private activityLoadingOlder = new Set<string>();
   static readonly ACTIVITY_PAGE = 50;
@@ -375,6 +386,11 @@ class Companion {
         if (typeof cursor === 'number') {
           const held = this.activityCursor.get(sessionId);
           if (held === undefined || cursor < held) this.activityCursor.set(sessionId, cursor);
+        } else {
+          // No byte cursor: this session's store was never backed by a transcript read, so the
+          // only usable continuation is the seq the page itself reports.
+          const oldest = log.oldestSeq;
+          if (typeof oldest === 'number' && oldest > 1) this.activitySeqCursor.set(sessionId, oldest);
         }
       }
       // Never take away what is already rendered: a refetch adds. See activity-merge.ts.
@@ -419,10 +435,12 @@ class Companion {
       // With no cursor stored yet the parameter is omitted, and the daemon answers its default
       // page - the tail - which is what the first gesture after an open gets.
       const cursor = this.activityCursor.get(sessionId);
+      const seqCursor = this.activitySeqCursor.get(sessionId);
       const params = ['limit=' + Companion.ACTIVITY_PAGE];
       if (typeof cursor === 'number') params.unshift('before_offset=' + cursor);
+      else if (typeof seqCursor === 'number') params.unshift('before=' + seqCursor);
       const page = await this.request<{
-        seq: number; messages: unknown[]; hasMore?: boolean; next_before_offset?: number;
+        seq: number; messages: unknown[]; hasMore?: boolean; next_before_offset?: number; oldestSeq?: number;
       }>('/api/sessions/' + encodeURIComponent(sessionId) + '/activity?' + params.join('&'));
       if (!page || !Array.isArray(page.messages) || page.messages.length === 0) {
         this.activityOlder.set(sessionId, false);
@@ -438,8 +456,19 @@ class Companion {
       // cannot exist.
       const next = page.next_before_offset;
       if (typeof next !== 'number') {
-        this.activityOlder.set(sessionId, false);
-        return false;
+        // No byte cursor. The store can still answer by seq, and that is the only continuation a
+        // session without an archive frontier has.
+        const oldest = page.oldestSeq;
+        if (typeof oldest !== 'number' || oldest <= 1) {
+          // Genuinely at the start of what this source holds.
+          this.activityOlder.set(sessionId, false);
+          this.activitySeqCursor.delete(sessionId);
+          return false;
+        }
+        this.activitySeqCursor.set(sessionId, oldest);
+        this.activity = { ...this.activity, [sessionId]: mergeActivityById(older, current, MAX_ENTRIES, 'newest') };
+        this.activityOlder.set(sessionId, page.hasMore === true && oldest > 1);
+        return true;
       }
       // Prepend, and let the merge do it: it keeps what is already rendered and only adds what is
       // not (activity-merge.ts). A page that overlaps what we hold costs nothing here; a page
