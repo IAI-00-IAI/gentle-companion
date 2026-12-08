@@ -57,6 +57,15 @@ pub struct TailcatManager {
     port: u16,
     running: bool,
     error: String,
+    /// The `--allow` list this process was **started with**, not the current registry.
+    ///
+    /// `tailcat serve` reads `--allow` once, at spawn. Changing the peer registry therefore does
+    /// not change who may connect, and the process keeps answering from a list that is as old as
+    /// the process. Comparing the list a restart *would* produce against this one is what makes
+    /// «restart only when it changed» possible at all; without it there is nothing to compare to.
+    ///
+    /// Empty when nothing is running, so a stopped manager never claims a list it does not have.
+    launch_allow: String,
 }
 
 /// Arguments for `tailcat serve`.
@@ -119,6 +128,7 @@ impl TailcatManager {
             port: 0,
             running: false,
             error: String::new(),
+            launch_allow: String::new(),
         }
     }
 
@@ -193,11 +203,28 @@ impl TailcatManager {
                 }
             }
         }
+        // Computed once here and handed to the child, so the value recorded below is exactly the
+        // one the process is running with -- not a re-read that could disagree with it.
+        let allow = crate::peers::allow_for_data_dir(data_dir);
+        let args = serve_args_with_allow(port, data_dir, Some(&allow));
+        // A tailcat that outlives whoever started it must not hold that process's stderr: the
+        // inherited handle keeps the parent's pipe open, so anything piping our output --
+        // `cargo test ... | tail` -- waits for an EOF that arrives only when this child dies, and
+        // `timeout` does not help because it kills the test, not the tunnel. Its own log file keeps
+        // the diagnostics without lending it a descriptor that is not its to hold.
+        let serve_log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(data_dir.join("tailcat").join("serve.log"))
+            .ok();
         let mut output = Command::new(&tailcat_bin)
-            .args(serve_args(port, data_dir))
+            .args(args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::inherit())
+            .stderr(match serve_log {
+                Some(file) => std::process::Stdio::from(file),
+                None => std::process::Stdio::null(),
+            })
             .spawn()
             .map_err(|e| {
                 let error = TailcatError::Spawn(e.to_string());
@@ -236,6 +263,7 @@ impl TailcatManager {
                     self.address = addr.clone();
                     self.port = port;
                     self.running = true;
+                    self.launch_allow = allow;
 
                     debug!(address = ?addr, "tailcat server started");
                     Ok(addr)
@@ -275,6 +303,8 @@ impl TailcatManager {
         self.address.clear();
         self.error.clear();
         self.running = false;
+        // Nothing is running, so nothing was launched with a list.
+        self.launch_allow.clear();
         Ok(())
     }
 
@@ -290,6 +320,11 @@ impl TailcatManager {
         self.running
     }
 
+    /// The `--allow` list the running process was launched with. Empty when nothing runs.
+    pub fn launch_allow(&self) -> &str {
+        &self.launch_allow
+    }
+
     /// Test-only: marks the manager as running with the given address, so router
     /// tests can exercise tunnel-dependent behavior without spawning a process.
     #[cfg(test)]
@@ -297,6 +332,18 @@ impl TailcatManager {
         self.address = address.to_string();
         self.port = port;
         self.running = true;
+    }
+
+    /// Test-only: marks the manager as running **with the allow list it was launched with**, so a
+    /// test can exercise the «did it change?» decision without spawning a process. A real start
+    /// needs a `tailcat` binary; the decision does not, and the decision is what decides whether a
+    /// restart happens at all.
+    #[cfg(test)]
+    pub fn set_running_with_allow_for_test(&mut self, address: &str, port: u16, allow: &str) {
+        self.address = address.to_string();
+        self.port = port;
+        self.running = true;
+        self.launch_allow = allow.to_string();
     }
 
 

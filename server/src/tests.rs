@@ -4262,6 +4262,26 @@ async fn the_refusal_and_the_report_name_the_same_answered_fingerprint() {
 
 const INVITE_PATH: &str = "/api/federation/invite";
 
+/// Writes the tunnel public key where the invitation handler reads it, without starting a tunnel.
+///
+/// A daemon can have a key file and no running tunnel address; that is the state where an
+/// invitation must omit the endpoint rather than publish its loopback bind.
+fn write_tunnel_public_key(state: &AppState) -> String {
+    let key_dir = state.data_dir.join("tailcat");
+    std::fs::create_dir_all(&key_dir).expect("key dir");
+    let node_key = format!("nodekey:{}", "ab".repeat(32));
+    std::fs::write(
+        key_dir.join("default.private.json"),
+        json!({
+            "Private": format!("privkey:{}", "cd".repeat(32)),
+            "Public": { "ServerPublic": node_key },
+        })
+        .to_string(),
+    )
+    .expect("tunnel key");
+    node_key
+}
+
 /// An invitation as this daemon would render it, with a key we control.
 fn invitation_for(signing_key: &str, issued_at: chrono::DateTime<chrono::Utc>) -> Value {
     peers::render_invite(
@@ -4478,7 +4498,24 @@ async fn an_invitation_from_a_daemon_with_a_tunnel_carries_the_four_values() {
     );
     assert_eq!(document["transportKey"], node_key.as_str(), "{body}");
     assert_eq!(document["address"], "tcpGFwWCDexampleTunnel", "{body}");
-    assert!(document["endpoint"].as_str().is_some_and(|endpoint| endpoint.starts_with("http://")));
+    // **No endpoint, and neither the loopback bind nor the tunnel address.**
+    //
+    // The loopback bind (`127.0.0.1:43724`) makes the receiver probe its own listener and read the
+    // result as this peer's. The tunnel address (`tcpGFw...`) is not a `host:port` at all:
+    // `federation_client::authority` refuses it as `Malformed`, which reports «the address is
+    // wrong» about one that is simply not an HTTP destination. It already travels in `address`,
+    // above, which is the field a tailcat reader looks at.
+    //
+    // An absent endpoint is the honest value: the peer is reported unmeasured, not measured
+    // wrongly. Pinned by `a_published_endpoint_parses_as_a_host_and_port`.
+    assert!(
+        document["endpoint"].is_null(),
+        "a loopback bind and a tunnel address are both wrong destinations; omit it: {body}"
+    );
+    assert!(
+        !body.contains("127.0.0.1"),
+        "the bind address is not a destination another machine can dial: {body}"
+    );
 
     // And the document it hands out is one it would itself accept, which is the property that makes
     // it worth sending: a rendered invitation that fails its own parser is a broken document that
@@ -5255,5 +5292,264 @@ async fn a_pairing_code_cannot_authorize_a_federation_write() {
         state.pairings.read().await.len(),
         1,
         "the pairing invitation was consumed by a federation attempt"
+    );
+}
+
+/// **The chain ORQ's `unpaired` comes from: a peer whose endpoint is our own federation listener.**
+///
+/// The emitter publishes `http://{federation_addr()}` — its own **bind** address, `127.0.0.1:43724`
+/// by default. That value is true where it is written and false where it is read: on the receiving
+/// machine it names *that* machine's own listener. The importer copies it, faithfully, because the
+/// emitter is the side that knows how it is reached.
+///
+/// So a peer registered with our own address is measured by connecting to ourselves. What comes
+/// back is our own daemon refusing a caller it has no record of — we are not our own peer — which
+/// the ladder reports as `unpaired`, whose hint says «their daemon does not know your key».
+///
+/// **The hint blames the other end for a measurement that never left this machine.** This test
+/// exists to pin that, because it is the difference between fixing the allow list and fixing what
+/// the operator actually sees.
+#[tokio::test]
+async fn a_peer_whose_endpoint_is_our_own_listener_is_not_measured_as_a_peer() {
+    let state = test_state();
+    let own = federation_router(state.clone());
+    let own_address = serve(own.clone()).await;
+
+    // The peer is registered pointing at the listener we are serving: exactly what an imported
+    // document carries when the sender published its bind address.
+    let peer = test_state();
+    let fingerprint = register_peer(&state, &peer, &format!("http://{own_address}"));
+
+    let measured = tokio::task::spawn_blocking({
+        let at = format!("http://{own_address}");
+        let expected = fingerprint.clone();
+        let identity = state.identity.clone().expect("identity");
+        move || measure_peer(&at, &expected, &identity)
+    })
+    .await
+    .expect("join");
+
+    // The transport rung succeeds: something is listening, and it is us.
+    assert!(
+        measured.state.is_reachable(),
+        "connecting to our own listener must succeed; got {:?}",
+        measured.state
+    );
+
+    // And it is not this peer. Whatever the ladder names it, the report must not claim the peer
+    // was measured: `seen_fingerprint` is what we actually got, and it is our own, not theirs.
+    let own_fingerprint = state.identity.as_ref().expect("identity").fingerprint();
+    assert_ne!(
+        measured.seen.as_deref(),
+        Some(own_fingerprint.as_str()),
+        "our own fingerprint was reported as the peer's answer, so the probe measured this \
+         machine and read it as the peer (expected={fingerprint})"
+    );
+
+    // The state the operator reads. `unpaired` here is the misleading one: its hint sends them to
+    // the other machine, and the other machine was never contacted.
+    // Measured 2026-12-08, and it matches what the operator sees on a real machine:
+    // `reachable: true`, `seen_fingerprint: null`, `unpaired`, with that hint.
+    assert_eq!(
+        measured.state,
+        crate::federation_states::PeerState::Unpaired,
+        "the self-probe must land where it does today; if this changes, the hint may have been \
+         fixed and this test should assert the new one instead"
+    );
+    assert_eq!(
+        measured.seen, None,
+        "nothing identified the peer, because nothing that identified the peer was contacted"
+    );
+    assert_eq!(
+        measured.state.hint(),
+        "the tunnel is open; their daemon does not know your key, so it must add you",
+        "the hint blames the other end for a measurement that never left this machine"
+    );
+}
+
+/// An invitation must not carry the emitter's loopback bind as a destination.
+///
+/// `federation_addr()` is `127.0.0.1:43724`. That names *this* machine, so on the receiving machine
+/// it names the receiver: the peer is measured by probing itself, and the report blames the other
+/// end for an answer that never left the machine.
+#[tokio::test]
+async fn an_invitation_from_a_loopback_listener_does_not_publish_127_0_0_1() {
+    let state = test_state();
+    write_tunnel_public_key(&state);
+
+    let (status, body) = call(&local_router(state.clone()), get(INVITE_PATH, None, None)).await;
+    assert_eq!(status, StatusCode::OK, "a daemon with a transport key: {body}");
+    let document: Value = serde_json::from_str(&body).expect("json");
+
+    assert!(
+        document.get("endpoint").is_none(),
+        "there is no tunnel address to publish, and a loopback bind is not a destination: {body}"
+    );
+    assert!(
+        !body.contains("127.0.0.1:43724"),
+        "the bind address only exists on the emitter: {body}"
+    );
+}
+
+/// An invitation with no endpoint imports, and the peer keeps no HTTP endpoint.
+///
+/// A tunnelled peer is reached by its `address`; an absent `endpoint` means «no direct address»,
+/// not «the emitter's loopback». Copying what the document says is the importer's whole job.
+#[tokio::test]
+async fn an_invitation_without_an_endpoint_imports_with_no_http_endpoint() {
+    let sender = test_state();
+    write_tunnel_public_key(&sender);
+    let (status, body) = call(&local_router(sender), get(INVITE_PATH, None, None)).await;
+    assert_eq!(status, StatusCode::OK, "a daemon with a transport key: {body}");
+    let document: Value = serde_json::from_str(&body).expect("json");
+    assert!(document.get("endpoint").is_none(), "no endpoint to import: {body}");
+
+    let receiver = test_state();
+    let (status, reply) = call(
+        &local_router(receiver.clone()),
+        post_json(INVITE_PATH, Some(CONSOLE_ORIGIN), json!({ "invitation": document })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+
+    let listed = peers::list_peers(&receiver.data_dir.join("peers")).expect("registry");
+    assert_eq!(listed.len(), 1, "{reply}");
+    assert_eq!(
+        listed[0].meta.endpoint, None,
+        "an absent endpoint must stay absent, not become a loopback: {reply}"
+    );
+}
+
+/// **The running tunnel is told about a peer that appears, and about one that leaves.**
+///
+/// `tailcat serve` reads `--allow` once, at spawn, so the registry and the running process drift
+/// apart the moment either write lands. Measured 2026-12-08 with the real binary: the same registry
+/// produced `--allow none` on one start and `--allow nodekey:8e92…` on the next.
+///
+/// The two halves are asserted separately because they fail differently, and the second is the one
+/// that is a hole rather than a nuisance: an added peer that cannot connect is an inconvenience; a
+/// removed peer that keeps its access is a peer that was removed and was not.
+#[tokio::test]
+async fn the_tunnel_is_reloaded_when_the_allow_list_changes() {
+    let state = test_state();
+    // Running with the list an empty registry produces: the state the real defect was found in.
+    state.tailcat.write().await.set_running_with_allow_for_test("tcpGFwWCDexample", 43724, "none");
+
+    // **The assertion is about the decision, not about whether a process could be spawned.**
+    //
+    // The first version asserted a `warning`, assuming the suite ran on a machine with no
+    // `tailcat`. It does have one -- and this repository ships `server/vendor/tailcat/tailcat-amd64`,
+    // which `find_tailcat_bin` finds even with `PATH` emptied -- so the reload *succeeds* here and
+    // there is no warning. That is a fact about the environment, not about the code.
+    //
+    // What the code must do, and what this asserts: notice that the list changed and act on it.
+    // A registry change that left `launch_allow` untouched would be the defect.
+    let before = state.tailcat.read().await.launch_allow().to_string();
+    let body = new_peer_body("arriving", &peer_signing('3'), &peer_transport('3'));
+    let (status, reply) = call(&local_router(state.clone()), post_json("/api/federation/peers", None, body)).await;
+    assert_eq!(status, StatusCode::CREATED, "the peer must be registered: {reply}");
+
+    let after = state.tailcat.read().await.launch_allow().to_string();
+    let desired = peers::allow_for_data_dir(&state.data_dir);
+    assert!(
+        desired.contains("nodekey:"),
+        "the new peer must be in the derived list: {desired}"
+    );
+    assert_ne!(
+        before, after,
+        "the registry changed and the running process kept its old list: {before:?} -> {after:?}"
+    );
+    assert_eq!(
+        after, desired,
+        "after the reload the running list must be the one the registry derives: {after:?} vs {desired:?}"
+    );
+}
+
+/// **A removal whose reload failed stops the tunnel instead of leaving the peer access.**
+///
+/// This is the asymmetry, and it is the one that matters: the removed peer keeps the access it was
+/// removed for until the tunnel reloads. When the reload cannot happen, closing the tunnel points
+/// the error in the safe direction. Stopping everything to protect against a *failed addition*
+/// would be the opposite trade, and it is not taken.
+#[tokio::test]
+async fn removing_a_peer_takes_its_access_off_the_running_tunnel() {
+    let state = test_state();
+    let peer = test_state();
+    // The tunnel running with **this peer's key** in its list, which is the state a removal has to
+    // undo: the process was started when the peer was trusted.
+    let key = format!("nodekey:{}", "a".repeat(64));
+    state.tailcat.write().await.set_running_with_allow_for_test("tcpGFwWCDexample", 43724, &key);
+    let fingerprint = register_peer(&state, &peer, "http://127.0.0.1:43724");
+    assert_eq!(
+        peers::allow_for_data_dir(&state.data_dir),
+        key,
+        "the registry must derive this peer's key before the removal, or the test starts wrong"
+    );
+
+    let path = format!("/api/federation/peers/{fingerprint}");
+    let (status, reply) = call(&local_router(state.clone()), request("DELETE", &path, None, None).body(Body::empty()).unwrap()).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "the removal itself must succeed: {reply}");
+
+    // **The security property, and the reason the removal half matters more than the addition
+    // half:** the process that was launched trusting this peer must no longer carry its key. An
+    // addition that cannot reload leaves a peer unable to connect (annoyance); a removal that does
+    // not reload leaves a revoked peer with access (a hole).
+    let after = state.tailcat.read().await.launch_allow().to_string();
+    assert_eq!(
+        after, "none",
+        "the removed peer's key is still on the running tunnel: {after:?}"
+    );
+}
+
+/// **Which binds may be published as a destination, and which mean «this machine».**
+///
+/// The rule: a loopback or a wildcard is not an address another machine can dial, and publishing
+/// one is what made a peer measure itself. A concrete bind is a real answer and travels unchanged —
+/// deriving the first local interface instead would be a guess about which one the peer can reach,
+/// and a wrong endpoint is worse than an absent one because it looks like an answer.
+#[test]
+fn only_a_concrete_bind_is_published_as_an_endpoint() {
+    for bind in ["127.0.0.1:43724", "0.0.0.0:43724", "[::1]:43724", "[::]:43724", "localhost:43724"] {
+        assert_eq!(
+            concrete_public_endpoint(bind),
+            None,
+            "{bind} names this machine or every interface, and must not travel as a destination"
+        );
+    }
+    for bind in ["192.168.2.11:43724", "10.0.0.5:43724", "gentle.example.test:43724", "[fd00::1]:43724"] {
+        assert_eq!(
+            concrete_public_endpoint(bind),
+            Some(format!("http://{bind}")),
+            "{bind} is a place another machine can dial, so it is published as written"
+        );
+    }
+}
+
+/// **Whatever the emitter publishes must be parseable as a destination.**
+///
+/// This is the assertion that would have caught the worker's fix: it published the tailcat address,
+/// and `federation_client::authority` requires a `host:port`. A `tcp...` address has no colon, so
+/// the peer would have been reported `Malformed` — «the address is wrong» about an address that is
+/// simply not an HTTP destination.
+///
+/// The two halves are the point: a published endpoint must parse, and an unpublished one must be
+/// absent rather than empty, because `""` parses as nothing and reads as a destination.
+#[test]
+fn a_published_endpoint_parses_as_a_host_and_port() {
+    // A concrete bind is published and must parse.
+    let published = concrete_public_endpoint("192.168.2.11:43724").expect("a concrete bind is published");
+    assert!(
+        crate::federation_client::authority(&published).is_ok(),
+        "the published endpoint must be a host:port, or the receiver reports Malformed: {published}"
+    );
+
+    // A loopback bind is not published, and the result is `None`, never `Some("")`.
+    assert_eq!(concrete_public_endpoint("127.0.0.1:43724"), None);
+
+    // And the shape the worker published is refused by the same parser, which is why it is not
+    // used: the tunnel address travels in the document's `address` field instead.
+    assert!(
+        crate::federation_client::authority("http://tcpGFwWCCexampleTunnelAddress").is_err(),
+        "a tailcat address is not a host:port; if this starts passing, the decision may be revisited"
     );
 }

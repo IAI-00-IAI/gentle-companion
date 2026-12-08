@@ -13,7 +13,7 @@ use crate::tests::{call, post_json, test_state};
 /// the fake one. The guard owns the previous value and restores it on drop, including on
 /// panic. Tests that use it mutate a process-global, so they take it through
 /// `isolated_fake_binary`.
-struct IsolatedPath {
+pub(crate) struct IsolatedPath {
     previous: Option<std::ffi::OsString>,
     dir: std::path::PathBuf,
 }
@@ -60,7 +60,7 @@ fn serialise_fake_binary() -> std::sync::MutexGuard<'static, ()> {
 /// the guard releases the lock. Creating `IsolatedPath` first instead would restore the
 /// real `PATH` after the lock was already free, and the next test would then find the
 /// machine's `/usr/bin/tailcat` instead of its fake one.
-fn isolated_fake_binary() -> (std::sync::MutexGuard<'static, ()>, IsolatedPath) {
+pub(crate) fn isolated_fake_binary() -> (std::sync::MutexGuard<'static, ()>, IsolatedPath) {
     let serial = serialise_fake_binary();
     let path = IsolatedPath::empty();
     (serial, path)
