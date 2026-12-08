@@ -106,6 +106,28 @@ fn federation_addr() -> &'static str {
     FEDERATION_ADDR_CELL.get_or_init(|| listen_addr("PI_COMPANION_FEDERATION_ADDR", "127.0.0.1:43724"))
 }
 
+/// The `endpoint` an invitation may carry: the bind address, but only when it names a place
+/// another machine can actually dial.
+///
+/// `127.0.0.1:43724` is the default and means *this* machine; `0.0.0.0:43724` means every interface
+/// on *this* machine. Neither is a destination in a document that travels, and a receiver that
+/// stores one probes itself and reports the result as the peer's.
+///
+/// A concrete bind (`192.168.2.11:43724`, a hostname) is a real answer, so it is published as is.
+/// A wildcard is refused rather than translated: deriving the first local interface would be a
+/// guess about which one the peer can reach, and a wrong endpoint is worse than an absent one,
+/// because it looks like an answer.
+fn concrete_public_endpoint(bind: &str) -> Option<String> {
+    let host = bind.rsplit_once(':').map(|(host, _)| host).unwrap_or(bind);
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let loopback = matches!(host, "localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    let wildcard = host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_unspecified());
+    if host.is_empty() || loopback || wildcard {
+        return None;
+    }
+    Some(format!("http://{bind}"))
+}
+
 /// Host:port parsed out of an `http(s)://host:port` URL, ignoring path/query.
 /// Returns `None` if the URL has no usable authority.
 fn url_hostport(url: &str) -> Option<(String, u16)> {
@@ -1136,7 +1158,29 @@ async fn api_federation_invite(
             .unwrap_or_default();
         (node_key, address)
     };
-    let endpoint = Some(format!("http://{}", federation_addr()));
+    // **A bind address is not a destination.** `federation_addr()` is `127.0.0.1:43724` by
+    // default, so publishing it makes every receiver probe its own listener and report the result
+    // as this peer's. Publish the tunnel address when there is one; omit the endpoint when there is
+    // not, because an absent endpoint is an honest «no direct address» where a loopback reads as
+    // «you».
+    // **The endpoint is a destination, or it is nothing.**
+    //
+    // It used to be `http://{federation_addr()}` unconditionally, which is `127.0.0.1:43724` by
+    // default: true where it is written, false where it is read. The receiver stores it, later
+    // probes it, and reaches *its own* federation listener -- so the measurement never leaves
+    // either machine and the report blames the other end («their daemon does not know your key»)
+    // for a connection this side made to itself. Measured 2026-12-08 and pinned by
+    // `a_peer_whose_endpoint_is_our_own_listener_is_not_measured_as_a_peer`.
+    //
+    // **Not the tunnel address either.** `federation_client::authority` requires a `host:port`
+    // (`federation_client.rs:48`) and `validate_new_address` forbids `:` in a tailcat address, so
+    // `endpoint = "tcpGFw..."` parses as `Malformed` -- a state that says «the address is wrong»
+    // about one that is simply not an HTTP destination. The tunnel address already travels in the
+    // document's own `address` field, where a reader that speaks tailcat looks for it.
+    //
+    // So: publish the bind **only when it names a concrete destination**. A loopback means «this
+    // machine» and a wildcard means «every interface»; neither is a place another machine dials.
+    let endpoint = concrete_public_endpoint(federation_addr());
     if transport_key.is_empty() {
         return (
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -1201,6 +1245,16 @@ async fn api_federation_import(
     match peers::add_peer(&state.data_dir.join("peers"), &request) {
         Ok(peer) => {
             let report = peer_report(&peer, None, NOT_MEASURED_REASON);
+            // The registry changed, so the running tunnel may be answering from an older list.
+            // A failure here is reported beside the peer, not swallowed: `201 Created` while the
+            // tunnel still refuses the new peer is a status claiming what the daemon does not do.
+            if let Err(error) = reload_tunnel_allow(&state, false).await {
+                return (
+                    axum::http::StatusCode::CREATED,
+                    axum::Json(serde_json::json!({ "peer": report, "warning": error })),
+                )
+                    .into_response();
+            }
             (axum::http::StatusCode::CREATED, axum::Json(report)).into_response()
         }
         // The same fact the other route reports gets the same answer here: importing an invitation
@@ -1608,6 +1662,16 @@ async fn api_federation_add_peer(
     match peers::add_peer(&state.data_dir.join("peers"), &request) {
         Ok(peer) => {
             let report = peer_report(&peer, None, NOT_MEASURED_REASON);
+            // The registry changed, so the running tunnel may be answering from an older list.
+            // A failure here is reported beside the peer, not swallowed: `201 Created` while the
+            // tunnel still refuses the new peer is a status claiming what the daemon does not do.
+            if let Err(error) = reload_tunnel_allow(&state, false).await {
+                return (
+                    axum::http::StatusCode::CREATED,
+                    axum::Json(serde_json::json!({ "peer": report, "warning": error })),
+                )
+                    .into_response();
+            }
             (axum::http::StatusCode::CREATED, axum::Json(report)).into_response()
         }
         Err(error @ peers::AddError::Invalid { .. }) => (
@@ -1653,6 +1717,16 @@ async fn api_federation_remove_peer(
             // let a peer registered again under the same key inherit a fact about the old
             // one, which is the stale state this cache is kept in memory to avoid.
             state.measurements.lock().await.remove(&fingerprint);
+            // The dangerous direction: until the tunnel reloads, the peer just removed still
+            // holds the access it was removed for. A failure closes the tunnel (see
+            // `reload_tunnel_allow`) and must not be reported as a successful 204.
+            if let Err(error) = reload_tunnel_allow(&state, true).await {
+                return (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(serde_json::json!({ "error": error })),
+                )
+                    .into_response();
+            }
             axum::http::StatusCode::NO_CONTENT.into_response()
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => (
@@ -2425,6 +2499,78 @@ async fn take_authorization(state: &AppState, raw_code: &str, needed: Federation
             needed.as_str()
         ),
     ))
+}
+
+/// Reload the tunnel's `--allow` list after the peer registry changed, and say what happened.
+///
+/// `tailcat serve` reads `--allow` once, at spawn. `add_peer` and `remove_peer` rewrite the
+/// registry, so without this the running tunnel keeps answering from a list as old as the process:
+/// a peer added is unreachable, and — the dangerous half — a peer removed keeps its access until
+/// something else restarts the tunnel.
+///
+/// **Restart only when the list actually differs from the one the process was launched with.**
+/// A restart drops every open tunnel, so doing it unconditionally would disconnect every peer for
+/// a change that did not change who may connect (renaming a peer, changing its level).
+///
+/// **The two operations are not symmetric on failure, and the difference is the point:**
+///
+/// - A removal that could not be reloaded leaves a revoked peer with access. That is a hole, so
+///   the tunnel is **stopped**: closing it is the direction the error must point.
+/// - An addition that could not be reloaded leaves a registered peer unreachable. That is a
+///   nuisance, not a hole, and stopping the tunnel would turn it into an outage for everyone.
+///
+/// The caller must not answer success when this reports a failure: a `201` while the tunnel runs
+/// the old list is the same defect as a `200` carrying the SPA shell -- the status claiming
+/// something the body does not back.
+async fn reload_tunnel_allow(state: &AppState, removal: bool) -> Result<(), String> {
+    let mut manager = state.tailcat.write().await;
+    if !manager.is_running() {
+        // Nothing to reload: the next start reads the registry as it is then.
+        return Ok(());
+    }
+    let desired = peers::allow_for_data_dir(&state.data_dir);
+    if manager.launch_allow() == desired {
+        return Ok(());
+    }
+    let port = tailcat_port(state).await;
+    let previous = manager.launch_allow().to_string();
+    // Stop before starting: the address is stable (the key file is stable), but a failed start
+    // after a successful stop must not leave the old process holding the old list.
+    let _ = manager.stop().await;
+    match manager.start(port, &state.data_dir).await {
+        Ok(address) => {
+            let mut settings = state.settings.write().await;
+            settings.tailcat_address = address;
+            drop(settings);
+            drop(manager);
+            persist(state).await;
+            broadcast_tailcat_update(state).await;
+            tracing::info!("tailcat tunnel reloaded: the allow list changed");
+            Ok(())
+        }
+        Err(error) => {
+            drop(manager);
+            // Fail closed on a removal, and only there: see the doc comment.
+            if removal {
+                stop_tailcat(state).await;
+                Err(format!(
+                    "the peer was removed and the tunnel could not be reloaded ({error}); the \
+                     tunnel was stopped rather than left allowing the removed peer. Start it \
+                     again when the cause is fixed."
+                ))
+            } else {
+                let mut settings = state.settings.write().await;
+                settings.tailcat_address.clear();
+                drop(settings);
+                persist(state).await;
+                broadcast_tailcat_update(state).await;
+                Err(format!(
+                    "the peer was registered but the tunnel could not be reloaded ({error}), so it \
+                     cannot connect until the tunnel starts again. The previous list was {previous:?}."
+                ))
+            }
+        }
+    }
 }
 
 /// Mints a code for one federation write. **Console only** (S12): a device that can mint its own

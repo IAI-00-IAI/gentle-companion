@@ -1032,6 +1032,9 @@ pub const INVITE_LIFETIME_HOURS: u64 = 24;
 ///
 /// It carries no private key, and nothing that could be mistaken for one: the signing key here is
 /// the public half, and [`parse_invite`] refuses a document whose fingerprint does not hash to it.
+///
+/// `endpoint` is omitted when there is none. A tunnelled peer has an `address` and no direct HTTP
+/// endpoint, and writing the field as `null` would suggest a missing value rather than no endpoint.
 pub fn render_invite(
     label: &str,
     public_key: &str,
@@ -1041,18 +1044,21 @@ pub fn render_invite(
     issued_at: &str,
 ) -> serde_json::Value {
     let fingerprint = fingerprint(public_key).unwrap_or_default();
-    serde_json::json!({
+    let mut document = serde_json::json!({
         "kind": "gentle-companion/invite",
         "version": 1,
         "label": label,
         "signingPublicKey": public_key,
         "transportKey": transport_key,
         "address": address,
-        "endpoint": endpoint,
         "issuedAt": issued_at,
         "expiresInHours": INVITE_LIFETIME_HOURS,
         "fingerprint": fingerprint,
-    })
+    });
+    if let Some(endpoint) = endpoint {
+        document["endpoint"] = serde_json::Value::String(endpoint.to_string());
+    }
+    document
 }
 
 /// Reads an invitation, checking everything that can be checked before anything is written.
@@ -1122,6 +1128,8 @@ pub fn parse_invite(document: &serde_json::Value, now: chrono::DateTime<chrono::
         None => None,
     };
 
+    // An absent endpoint is valid: a tunnelled peer is reached by its `address`, and has no direct
+    // HTTP endpoint to record.
     Ok(Invite {
         label,
         signing_key,
