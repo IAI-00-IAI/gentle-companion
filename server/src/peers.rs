@@ -81,6 +81,42 @@ pub struct PeerMeta {
     /// Tailcat's tunnel address. This is distinct from `transport.key` and is secret.
     #[serde(default)]
     pub address: Option<String>,
+    /// Which of **our** sessions this peer may see, and how far it may go with each.
+    ///
+    /// `None` means «not narrowed»: the peer's `level` applies to every session, which is the
+    /// behaviour of every registry written before this field existed. It does **not** mean «no
+    /// sessions» -- that is `Some(vec![])`, and the two answer opposite questions, one of which
+    /// refuses work the operator expects to work.
+    ///
+    /// `#[serde(default)]` is correct here and **not** what saves an old registry: serde already
+    /// treats `Option` as absent-when-missing, so removing this attribute leaves the real file
+    /// parsing. Measured 2026-12-08 — the first version of the comment above claimed otherwise.
+    /// What actually breaks old registries is changing the type away from `Option` without a
+    /// default: `Vec<SessionGrant>` fails with `missing field 'sessions', line: 8`, and that is the
+    /// mutation `a_meta_json_without_the_sessions_field_still_parses` was checked against.
+    ///
+    /// The attribute stays because it states the intent at the field and survives a future change
+    /// of type; the test is what keeps the intent true.
+    ///
+    /// **A level here can only narrow, never widen** (S4): the effective permission for a session
+    /// is the intersection with the peer's `level`, never the union. A peer with `write` and one
+    /// session at `read` cannot write in that session.
+    #[serde(default)]
+    pub sessions: Option<Vec<SessionGrant>>,
+}
+
+/// One session, and how far one peer may go with it.
+///
+/// The name is the session's name **as this daemon knows it**, and the grant lives inside that
+/// peer's own `meta.json` -- so the pair «this peer, this name» is already the composite key S3
+/// needs. Two machines can each have a session called `work` and neither list can reach the
+/// other's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionGrant {
+    /// The session name, as this daemon's `sessions` map holds it.
+    pub name: String,
+    /// `read` or `write`. Intersected with the peer's `level`, never widened by it.
+    pub level: String,
 }
 
 /// A peer read from the registry.
@@ -357,6 +393,11 @@ pub fn add_peer(peers_dir: &Path, request: &NewPeer) -> Result<Peer, AddError> {
         last_seen: None,
         endpoint,
         address,
+        // **`None`: not narrowed.** A peer registered today gets its `level` applied to every
+        // session, which is exactly what the daemon did before this field existed. Writing
+        // `Some(vec![])` here would silently mean «no session at all», and every enlistment would
+        // produce a peer that cannot see anything -- a change nobody asked for, made by a default.
+        sessions: None,
     };
 
     std::fs::create_dir_all(peers_dir)

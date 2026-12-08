@@ -5553,3 +5553,75 @@ fn a_published_endpoint_parses_as_a_host_and_port() {
         "a tailcat address is not a host:port; if this starts passing, the decision may be revisited"
     );
 }
+
+/// **A `meta.json` written by the running daemon must keep parsing after the per-session field
+/// arrives.**
+///
+/// `PeerMeta` is read with a plain `serde_json::from_str` (`peers.rs:617`) and every optional field
+/// carries its own `#[serde(default)]`; there is no global tolerance. So a new field without one
+/// makes **every registry written by the previous version unreadable** — and unreadable does not
+/// error visibly: `list_peers` fails, the peer list comes back empty, and the operator sees a peer
+/// that vanished.
+///
+/// **The JSON below is not one I wrote: it is the file the daemon produced for `ricardoHP` on
+/// 2026-12-08**, transcribed byte for byte, field order included. A fixture I invented would agree
+/// with my own struct by construction; this one was written by the code that was running when the
+/// two machines reached `state=ready`.
+#[test]
+fn a_meta_json_without_the_sessions_field_still_parses() {
+    const REAL: &str = r#"{
+  "label": "ricardoHP",
+  "added_at": "2026-12-08",
+  "level": "write",
+  "last_seen": null,
+  "endpoint": "http://192.168.2.20:43724",
+  "address": null
+}"#;
+    let meta: crate::peers::PeerMeta = serde_json::from_str(REAL).expect(
+        "a registry written by the running daemon must keep parsing after this field is added; \
+         without `#[serde(default)]` the peer disappears instead of erroring",
+    );
+    assert_eq!(meta.label, "ricardoHP");
+    assert_eq!(meta.level, "write");
+    assert_eq!(
+        meta.endpoint.as_deref(),
+        Some("http://192.168.2.20:43724"),
+        "the endpoint that made federation work must survive"
+    );
+    assert_eq!(
+        meta.sessions, None,
+        "a registry that says nothing about sessions means «not narrowed», not «nothing allowed»"
+    );
+}
+
+/// **And the same file, through the real registry reader, is still one peer.**
+///
+/// The parse test proves the struct accepts it; this proves the path an operator hits does —
+/// `list_peers` is what the console and the federation surface call, and its failure mode is the
+/// quiet one: an error string nobody displays while the peer is simply absent.
+#[tokio::test]
+async fn the_real_registry_layout_still_yields_its_peer() {
+    let state = test_state();
+    let peer = test_state();
+    // The helper writes the whole layout the daemon writes; its `meta.json` is then replaced with
+    // the real one, so the file under test is the file the daemon produced.
+    let fingerprint = register_peer_at_level(&state, &peer, "write", Some("http://192.168.2.20:43724"));
+    std::fs::write(
+        state.data_dir.join("peers").join(&fingerprint).join("meta.json"),
+        r#"{
+  "label": "ricardoHP",
+  "added_at": "2026-12-08",
+  "level": "write",
+  "last_seen": null,
+  "endpoint": "http://192.168.2.20:43724",
+  "address": null
+}"#,
+    )
+    .expect("meta");
+
+    let peers = crate::peers::list_peers(&state.data_dir.join("peers"))
+        .expect("a registry written by the previous version must still be readable");
+    assert_eq!(peers.len(), 1, "the peer must be there, not silently dropped: {peers:?}");
+    assert_eq!(peers[0].fingerprint, fingerprint);
+    assert_eq!(peers[0].meta.sessions, None);
+}
