@@ -1,3 +1,13 @@
+---
+type: Repository Notice
+title: "Development has moved to a private repository"
+description: "This repository holds releases only. Where development lives now, why it moved, and how to ask for a branch that used to be here."
+tags: [repository, releases, private-development, dev]
+status: active
+generated: { by: agent:ORQ/coordinator, at: 2026-12-08T01:20:00Z }
+source: "gentle-companion/DEV_MOVED.md"
+---
+
 # Development has moved
 
 **This repository now holds releases only.** Development — every branch, every work in progress,
