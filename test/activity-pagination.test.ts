@@ -77,12 +77,31 @@ test('the cursor stops at the start of the file, and a zero offset claims nothin
 		/this\.activityOlder\.set\(sessionId, page\.hasMore === true && next > 0\)/,
 		'a zero offset must not leave the walk claiming more history'
 	);
+	assert.match(store, /hasOlderActivity\(/, 'the chain still asks the store whether anything is left');
+});
+
+test('a page with no byte cursor falls back to the seq it reports, instead of stopping', () => {
+	// This assertion used to require the opposite: `typeof next !== 'number'` stopped the chain.
+	// That was the defect. A session that was already live when the daemon started never had its
+	// transcript read into the store, so no archive frontier exists and `next_before_offset` is
+	// null while `hasMore` is honestly true. Measured on a live session: `?limit=50` answered 50
+	// messages with `hasMore: true`, no cursor, `oldestSeq: 10236`, and `before=10236` then served
+	// the next 50 with no overlap. Reporting "nothing older" there was wrong.
 	assert.match(
 		store,
-		/if \(typeof next !== 'number'\) \{\n\s*this\.activityOlder\.set\(sessionId, false\);\n\s*return false;/,
-		'a page the client cannot place must stop the chain instead of repeating it'
+		/else if \(typeof seqCursor === 'number'\) params\.unshift\('before=' \+ seqCursor\)/,
+		'the walk must send before=<seq> when there is no byte cursor'
 	);
-	assert.match(store, /hasOlderActivity\(/, 'the chain still asks the store whether anything is left');
+	assert.match(
+		store,
+		/const oldest = page\.oldestSeq;/,
+		'the seq continuation comes from the page itself, never guessed'
+	);
+	assert.match(
+		store,
+		/if \(typeof oldest !== 'number' \|\| oldest <= 1\)/,
+		'seq 1 is the start: asking before=1 answers nothing and would loop'
+	);
 });
 
 test('the older-page gesture is a backfill chain, not a single fetch', () => {
