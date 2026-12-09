@@ -1675,7 +1675,26 @@ async fn federation_session_prompt(
         }
     };
 
-    let command = serde_json::json!({ "type": "prompt", "text": prompt.text });
+    // **The origin travels in the text, not in a sibling field, and the reason is measured:**
+    // `activity::user_message` builds this machine's history from `title` and `text` only, and the
+    // command crosses as `text` to the agent on the other machine. A sibling field would vanish at
+    // both ends and survive only in a JSON nobody reads.
+    //
+    // **Written by the server from the verified caller, never by the client.** A client that could
+    // set its own prefix would make the prefix meaningless.
+    //
+    // `label` is the name this daemon stores for the peer -- what its owner recognises -- and the
+    // eight hex are from the fingerprint the guard verified. Eight and not sixty-four: it fits on a
+    // line, and a collision would need a preimage. The full fingerprint goes in the structured
+    // event, which is the machine-readable half of the same fact.
+    let origin = format!(
+        "[federated from {}@{} session={}]",
+        record.meta.label,
+        record.fingerprint.chars().take(8).collect::<String>(),
+        name
+    );
+    let text = format!("{origin} {}", prompt.text);
+    let command = serde_json::json!({ "type": "prompt", "text": text });
     if command_tx.send(serde_json::json!({ "type": "command", "command": command.clone() })).is_err() {
         return (
             axum::http::StatusCode::CONFLICT,
@@ -1686,7 +1705,22 @@ async fn federation_session_prompt(
 
     // Recorded like any other message, so the owner sees what the peer typed in the same log as
     // what their own browser typed.
-    if let Some(entry) = activity::user_message(&command) {
+    if let Some(mut entry) = activity::user_message(&command) {
+        // The machine-readable half of the same fact the text carries. The text is for reading and
+        // survives a dump; this is for filtering without parsing the prose. **Derived from the same
+        // values, built in the same place**, so the two cannot disagree -- two independent
+        // constructions of one fact is how a prefix starts lying.
+        if let Some(payload) = entry.get_mut("payload").and_then(|p| p.as_object_mut()) {
+            payload.insert(
+                "origin".into(),
+                serde_json::json!({
+                    "kind": "federated",
+                    "peer": record.fingerprint,
+                    "label": record.meta.label,
+                    "session": name,
+                }),
+            );
+        }
         let mut log = state.activity.write().await;
         let message = log.record(&name, entry);
         broadcast(&state, serde_json::json!({ "type": "bridge.event", "sessionId": name, "message": message }));

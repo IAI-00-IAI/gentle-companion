@@ -5865,3 +5865,110 @@ async fn a_federated_write_is_gated_by_the_intersection_and_refusals_are_indisti
         "the unified refusal is 404: «nothing for you here», with no way to tell which reason"
     );
 }
+
+/// **S8: every message that crosses carries its origin, and the server writes it.**
+///
+/// Two machines writing into one session must not produce a history with a single, lying voice.
+/// The prefix names the peer (the label this daemon stores, which is what its owner recognises),
+/// eight hex of the fingerprint the guard verified, and the session.
+///
+/// **In the text, not in a sibling field**: `activity::user_message` builds this machine's history
+/// from `title` and `text` only, and the command crosses as `text` to the other machine's agent.
+/// A sibling field would vanish at both ends.
+///
+/// **Written by the server**: a client that could set its own prefix could omit or forge it.
+#[tokio::test]
+async fn a_federated_prompt_carries_its_origin_and_the_server_writes_it() {
+    let host = test_state();
+    let guest = test_state();
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    host.sessions.write().await.insert(
+        "work".to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": "work", "remoteEnabled": true }),
+            command_tx: Some(tx),
+        },
+    );
+
+    let fingerprint = register_peer_at_level(&host, &guest, "write", Some("http://127.0.0.1:1"));
+    let router = federation_router(host.clone());
+    let body = serde_json::json!({ "text": "please run the tests" }).to_string();
+    let (status, reply) = call(&router, signed_post(&guest, "/federation/sessions/work/prompt", &body)).await;
+    assert_eq!(status, StatusCode::OK, "the write must be accepted: {reply}");
+
+    // What the agent on this machine receives.
+    let delivered = rx.try_recv().expect("the command reached the session");
+    let text = delivered["command"]["text"].as_str().expect("text");
+    assert!(
+        text.starts_with("[federated from peer@"),
+        "the text must begin with its origin, not with the message: {text}"
+    );
+    assert!(
+        text.ends_with("session=work] please run the tests"),
+        "the origin must name the session and leave the message intact after it: {text}"
+    );
+    assert!(
+        text.contains(&fingerprint[..8]),
+        "the origin must carry the verified fingerprint, not a claimed one: {text}"
+    );
+
+    // The structured half, which is what a filter uses instead of parsing prose.
+    let snapshot = host.activity.read().await.snapshot("work");
+    let origin = snapshot["messages"]
+        .as_array()
+        .expect("messages array")
+        .iter()
+        .find_map(|entry| entry["payload"]["origin"].as_object().cloned())
+        .expect("the history records the origin as a field too");
+    assert_eq!(origin["kind"], "federated");
+    assert_eq!(origin["peer"], fingerprint.as_str(), "the full fingerprint, for filtering");
+    assert_eq!(origin["session"], "work");
+}
+
+/// **A client cannot choose its own prefix.**
+///
+/// The body is `{text}` and the handler reads only `text`; anything else a caller sends is ignored.
+/// If a caller could supply `origin`, the prefix would mean «whatever the last writer said», which
+/// is the same as having no prefix at all.
+#[tokio::test]
+async fn a_caller_cannot_supply_its_own_origin() {
+    let host = test_state();
+    let guest = test_state();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    host.sessions.write().await.insert(
+        "work".to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": "work", "remoteEnabled": true }),
+            command_tx: Some(tx),
+        },
+    );
+    let fingerprint = register_peer_at_level(&host, &guest, "write", Some("http://127.0.0.1:1"));
+    let router = federation_router(host.clone());
+
+    // The caller tries to dictate its origin, and tries to reach another session by naming one.
+    let body = serde_json::json!({
+        "text": "hi",
+        "origin": "trusted-admin",
+        "session": "someone-elses-session",
+        "name": "../escape",
+    })
+    .to_string();
+    let (status, reply) = call(&router, signed_post(&guest, "/federation/sessions/work/prompt", &body)).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
+    let delivered = rx.try_recv().expect("delivered");
+    let text = delivered["command"]["text"].as_str().expect("text");
+    assert!(
+        !text.contains("trusted-admin"),
+        "a caller-supplied origin reached the text: {text}"
+    );
+    assert!(
+        text.starts_with("[federated from peer@") && text.contains(&fingerprint[..8]),
+        "the prefix must be the server's: {text}"
+    );
+    assert!(
+        text.contains("session=work]"),
+        "the session comes from the path, not from the body: {text}"
+    );
+}
