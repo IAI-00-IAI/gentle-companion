@@ -1901,6 +1901,14 @@ async fn federation_session_activity(
         .unwrap_or_default();
 
     axum::Json(serde_json::json!({
+        // **Who answered, so the caller can prove it.** Without this, a captive portal or a proxy
+        // answering `{"messages":[]}` is the same bytes as a peer with an empty feed -- the hole
+        // `/federation/sessions` already closes, and this route inherits the same risk.
+        "fingerprint": state
+            .identity
+            .as_ref()
+            .map(|identity| identity.fingerprint())
+            .unwrap_or_default(),
         "session": name,
         "messages": messages,
         // The cursor a caller pages forward with, taken from the page it just received.
@@ -2844,7 +2852,13 @@ fn local_router(state: AppState) -> Router {
         .route("/api/federation/sessions", get(api_federated_sessions))
         .route(
             "/api/federation/peers/{*tail}",
-            post(api_federation_measure)
+            // **The browser cannot call the federated feed**: it requires an Ed25519 signature made
+            // with this daemon's private key, and that key must not live in a browser. So the
+            // console asks its own daemon, and its daemon asks the peer signing as itself. Here the
+            // peer is not the caller -- it is *whom I am asking* -- which is why this lives in the
+            // console router and not in `FEDERATION_ROUTES`.
+            axum::routing::get(api_federated_peer_activity)
+                .post(api_federation_measure)
                 .delete(api_federation_remove_peer)
                 .put(api_federation_set_sessions),
         )
@@ -3172,6 +3186,132 @@ async fn take_authorization(state: &AppState, raw_code: &str, needed: Federation
             needed.as_str()
         ),
     ))
+}
+
+/// **`GET /api/federation/peers/{fingerprint}/sessions/{id}/activity` — the console's proxy.**
+///
+/// The federated feed signs with this daemon's Ed25519 key, and that key cannot be in a browser. So
+/// the console asks its own daemon and the daemon asks the peer: **here the peer is not the caller,
+/// it is whom I am asking**, which is why this is a console route and not a `FEDERATION_ROUTES`
+/// entry. It signs as itself and never forwards the peer's authority to the browser.
+///
+/// **The peer's refusal is passed through as its status and nothing else.** The peer answers one
+/// `404` for four conditions on purpose -- not shared, narrowed away, absent, invalid name -- and
+/// this route cannot tell them apart any better than the browser can. Naming a reason here would
+/// rebuild, one door over, the oracle the peer refuses to be.
+async fn api_federated_peer_activity(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    axum::extract::Path(tail): axum::extract::Path<String>,
+    axum::extract::Query(query): axum::extract::Query<ActivityQuery>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    // `{fingerprint}/sessions/{id}/activity`
+    let Some((fingerprint, rest)) = tail.split_once("/sessions/") else {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({
+                "error": "expected {fingerprint}/sessions/{session}/activity"
+            })),
+        )
+            .into_response();
+    };
+    let Some(session) = rest.strip_suffix("/activity") else {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "expected .../activity" })),
+        )
+            .into_response();
+    };
+    if !is_fingerprint(fingerprint) || !valid_session_id(session) {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "a fingerprint is 64 lowercase hex; a session id is alphanumeric" })),
+        )
+            .into_response();
+    }
+
+    let registry = match peers::list_peers(&state.data_dir.join("peers")) {
+        Ok(peers) => peers,
+        Err(error) => return peer_registry_unreadable(&error),
+    };
+    let Some(peer) = registry.into_iter().find(|peer| peer.fingerprint == fingerprint) else {
+        return (
+            axum::http::StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({ "error": "no peer with that fingerprint is registered" })),
+        )
+            .into_response();
+    };
+    let (Some(endpoint), Some(identity)) = (peer.meta.endpoint.clone(), state.identity.clone()) else {
+        // A peer with no endpoint is not a failure of the call: there is nowhere to make it.
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(serde_json::json!({
+                "error": "no endpoint for this peer, so there is nowhere to ask"
+            })),
+        )
+            .into_response();
+    };
+
+    let query = match query.bounds() {
+        Ok((since, before, before_offset, limit)) => {
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(v) = since { parts.push(format!("since={v}")); }
+            if let Some(v) = before { parts.push(format!("before={v}")); }
+            if let Some(v) = before_offset { parts.push(format!("before_offset={v}")); }
+            if let Some(v) = limit { parts.push(format!("limit={v}")); }
+            parts.join("&")
+        }
+        Err((status, message)) => return (status, message).into_response(),
+    };
+
+    let expected = peer.fingerprint.clone();
+    let session_owned = session.to_string();
+    let answer = tokio::task::spawn_blocking(move || {
+        federation_client::sessions_activity(
+            &endpoint,
+            &identity,
+            &expected,
+            &session_owned,
+            &query,
+            FEDERATION_PROBE_TIMEOUT,
+        )
+    })
+    .await;
+
+    match answer {
+        Ok(Ok(answer)) => axum::Json(serde_json::json!({
+            "session": answer.session,
+            "messages": answer.messages,
+            "lastSeq": answer.last_seq,
+        }))
+        .into_response(),
+        // **The peer's own status, unchanged.** A 404 here means one of four things and this route
+        // knows no more than the browser would.
+        Ok(Err(federation_client::CallFailure::Refused(status))) => (
+            axum::http::StatusCode::from_u16(status).unwrap_or(axum::http::StatusCode::BAD_GATEWAY),
+            axum::Json(serde_json::json!({ "error": "the peer refused the request" })),
+        )
+            .into_response(),
+        Ok(Err(federation_client::CallFailure::Malformed(reason))) => (
+            axum::http::StatusCode::BAD_GATEWAY,
+            axum::Json(serde_json::json!({
+                "error": "the peer did not answer as a federation surface",
+                "reason": reason
+            })),
+        )
+            .into_response(),
+        Ok(Err(error)) => (
+            axum::http::StatusCode::BAD_GATEWAY,
+            axum::Json(serde_json::json!({ "error": format!("{error:?}") })),
+        )
+            .into_response(),
+        Err(_) => (
+            axum::http::StatusCode::BAD_GATEWAY,
+            axum::Json(serde_json::json!({ "error": "the probe task did not finish" })),
+        )
+            .into_response(),
+    }
 }
 
 /// Reload the tunnel's `--allow` list after the peer registry changed, and say what happened.

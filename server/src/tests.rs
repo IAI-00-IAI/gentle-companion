@@ -6484,3 +6484,112 @@ async fn the_feed_refuses_like_the_prompt_route() {
         "the router's refusal must not name a session: {body}"
     );
 }
+
+/// **The console reaches a peer's feed through its own daemon, because the browser cannot sign.**
+///
+/// The federated feed requires an Ed25519 signature made with this daemon's private key; a browser
+/// has no such key and must not. So the console route signs as itself, asks the peer, and returns
+/// what the peer projected.
+///
+/// This is the end-to-end path the UI will use: two real daemons in one process, a real TCP peer,
+/// a real signed call. It is the first thing that exercises the proxy rather than the shape of it.
+#[tokio::test]
+async fn the_console_proxies_a_peers_feed_signing_as_itself() {
+    let console = test_state();
+    let peer = test_state();
+    let session = "01a25363-ebf5-7028-9a6a-0b3842682f58";
+
+    // On the peer: a shared session with one message, and a tool whose arguments must not travel.
+    peer.sessions.write().await.insert(
+        session.to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": session, "name": "Informe", "remoteEnabled": true }),
+            command_tx: None,
+        },
+    );
+    {
+        let mut store = peer.activity.write().await;
+        store.record(session, serde_json::json!({
+            "type": "event", "event": "user.message",
+            "payload": { "title": "You", "text": "hola desde el peer" }
+        }));
+        store.record(session, serde_json::json!({
+            "type": "event", "event": "tool.start",
+            "payload": { "toolName": "read", "input": { "path": "/home/peer/secreto.txt" } }
+        }));
+    }
+
+    let peer_address = serve(federation_router(peer.clone())).await;
+
+    // On the console: that peer registered, and trusted to read the session.
+    let fingerprint = register_peer_at_level(&console, &peer, "read", Some(&format!("http://{peer_address}")));
+    let meta_path = console.data_dir.join("peers").join(&fingerprint).join("meta.json");
+    let mut meta: crate::peers::PeerMeta =
+        serde_json::from_str(&std::fs::read_to_string(&meta_path).expect("meta")).expect("parse");
+    meta.sessions = Some(vec![crate::peers::SessionGrant { id: session.to_string(), level: "read".to_string() }]);
+    std::fs::write(&meta_path, serde_json::to_string(&meta).expect("json")).expect("write");
+
+    // The peer must know the console's identity to answer it: cross-registration.
+    register_peer_at_level(&peer, &console, "read", Some("http://127.0.0.1:1"));
+
+    let path = format!("/api/federation/peers/{fingerprint}/sessions/{session}/activity");
+    let (status, body) = call(&local_router(console.clone()), get(&path, Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "the console must reach the feed through its daemon: {body}");
+
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+    let messages = answer["messages"].as_array().expect("messages");
+    assert!(
+        body.contains("hola desde el peer"),
+        "the conversation must arrive: {body}"
+    );
+    assert!(
+        body.contains("\"toolName\":\"read\"") || body.contains("\"toolName\": \"read\""),
+        "the tool's name must arrive: {body}"
+    );
+    // The peer projected it; the console did not have to, and must not un-project it.
+    for forbidden in ["/home/peer/", "secreto.txt", "\"input\""] {
+        assert!(
+            !body.contains(forbidden),
+            "the proxy must not carry what the peer refused to send ({forbidden}): {body}"
+        );
+    }
+    assert!(!messages.is_empty(), "the feed is not empty: {body}");
+}
+
+/// **The peer's `404` is passed through as `404`, never reinterpreted.**
+///
+/// The peer answers one status for four conditions on purpose. The proxy cannot tell them apart any
+/// better than a browser could, so it must not invent a reason: a `403` for «not yours» would rebuild
+/// the oracle one door over, and a `200` with an empty list would say «shares nothing» about a
+/// session it was never allowed to see.
+#[tokio::test]
+async fn the_proxy_passes_the_peers_refusal_through_unchanged() {
+    let console = test_state();
+    let peer = test_state();
+    let session = "01a25363-ebf5-7028-9a6a-0b3842682f58";
+
+    // On the peer: the session exists but is NOT shared.
+    peer.sessions.write().await.insert(
+        session.to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": session, "name": "x", "remoteEnabled": false }),
+            command_tx: None,
+        },
+    );
+    let peer_address = serve(federation_router(peer.clone())).await;
+    let fingerprint = register_peer_at_level(&console, &peer, "read", Some(&format!("http://{peer_address}")));
+    register_peer_at_level(&peer, &console, "read", Some("http://127.0.0.1:1"));
+
+    let path = format!("/api/federation/peers/{fingerprint}/sessions/{session}/activity");
+    let (status, body) = call(&local_router(console.clone()), get(&path, Some(CONSOLE_ORIGIN), None)).await;
+
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "the peer's refusal must arrive as its own status, not as a 403 or a 200: {body}"
+    );
+    assert!(
+        !body.contains("remoteEnabled"),
+        "the refusal must not describe the peer's state: {body}"
+    );
+}

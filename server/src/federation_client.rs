@@ -384,6 +384,113 @@ pub fn sessions(
     Ok(SessionsAnswer { fingerprint: answered.to_string(), narrowed, sessions })
 }
 
+/// One page of a peer's feed for one session, already projected by that peer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityAnswer {
+    pub session: String,
+    /// The projection the peer chose: it already dropped tool arguments, tool output and paths.
+    pub messages: Vec<serde_json::Value>,
+    /// The cursor for the next forward page, or `None` when there is nothing to page.
+    pub last_seq: Option<u64>,
+}
+
+/// Ask a peer for the feed of one session.
+///
+/// **The query is not covered by the signature, and that is deliberate and bounded.** The server
+/// verifies the canonical form over the *path* (`parts.uri.path()`), so `since`/`before`/`limit` are
+/// outside it. Tampering with them picks a different page of data the caller is already entitled to
+/// read; it cannot widen what the intersection allows. Signing them would be better, and it is a
+/// change to the federated contract rather than to this client -- noted rather than assumed away.
+pub fn sessions_activity(
+    endpoint: &str,
+    identity: &Identity,
+    expected_fingerprint: &str,
+    session: &str,
+    query: &str,
+    timeout: Duration,
+) -> Result<ActivityAnswer, CallFailure> {
+    let authority = authority(endpoint)?;
+    // What is signed: the path, without the query, because that is what the verifier canonicalises.
+    let path = format!("/federation/sessions/{session}/activity");
+    let mut request = SignedRequest {
+        method: "GET".into(),
+        path: path.clone(),
+        body_sha256: federation_auth::sha256_hex(&[]),
+        fingerprint: identity.fingerprint(),
+        time: federation_auth::now_secs(),
+        nonce: fresh_nonce(),
+        signature: Vec::new(),
+    };
+    request.signature = identity.sign(request.canonical().as_bytes());
+
+    // What is sent: the path with the query, so pagination works.
+    let target = if query.is_empty() { path.clone() } else { format!("{path}?{query}") };
+    let mut stream = connect(&authority, timeout)?;
+    let wire = format!(
+        "GET {target} HTTP/1.1\r\n\
+         Host: {authority}\r\n\
+         {key}: {fingerprint}\r\n\
+         {time}: {at}\r\n\
+         {nonce}: {nonce_value}\r\n\
+         {signature_header}: {signature}\r\n\
+         Connection: close\r\n\
+         \r\n",
+        key = federation_auth::HEADER_KEY,
+        fingerprint = request.fingerprint,
+        time = federation_auth::HEADER_TIME,
+        at = request.time,
+        nonce = federation_auth::HEADER_NONCE,
+        nonce_value = request.nonce,
+        signature_header = federation_auth::HEADER_SIGNATURE,
+        signature = federation_auth::hex_encode(&request.signature),
+    );
+    stream.write_all(wire.as_bytes()).map_err(|_| CallFailure::NoAnswer)?;
+
+    let (status, body) = read_response(&mut stream, timeout)?;
+    if status != 200 {
+        // **The peer's 404 is passed through as a number, never interpreted here.** It answers one
+        // of four conditions on purpose, and this side has no way to tell which -- inventing a
+        // distinction would recreate the oracle the peer refuses to be.
+        return Err(CallFailure::Refused(status));
+    }
+    let text = String::from_utf8(body).map_err(|_| CallFailure::Malformed("body is not utf-8".into()))?;
+    let parsed: serde_json::Value =
+        serde_json::from_str(&text).map_err(|error| CallFailure::Malformed(error.to_string()))?;
+
+    // **Who answered, validated like `/federation/sessions` validates it.** An empty feed from a
+    // captive portal and an empty feed from the peer are the same bytes; only the fingerprint in the
+    // answer separates «shares nothing» from «I never spoke to the peer».
+    let answered_by = parsed["fingerprint"]
+        .as_str()
+        .ok_or_else(|| CallFailure::Malformed("no fingerprint in the answer".into()))?;
+    if answered_by.len() != 64
+        || !answered_by.chars().all(|c| c.is_ascii_hexdigit())
+        || answered_by != answered_by.to_ascii_lowercase()
+    {
+        return Err(CallFailure::Malformed(format!("unusable fingerprint {answered_by:?}")));
+    }
+    if answered_by != expected_fingerprint {
+        return Err(CallFailure::Malformed(format!(
+            "answered as {answered_by}, expected {expected_fingerprint}"
+        )));
+    }
+    let answered = parsed["session"]
+        .as_str()
+        .ok_or_else(|| CallFailure::Malformed("no session in the answer".into()))?;
+    if answered != session {
+        return Err(CallFailure::Malformed(format!(
+            "answered about {answered:?}, asked about {session:?}"
+        )));
+    }
+    let messages = parsed["messages"]
+        .as_array()
+        .ok_or_else(|| CallFailure::Malformed("no messages array in the answer".into()))?
+        .clone();
+    // `lastSeq` is absent when there is nothing to page; not an error.
+    let last_seq = parsed["lastSeq"].as_u64();
+    Ok(ActivityAnswer { session: answered.to_string(), messages, last_seq })
+}
+
 /// A peer's answer, owned, so it outlives the parse it came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Answer {
