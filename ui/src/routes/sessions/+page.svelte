@@ -38,7 +38,7 @@
         if (cancelled) return;
         federated = (answer.peers ?? [])
           .map(readFederatedPeer)
-          .filter((row): row is FederatedPeerRow => row !== null && row.state === 'answered' && (row.sessions?.length ?? 0) > 0)
+          .filter((row): row is FederatedPeerRow => row !== null && row.fetch === 'answered' && (row.sessions?.length ?? 0) > 0)
           .map((row) => ({ peer: row.label || row.fingerprint.slice(0, 8), row }));
       } catch {
         // No federated block rather than a broken list: this screen's own job is the sessions of
@@ -134,6 +134,7 @@ $effect(() => { $langStore; });
               id={entry.id}
               level={entry.level}
               localName={isLocalAlias(null, aliases, entry.fingerprint, entry.id)}
+              fingerprint={entry.fingerprint}
             />
           </li>
         {/each}
@@ -161,6 +162,7 @@ $effect(() => { $langStore; });
               id={entry.id}
               level={entry.level}
               localName={isLocalAlias(null, aliases, entry.fingerprint, entry.id)}
+              fingerprint={entry.fingerprint}
             />
           </li>
         {/each}

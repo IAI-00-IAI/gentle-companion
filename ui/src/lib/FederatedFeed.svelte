@@ -1,0 +1,251 @@
+<!--
+  The feed of a session that lives on another machine (feature federated-feed).
+
+  The route is `GET /api/federation/peers/{fp}/sessions/{id}/activity`, in the console router: the
+  browser asks its own daemon, and its daemon asks the peer signing as itself. The browser cannot
+  sign — that key must not live here — so there is no direct call to the peer anywhere in this file.
+
+  Two things the contract makes impossible, and the screen says so instead of looking broken:
+
+  - `404` is one answer for four causes (does not exist, not shared, narrowed out, invalid name).
+    The peer made them indistinguishable on purpose, so this screen does not invent a difference.
+  - `tool.start`/`tool.end` carry `toolName` and `isError` and nothing else. No result, no paths.
+    The absence is stated once for the whole feed, never as an empty row that reads like a result.
+-->
+<script lang="ts">
+  import Icon from './Icon.svelte';
+  import { ApiError, companion } from './companion.svelte.ts';
+  import { t, langStore } from './i18n.svelte.ts';
+  import {
+    emptyFeedReason,
+    mergeFederatedDeltas,
+    reduceFederatedPage,
+    type FederatedFeedLine,
+    type FederatedFeedPage
+  } from '#lib/federation-feed.ts';
+
+  let {
+    fingerprint,
+    sessionId,
+    /** What the person calls this session; the id is shown beneath it. */
+    name,
+    peer
+  }: { fingerprint: string; sessionId: string; name: string; peer: string } = $props();
+
+  const PAGE = 50;
+
+  let lines = $state<FederatedFeedLine[]>([]);
+  let loading = $state(false);
+  /** The page as it arrived, kept so an empty feed can say *why* it is empty. */
+  let lastPage = $state<FederatedFeedPage | null>(null);
+  /**
+   * The failure, classified once, because the three answers need different words and only one of
+   * them offers the reader something to do.
+   */
+  let failure = $state<{ kind: 'denied' | 'no-endpoint' | 'unreachable' | 'bad-request' | 'other'; text: string } | null>(null);
+
+  async function load(): Promise<void> {
+    loading = true;
+    failure = null;
+    try {
+      const page = await companion.request<FederatedFeedPage>(
+        '/api/federation/peers/' + encodeURIComponent(fingerprint) +
+          '/sessions/' + encodeURIComponent(sessionId) +
+          '/activity?limit=' + PAGE
+      );
+      lastPage = page;
+      lines = mergeFederatedDeltas(reduceFederatedPage(page));
+    } catch (cause) {
+      lastPage = null;
+      lines = [];
+      const status = cause instanceof ApiError ? cause.status : 0;
+      const text = cause instanceof Error ? cause.message : String(cause);
+      // The number decides which words, and the words decide whether there is anything to do:
+      // a 503 names a missing endpoint, which the owner can fix; a 404 names nothing on purpose.
+      failure =
+        status === 404 ? { kind: 'denied', text }
+        : status === 503 ? { kind: 'no-endpoint', text }
+        : status === 400 ? { kind: 'bad-request', text }
+        : status === 502 ? { kind: 'unreachable', text }
+        : { kind: 'other', text };
+    } finally {
+      loading = false;
+    }
+  }
+
+  $effect(() => {
+    void load();
+  });
+
+  /**
+   * One sentence per class of failure, written out rather than built from the status.
+   *
+   * A built key (`'…error.' + kind`) is a key no scan can prove exists, and the catalog test that
+   * catches a missing key cannot see it: `t()` would return the key itself and the screen would
+   * show `sessions.federated.error.denied` to a person.
+   */
+  const FAILURE_KEY: Record<'denied' | 'no-endpoint' | 'unreachable' | 'bad-request' | 'other', string> = {
+    denied: 'sessions.federated.error.denied',
+    'no-endpoint': 'sessions.federated.error.no-endpoint',
+    unreachable: 'sessions.federated.error.unreachable',
+    'bad-request': 'sessions.federated.error.bad-request',
+    other: 'sessions.federated.error.other'
+  };
+
+  function time(at: number | null): string {
+    if (at === null) return '';
+    try {
+      return new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    } catch {
+      return '';
+    }
+  }
+
+  $effect(() => {
+    $langStore;
+  });
+</script>
+
+<section class="federated-feed" aria-labelledby="federated-feed-title">
+  <header class="feed-head">
+    <div class="head-copy">
+      <h2 id="federated-feed-title">{name}</h2>
+      <p class="node-line">
+        <Icon name="link" size={14} />
+        <span>{t('sessions.federated.from', { peer })}</span>
+        <code class="mono id-tail" title={sessionId}>{sessionId.slice(0, 8)}</code>
+      </p>
+    </div>
+    <button type="button" class="btn btn-ghost btn-sm" disabled={loading} onclick={() => void load()}>
+      {loading ? t('federation.sessions.asking') : t('federation.sessions.refresh')}
+    </button>
+  </header>
+
+  {#if failure !== null}
+    <div class="blocked" role={failure.kind === 'no-endpoint' ? 'status' : 'alert'}>
+      <!-- One phrase per class of answer, and the difference is whether the reader can act.
+           `denied` is 404, which the peer made indistinguishable on purpose; naming a cause here
+           would be inventing a distinction the server refused to make. -->
+      <strong>{t(FAILURE_KEY[failure.kind])}</strong>
+      <code class="mono backend">{failure.text}</code>
+      {#if failure.kind === 'no-endpoint'}
+        <p>{t('sessions.federated.error.no-endpoint.fix')}</p>
+      {/if}
+    </div>
+  {:else if loading && lines.length === 0}
+    <p class="subtle" role="status">{t('federation.sessions.asking')}</p>
+  {:else if lines.length === 0}
+    <p class="subtle" role="status">
+      {t(emptyFeedReason(lastPage) === 'quiet' ? 'sessions.federated.empty.quiet' : 'sessions.federated.empty.unknown')}
+    </p>
+  {:else}
+    <!-- Said once, for the whole feed, and not per row: the projection carries no tool result, and
+         an empty row that looked like one would claim the tool returned nothing. -->
+    <p class="projection-note">{t('sessions.federated.projection')}</p>
+    <ol class="feed-lines">
+      {#each lines as line (line.seq)}
+        <li class="feed-line" class:user={line.kind === 'user'} class:tool={line.kind === 'tool'} class:error={line.kind === 'error'} class:other={line.kind === 'other'}>
+          <time class="mono" datetime={line.at === null ? undefined : new Date(line.at).toISOString()}>{time(line.at)}</time>
+          <span class="glyph" aria-hidden="true">{line.kind === 'user' ? '$' : line.kind === 'tool' ? '→' : line.kind === 'error' ? '!' : '#'}</span>
+          <span class="line-body">
+            <strong class="line-title">{line.title}</strong>
+            {#if line.kind === 'tool'}
+              <!-- A tool line has no body here, and saying which one ran plus whether it failed is
+                   all the contract carries. No chevron, no detail: there is nothing behind it. -->
+              {#if line.failed}<span class="badge failed">{t('sessions.federated.tool.failed')}</span>{/if}
+            {:else if line.body !== ''}
+              <span class="line-text">{line.body}</span>
+            {/if}
+          </span>
+        </li>
+      {/each}
+    </ol>
+  {/if}
+</section>
+
+<style>
+  .federated-feed {
+    display: grid;
+    gap: 10px;
+    padding: 12px;
+    border: 1px dashed var(--border-1);
+    border-radius: var(--clay-radius);
+  }
+
+  .feed-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .head-copy h2 {
+    margin: 0;
+    font-size: 1rem;
+  }
+
+  .node-line {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin: 4px 0 0;
+    font-size: 0.8125rem;
+    color: var(--text-2);
+  }
+
+  .id-tail {
+    font-size: 0.75rem;
+  }
+
+  .projection-note {
+    margin: 0;
+    font-size: 0.8125rem;
+    color: var(--text-2);
+  }
+
+  .feed-lines {
+    display: grid;
+    gap: 6px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    font-family: var(--mono);
+    font-size: 0.84rem;
+  }
+
+  .feed-line {
+    display: grid;
+    grid-template-columns: auto 1.2ch minmax(0, 1fr);
+    gap: 8px;
+    align-items: baseline;
+  }
+
+  .feed-line time {
+    font-size: 0.75rem;
+    color: var(--text-2);
+  }
+
+  .feed-line.other {
+    opacity: 0.75;
+  }
+
+  .line-title {
+    font-weight: 600;
+  }
+
+  .line-text {
+    display: block;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .badge.failed {
+    margin-left: 6px;
+    border: 1px solid var(--border-1);
+    border-radius: 6px;
+    padding: 0 6px;
+    font-size: 0.75rem;
+  }
+</style>
