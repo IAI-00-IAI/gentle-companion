@@ -1103,6 +1103,14 @@ const FEDERATION_ROUTES: &[FederationRoute] = &[
         method: axum::routing::MethodFilter::POST,
         access: peers::Access::Write,
     },
+    // The feed: what happened in a session this peer may read. `Read`, and the handler intersects
+    // per session exactly as the prompt route does -- a 403 here would be the same oracle by
+    // another door.
+    FederationRoute {
+        path: "/federation/sessions/{name}/activity",
+        method: axum::routing::MethodFilter::GET,
+        access: peers::Access::Read,
+    },
     // Test only, and the only `Access::Write` in the daemon. Reaching this handler is the proof;
     // it writes nothing. The day a real write route exists, this arm disappears and that route
     // takes its place in the list, with the same guard, signature check and registry read.
@@ -1128,6 +1136,7 @@ fn federation_handler(method: axum::routing::MethodFilter, path: &str) -> axum::
         "/federation/sessions" => axum::routing::on(method, federation_sessions),
         // A path with a segment: axum's `{name}` syntax in the route, extracted in the handler.
         "/federation/sessions/{name}/prompt" => axum::routing::on(method, federation_session_prompt),
+        "/federation/sessions/{name}/activity" => axum::routing::on(method, federation_session_activity),
         #[cfg(test)]
         "/federation/write-probe" => axum::routing::on(method, federation_write_probe),
         // Unreachable: this is only called with paths taken from `FEDERATION_ROUTES`.
@@ -1610,6 +1619,65 @@ async fn federation_sessions(
     .into_response()
 }
 
+/// **What one activity event may look like when it leaves this daemon.**
+///
+/// A whitelist per event name, and a whitelist per payload key inside it. **Everything not named
+/// here does not travel**, which is the only direction that survives someone adding a field: a
+/// denylist fails the day a new key appears, and that day nobody is looking.
+///
+/// The three keys that must never leave, and why:
+///
+/// - **`tool.start.input` / `.args`** carry the tool's arguments, which for `read`/`edit` are file
+///   contents and paths on this machine.
+/// - **`tool.end.result`** is the tool's output, which for `read` *is* the file.
+/// - and nothing carries `cwd`, which is the shape of this machine's disk.
+///
+/// So a tool appears as `{ toolName, isError }`: **what ran and whether it failed**, which answers
+/// «what happened» without answering «where and with what».
+///
+/// An unknown event name yields `None` and is dropped. A new kind of event therefore does not leak;
+/// it simply does not appear until someone adds it here on purpose.
+fn project_federation_event(entry: &serde_json::Value) -> Option<serde_json::Value> {
+    let event = entry.get("event").and_then(serde_json::Value::as_str)?;
+    let payload = entry.get("payload").and_then(serde_json::Value::as_object);
+
+    let kept: serde_json::Map<String, serde_json::Value> = match event {
+        "user.message" => pick(payload, &["title", "text"]),
+        "assistant.delta" => pick(payload, &["kind", "delta"]),
+        // The name and whether it failed. Never the arguments, never the output.
+        "tool.start" => pick(payload, &["toolName"]),
+        "tool.end" => pick(payload, &["toolName", "isError"]),
+        "agent.start" => serde_json::Map::new(),
+        // Not a name this daemon emits: dropped rather than passed through, so an added event kind
+        // cannot slip out by being unknown to this function.
+        _ => return None,
+    };
+
+    Some(serde_json::json!({
+        // The envelope, minus anything the entry carries that is not these four keys.
+        "seq": entry.get("seq").cloned().unwrap_or(serde_json::Value::Null),
+        "at": entry.get("at").cloned().unwrap_or(serde_json::Value::Null),
+        "event": event,
+        "payload": serde_json::Value::Object(kept),
+    }))
+}
+
+/// The named keys that exist in `payload`, and nothing else.
+fn pick(
+    payload: Option<&serde_json::Map<String, serde_json::Value>>,
+    keys: &[&str],
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut kept = serde_json::Map::new();
+    if let Some(payload) = payload {
+        for key in keys {
+            if let Some(value) = payload.get(*key) {
+                kept.insert((*key).to_string(), value.clone());
+            }
+        }
+    }
+    kept
+}
+
 /// **The one refusal this route gives, whatever the reason.**
 ///
 /// Does not exist, exists but is not shared, exists and is shared but narrowed to `read`, and a
@@ -1750,6 +1818,95 @@ async fn federation_session_prompt(
     }
 
     axum::Json(serde_json::json!({ "sent": true })).into_response()
+}
+
+/// **The feed of a session this peer may read, projected to what may cross the wire.**
+///
+/// Same two gates as the prompt route, and the same single refusal: the guard already refused a
+/// peer without `read` on this daemon, and this handler intersects per session (S4). **A 403 for
+/// «exists but not yours» would make this the oracle the prompt route is built to avoid**, so the
+/// four refusals share one 404 and are evaluated as one expression, with no early return that could
+/// answer sooner for one reason than another.
+///
+/// Pagination is `/api/sessions/{id}/activity`'s contract, unchanged: `since`, `before`,
+/// `before_offset`, `limit`. A feed that returned everything would hand a peer megabytes with no way
+/// to ask for what came next.
+///
+/// **Every entry goes through [`project_federation_event`]** -- a whitelist per event and per key,
+/// so tool arguments, tool output and the working directory never leave this machine.
+async fn federation_session_activity(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    axum::extract::Query(query): axum::extract::Query<ActivityQuery>,
+    caller: FederationCaller,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    let registry = match peers::list_peers(&state.data_dir.join("peers")) {
+        Ok(peers) => peers,
+        Err(error) => return peer_registry_unreadable(&error),
+    };
+    let Some(record) = registry.into_iter().find(|peer| peer.fingerprint == caller.fingerprint) else {
+        return (
+            axum::http::StatusCode::CONFLICT,
+            axum::Json(serde_json::json!({
+                "error": "the peer record disappeared between the guard and this handler"
+            })),
+        )
+            .into_response();
+    };
+
+    // One expression, no early return: a missing session must not answer sooner than a forbidden
+    // one, or the timing restores the oracle the unified status closed.
+    let sessions = state.sessions.read().await;
+    let shared = |session: &Session| {
+        session.snapshot.get("remoteEnabled").and_then(serde_json::Value::as_bool) == Some(true)
+    };
+    // `None` means «not narrowed»: every shared session. `Some(list)` means exactly those the
+    // owner named, and a session outside the list is not granted even if it is shared.
+    let granted = match record.meta.sessions.as_ref() {
+        None => true,
+        Some(grants) => grants.iter().any(|grant| grant.id == name),
+    };
+    let effective = effective_session_level(&caller.level, grant_level(&record.meta.sessions, &name));
+    let permitted = valid_session_id(&name)
+        && granted
+        // Reading is permitted by both levels today, and it is asked rather than assumed: the day a
+        // level below `read` exists, this route must stop answering without anyone remembering to
+        // come back here.
+        && peers::permits(effective, peers::Access::Read)
+        && sessions.get(&name).is_some_and(shared);
+    drop(sessions);
+    if !permitted {
+        return federation_session_refused();
+    }
+
+    // The same cursors the console uses, so a caller that learned one contract knows this one.
+    let (since, before, before_offset, limit) = match query.bounds() {
+        Ok(bounds) => bounds,
+        // A malformed cursor from a caller that IS permitted names nothing about which sessions
+        // exist, so it is safe to be specific.
+        Err((status, message)) => return (status, message).into_response(),
+    };
+
+    refill_activity_from_transcript(&state, &name).await;
+    let page = activity_page(&state, &name, since, before, before_offset, limit).await;
+
+    // Project every entry. `messages` is the only array a page carries; anything else in the page
+    // envelope is dropped rather than passed through, for the same reason the events are.
+    let messages: Vec<serde_json::Value> = page
+        .get("messages")
+        .and_then(serde_json::Value::as_array)
+        .map(|entries| entries.iter().filter_map(project_federation_event).collect())
+        .unwrap_or_default();
+
+    axum::Json(serde_json::json!({
+        "session": name,
+        "messages": messages,
+        // The cursor a caller pages forward with, taken from the page it just received.
+        "lastSeq": page.get("lastSeq").cloned().unwrap_or(serde_json::Value::Null),
+    }))
+    .into_response()
 }
 
 /// The level a peer's grant sets for one session, or `None` when the peer is not narrowed.
