@@ -988,10 +988,18 @@ async fn federation_access_guard(
         Err(_) => return refused_federation_body(),
     };
 
+    // **The path the caller signed, not the pattern the route is mounted at.**
+    //
+    // These were the same thing while every route was literal, so `guard.path` worked and its
+    // comment said so. They stopped being the same the moment a route took a segment:
+    // `/federation/sessions/{name}/prompt` as a pattern never equals
+    // `/federation/sessions/open/prompt` as a signature input, so every caller was refused 401
+    // with «not authorised» -- a message that says nothing about a path mismatch. The request's
+    // own path is what `canonical` covers.
     let caller = match verified_federation_caller(
         &guard.state,
         &parts.method,
-        guard.path,
+        parts.uri.path(),
         &body,
         &parts.headers,
     )
@@ -1085,6 +1093,16 @@ const FEDERATION_ROUTES: &[FederationRoute] = &[
         method: axum::routing::MethodFilter::GET,
         access: peers::Access::Read,
     },
+    // **The first product write route, and the reason the list had none until now.** A peer asks
+    // this daemon to type text into one of its sessions, so the caller changes this machine's
+    // state at the peer's request -- `Write`, and the guard refuses a `read` peer before the
+    // handler runs. The handler then intersects again per session (S4): the global level says what
+    // the peer may do in general, and a session narrowed to `read` refuses even a `write` peer.
+    FederationRoute {
+        path: "/federation/sessions/{name}/prompt",
+        method: axum::routing::MethodFilter::POST,
+        access: peers::Access::Write,
+    },
     // Test only, and the only `Access::Write` in the daemon. Reaching this handler is the proof;
     // it writes nothing. The day a real write route exists, this arm disappears and that route
     // takes its place in the list, with the same guard, signature check and registry read.
@@ -1108,6 +1126,8 @@ fn federation_handler(method: axum::routing::MethodFilter, path: &str) -> axum::
         "/federation/whoami" => axum::routing::on(method, federation_whoami),
         "/federation/peers" => axum::routing::on(method, federation_peers),
         "/federation/sessions" => axum::routing::on(method, federation_sessions),
+        // A path with a segment: axum's `{name}` syntax in the route, extracted in the handler.
+        "/federation/sessions/{name}/prompt" => axum::routing::on(method, federation_session_prompt),
         #[cfg(test)]
         "/federation/write-probe" => axum::routing::on(method, federation_write_probe),
         // Unreachable: this is only called with paths taken from `FEDERATION_ROUTES`.
@@ -1565,6 +1585,123 @@ async fn federation_sessions(
         "sessions": reports,
     }))
     .into_response()
+}
+
+/// **The one refusal this route gives, whatever the reason.**
+///
+/// Does not exist, exists but is not shared, exists and is shared but narrowed to `read`, and a
+/// name that is not a valid session name -- all four answer this, byte for byte.
+///
+/// **Why it matters:** a `403` for «exists but not yours» would turn the route into an oracle over
+/// the owner's session names. A different body for each reason would do the same. And the timing
+/// must not tell either, which is why the existence check and the permission check below are
+/// **one expression with no early return**: a missing session must not answer sooner than a
+/// forbidden one.
+fn federation_session_refused() -> axum::response::Response {
+    use axum::response::IntoResponse;
+    (
+        axum::http::StatusCode::NOT_FOUND,
+        axum::Json(serde_json::json!({ "error": "no such session" })),
+    )
+        .into_response()
+}
+
+/// **A peer types into one of this daemon's sessions.**
+///
+/// The guard has already refused a peer without `write` on this daemon; this handler intersects
+/// once more, per session (S4). A peer holding `write` cannot type into a session narrowed to
+/// `read`, because then the read route -- which reports `read` for it -- would be lying.
+///
+/// Three conditions must hold together, and they are evaluated as one expression so no refusal is
+/// faster than another: the name is valid, the session exists and is shared, and the effective
+/// level for that name is `write`.
+///
+/// **Text only.** No key sequences, no permission answers, no commands: the body carries `text` and
+/// the destination is the path segment. Nothing in the body can name a different session, so a
+/// traversal spelling has nowhere to arrive.
+async fn federation_session_prompt(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    caller: FederationCaller,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    #[derive(serde::Deserialize)]
+    struct Prompt {
+        text: String,
+    }
+
+    let registry = match peers::list_peers(&state.data_dir.join("peers")) {
+        Ok(peers) => peers,
+        Err(error) => return peer_registry_unreadable(&error),
+    };
+    let Some(record) = registry.into_iter().find(|peer| peer.fingerprint == caller.fingerprint) else {
+        return (
+            axum::http::StatusCode::CONFLICT,
+            axum::Json(serde_json::json!({
+                "error": "the peer record disappeared between the guard and this handler"
+            })),
+        )
+            .into_response();
+    };
+
+    // **One expression, so the four refusals cost the same.** Every condition is evaluated before
+    // any of them can return early -- that is the whole point of writing it this way instead of
+    // four `if` statements.
+    let sessions = state.sessions.read().await;
+    let shared = |session: &Session| {
+        session.snapshot.get("remoteEnabled").and_then(serde_json::Value::as_bool) == Some(true)
+    };
+    let readable = |session: &Session| {
+        session.snapshot.get("readOnly").and_then(serde_json::Value::as_bool) != Some(true)
+    };
+    let permitted = valid_session_id(&name)
+        && effective_session_level(&caller.level, grant_level(&record.meta.sessions, &name)) == "write"
+        && sessions.get(&name).is_some_and(|session| shared(session) && readable(session));
+    if !permitted {
+        return federation_session_refused();
+    }
+    let Some(command_tx) = sessions.get(&name).and_then(|session| session.command_tx.as_ref()) else {
+        return federation_session_refused();
+    };
+
+    let prompt: Prompt = match serde_json::from_slice(&body) {
+        Ok(prompt) => prompt,
+        // A malformed body from a caller that IS permitted: that is the caller's fault and naming
+        // it leaks nothing about which sessions exist.
+        Err(error) => {
+            return (axum::http::StatusCode::BAD_REQUEST, format!("invalid body: {error}")).into_response()
+        }
+    };
+
+    let command = serde_json::json!({ "type": "prompt", "text": prompt.text });
+    if command_tx.send(serde_json::json!({ "type": "command", "command": command.clone() })).is_err() {
+        return (
+            axum::http::StatusCode::CONFLICT,
+            axum::Json(serde_json::json!({ "error": "the session is no longer accepting input" })),
+        )
+            .into_response();
+    }
+
+    // Recorded like any other message, so the owner sees what the peer typed in the same log as
+    // what their own browser typed.
+    if let Some(entry) = activity::user_message(&command) {
+        let mut log = state.activity.write().await;
+        let message = log.record(&name, entry);
+        broadcast(&state, serde_json::json!({ "type": "bridge.event", "sessionId": name, "message": message }));
+    }
+
+    axum::Json(serde_json::json!({ "sent": true })).into_response()
+}
+
+/// The level a peer's grant sets for one session, or `None` when the peer is not narrowed.
+fn grant_level<'a>(grants: &'a Option<Vec<peers::SessionGrant>>, name: &str) -> Option<&'a str> {
+    grants
+        .as_ref()?
+        .iter()
+        .find(|grant| grant.name == name)
+        .map(|grant| grant.level.as_str())
 }
 
 struct Measured {

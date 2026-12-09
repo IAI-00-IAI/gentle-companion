@@ -2291,6 +2291,38 @@ fn signed_get(signer: &AppState, path: &str) -> HttpRequest<Body> {
         .expect("request")
 }
 
+/// The same signing, for a POST with a body. The digest covers the exact bytes the handler reads,
+/// so a signed request and the body it authorises cannot be separated.
+fn signed_post(signer: &AppState, path: &str, body: &str) -> HttpRequest<Body> {
+    let identity = signer.identity.clone().expect("the signer has an identity");
+    let nonce: [u8; 16] = ring::rand::generate(&ring::rand::SystemRandom::new())
+        .expect("random")
+        .expose();
+    let mut request = federation_auth::SignedRequest {
+        method: "POST".into(),
+        path: path.into(),
+        body_sha256: federation_auth::sha256_hex(body.as_bytes()),
+        fingerprint: identity.fingerprint(),
+        time: federation_auth::now_secs(),
+        nonce: federation_auth::hex_encode(&nonce),
+        signature: Vec::new(),
+    };
+    request.signature = identity.sign(request.canonical().as_bytes());
+    HttpRequest::builder()
+        .method("POST")
+        .uri(path)
+        .header(federation_auth::HEADER_KEY, &request.fingerprint)
+        .header(federation_auth::HEADER_TIME, request.time.to_string())
+        .header(federation_auth::HEADER_NONCE, &request.nonce)
+        .header(
+            federation_auth::HEADER_SIGNATURE,
+            federation_auth::hex_encode(&request.signature),
+        )
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("request")
+}
+
 #[tokio::test]
 async fn two_nodes_measure_each_other_and_each_names_its_own_identity() {
     let a = test_state();
@@ -2539,9 +2571,11 @@ fn the_route_list_is_the_only_place_a_route_is_declared() {
     );
     assert_eq!(
         writes,
-        vec![WRITE_PROBE],
-        "the only write route is the test probe: a product write route must be added here, \
-         deliberately, with the level it needs"
+        vec!["/federation/sessions/{name}/prompt", WRITE_PROBE],
+        "a product write route exists now, and it was added here deliberately: typing text into \
+         another machine's session changes that machine's state at the peer's request. It needs \
+         `Write`, and the handler intersects once more per session so a peer narrowed to `read` \
+         on a session cannot type into it"
     );
 }
 
@@ -5747,4 +5781,87 @@ async fn the_sessions_route_answers_with_the_level_that_applies_to_each_session(
         "each session must arrive at the narrower level, and an unshared one must not appear: {body}"
     );
     assert_eq!(answer["narrowed"], true, "the answer must say it was narrowed: {body}");
+}
+
+/// **A write is allowed only where the intersection says `write`, and every refusal looks the same.**
+///
+/// Three properties, and the third is the one that is easy to lose:
+///
+/// 1. A peer holding `write` writes into a session granted `write`.
+/// 2. A peer holding `write` is refused on a session narrowed to `read` — the global level is not
+///    the only gate, which is the condition this route was authorised under.
+/// 3. **Every refusal is the same 404**: a session that does not exist, one the owner does not
+///    share, and one narrowed to `read` are indistinguishable. A 403 for «exists but not yours»
+///    would turn this route into an oracle that enumerates the owner's session names.
+#[tokio::test]
+async fn a_federated_write_is_gated_by_the_intersection_and_refusals_are_indistinguishable() {
+    let host = test_state();
+    let guest = test_state();
+
+    // `open` is shared and granted write; `narrow` is shared but granted read; `private` exists and
+    // is not shared at all.
+    for (name, shared) in [("open", true), ("narrow", true), ("private", false)] {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+        tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        host.sessions.write().await.insert(
+            name.to_string(),
+            crate::Session {
+                snapshot: serde_json::json!({ "id": name, "remoteEnabled": shared }),
+                command_tx: Some(tx),
+            },
+        );
+    }
+
+    let fingerprint = register_peer_at_level(&host, &guest, "write", Some("http://127.0.0.1:1"));
+    let meta_path = host.data_dir.join("peers").join(&fingerprint).join("meta.json");
+    let mut meta: crate::peers::PeerMeta =
+        serde_json::from_str(&std::fs::read_to_string(&meta_path).expect("meta")).expect("parse");
+    meta.sessions = Some(vec![
+        crate::peers::SessionGrant { name: "open".to_string(), level: "write".to_string() },
+        crate::peers::SessionGrant { name: "narrow".to_string(), level: "read".to_string() },
+        crate::peers::SessionGrant { name: "private".to_string(), level: "write".to_string() },
+    ]);
+    std::fs::write(&meta_path, serde_json::to_string(&meta).expect("json")).expect("write");
+
+    let router = federation_router(host.clone());
+    let body = serde_json::json!({ "text": "hello from the peer" }).to_string();
+    let post = |path: &str, body: String, guest: &AppState| {
+        let signed = signed_post(guest, path, &body);
+        signed
+    };
+
+    // 1. Granted write: accepted.
+    let (status, reply) = call(&router, post("/federation/sessions/open/prompt", body.clone(), &guest)).await;
+    assert_eq!(status, StatusCode::OK, "a session granted write must accept: {reply}");
+
+    // 2 and 3. The three refusals must be one answer.
+    let mut refusals = Vec::new();
+    for path in [
+        "/federation/sessions/narrow/prompt",   // shared, but narrowed to read
+        "/federation/sessions/private/prompt",  // exists, not shared
+        "/federation/sessions/absent/prompt",   // does not exist
+    ] {
+        let (status, reply) = call(&router, post(path, body.clone(), &guest)).await;
+        refusals.push((path, status, reply));
+    }
+
+    let first = &refusals[0];
+    for (path, status, reply) in &refusals {
+        assert_eq!(
+            *status, first.1,
+            "{path} answered {status} while {} answered {}: a difference turns this route into an \
+             oracle over the owner's session names ({reply})",
+            first.0, first.1
+        );
+        assert_eq!(
+            reply, &first.2,
+            "{path} and {} must be byte-identical refusals, or the body distinguishes them",
+            first.0
+        );
+    }
+    assert_eq!(
+        first.1,
+        StatusCode::NOT_FOUND,
+        "the unified refusal is 404: «nothing for you here», with no way to tell which reason"
+    );
 }
