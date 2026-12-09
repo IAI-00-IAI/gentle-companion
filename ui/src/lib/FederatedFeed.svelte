@@ -29,8 +29,16 @@
     sessionId,
     /** What the person calls this session; the id is shown beneath it. */
     name,
-    peer
-  }: { fingerprint: string; sessionId: string; name: string; peer: string } = $props();
+    peer,
+    /**
+     * Whether this console may write here, which is the session's effective level being `write`.
+     *
+     * The level decides whether a prompt can be sent, not what can be read: the feed is the same
+     * either way. So the composer exists only when this is true, and its absence is not a missing
+     * feature -- it is the grant saying `read`.
+     */
+    canWrite = false
+  }: { fingerprint: string; sessionId: string; name: string; peer: string; canWrite?: boolean } = $props();
 
   const PAGE = 50;
 
@@ -43,6 +51,56 @@
    * them offers the reader something to do.
    */
   let failure = $state<{ kind: 'denied' | 'no-endpoint' | 'unreachable' | 'bad-request' | 'other'; text: string } | null>(null);
+
+  /** The prompt being written, and the three states a send can be in. */
+  let draft = $state('');
+  let sending = $state(false);
+  let sent = $state(false);
+  let sendFailure = $state<{ kind: 'denied' | 'no-endpoint' | 'unreachable' | 'bad-request' | 'other'; text: string } | null>(null);
+
+  /**
+   * Send a prompt to the other machine.
+   *
+   * The body is `{ text }` and nothing else: the destination is in the path, and a second name in
+   * the body would be a second claim about where this goes. The origin prefix is written by the
+   * daemon that RECEIVES, so it is neither built nor seen here.
+   */
+  async function send(): Promise<void> {
+    const text = draft.trim();
+    if (text === '' || sending) return;
+    sending = true;
+    sent = false;
+    sendFailure = null;
+    try {
+      await companion.request<{ sent: boolean }>(
+        '/api/federation/peers/' + encodeURIComponent(fingerprint) +
+          '/sessions/' + encodeURIComponent(sessionId) + '/prompt',
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ text })
+        }
+      );
+      draft = '';
+      sent = true;
+      // The feed is reloaded because what was just written is now part of it, and showing a
+      // confirmation without the line would make the reader reload to see their own message.
+      await load();
+    } catch (cause) {
+      const status = cause instanceof ApiError ? cause.status : 0;
+      const message = cause instanceof Error ? cause.message : String(cause);
+      // Same classification as the feed, and for the same reason: the number decides the words,
+      // and the words decide whether the reader has anything to do.
+      sendFailure =
+        status === 404 ? { kind: 'denied', text: message }
+        : status === 503 ? { kind: 'no-endpoint', text: message }
+        : status === 400 ? { kind: 'bad-request', text: message }
+        : status === 502 ? { kind: 'unreachable', text: message }
+        : { kind: 'other', text: message };
+    } finally {
+      sending = false;
+    }
+  }
 
   async function load(): Promise<void> {
     loading = true;
@@ -161,6 +219,42 @@
       {/each}
     </ol>
   {/if}
+
+  {#if canWrite}
+    <form
+      class="composer"
+      onsubmit={(event) => {
+        event.preventDefault();
+        void send();
+      }}
+    >
+      <label class="sr-only" for="federated-prompt-{sessionId}">{t('sessions.federated.write.label', { peer })}</label>
+      <textarea
+        id="federated-prompt-{sessionId}"
+        class="textarea mono"
+        rows="2"
+        bind:value={draft}
+        placeholder={t('sessions.federated.write.placeholder')}
+        disabled={sending}
+      ></textarea>
+      <div class="row">
+        <button type="submit" class="btn btn-primary" disabled={sending || draft.trim() === ''}>
+          {sending ? t('sessions.federated.write.sending') : t('sessions.federated.write.action')}
+        </button>
+      </div>
+      {#if sent}
+        <!-- Said plainly: "sent" here means it reached the other machine's session, and the origin
+             prefix on that line is written there, not here. -->
+        <p class="hint" role="status">{t('sessions.federated.write.sent', { peer })}</p>
+      {/if}
+      {#if sendFailure !== null}
+        <div class="blocked" role={sendFailure.kind === 'no-endpoint' ? 'status' : 'alert'}>
+          <strong>{t(FAILURE_KEY[sendFailure.kind])}</strong>
+          <code class="mono backend">{sendFailure.text}</code>
+        </div>
+      {/if}
+    </form>
+  {/if}
 </section>
 
 <style>
@@ -239,6 +333,17 @@
     display: block;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
+  }
+
+  .composer {
+    display: grid;
+    gap: 8px;
+    margin-top: 6px;
+  }
+
+  .composer .textarea {
+    width: 100%;
+    resize: vertical;
   }
 
   .badge.failed {
