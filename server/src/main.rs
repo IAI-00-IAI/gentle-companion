@@ -1103,6 +1103,13 @@ const FEDERATION_ROUTES: &[FederationRoute] = &[
         method: axum::routing::MethodFilter::POST,
         access: peers::Access::Write,
     },
+    // Removing a session on this machine, at a peer's request. `Write`, and the handler intersects
+    // per session like the other two.
+    FederationRoute {
+        path: "/federation/sessions/{name}",
+        method: axum::routing::MethodFilter::DELETE,
+        access: peers::Access::Write,
+    },
     // The feed: what happened in a session this peer may read. `Read`, and the handler intersects
     // per session exactly as the prompt route does -- a 403 here would be the same oracle by
     // another door.
@@ -1136,6 +1143,7 @@ fn federation_handler(method: axum::routing::MethodFilter, path: &str) -> axum::
         "/federation/sessions" => axum::routing::on(method, federation_sessions),
         // A path with a segment: axum's `{name}` syntax in the route, extracted in the handler.
         "/federation/sessions/{name}/prompt" => axum::routing::on(method, federation_session_prompt),
+        "/federation/sessions/{name}" => axum::routing::on(method, federation_session_delete),
         "/federation/sessions/{name}/activity" => axum::routing::on(method, federation_session_activity),
         #[cfg(test)]
         "/federation/write-probe" => axum::routing::on(method, federation_write_probe),
@@ -1928,6 +1936,61 @@ async fn federation_session_activity(
     .into_response()
 }
 
+/// **A peer removes a session on this machine.**
+///
+/// Same two gates as the other two session routes: the guard refused a peer without `write`, and this
+/// intersects per session (S4). Same single `404` as well -- a `403` for «exists but not yours» would
+/// be the oracle the other routes refuse to be, and a peer must not learn which sessions exist by
+/// asking to delete them.
+///
+/// The local rule still applies after the intersection: **only a disconnected session can be
+/// removed.** An active one answers `409` and says so, because that refusal describes this machine's
+/// state and not the caller's permission -- telling them «not yours» would be a lie.
+async fn federation_session_delete(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    caller: FederationCaller,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    let registry = match peers::list_peers(&state.data_dir.join("peers")) {
+        Ok(peers) => peers,
+        Err(error) => return peer_registry_unreadable(&error),
+    };
+    let Some(record) = registry.into_iter().find(|peer| peer.fingerprint == caller.fingerprint) else {
+        return (
+            axum::http::StatusCode::CONFLICT,
+            axum::Json(serde_json::json!({
+                "error": "the peer record disappeared between the guard and this handler"
+            })),
+        )
+            .into_response();
+    };
+
+    let sessions = state.sessions.read().await;
+    let shared = |session: &Session| {
+        session.snapshot.get("remoteEnabled").and_then(serde_json::Value::as_bool) == Some(true)
+    };
+    let granted = match record.meta.sessions.as_ref() {
+        None => true,
+        Some(grants) => grants.iter().any(|grant| grant.id == name),
+    };
+    let effective = effective_session_level(&caller.level, grant_level(&record.meta.sessions, &name));
+    let permitted = valid_session_id(&name)
+        && granted
+        && peers::permits(effective, peers::Access::Write)
+        && sessions.get(&name).is_some_and(shared);
+    drop(sessions);
+    if !permitted {
+        return federation_session_refused();
+    }
+
+    match delete_session(&state, &name, false).await {
+        Ok(status) => status.into_response(),
+        Err((status, message)) => (status, message).into_response(),
+    }
+}
+
 /// The level a peer's grant sets for one session, or `None` when the peer is not narrowed.
 fn grant_level<'a>(grants: &'a Option<Vec<peers::SessionGrant>>, name: &str) -> Option<&'a str> {
     grants
@@ -2203,9 +2266,17 @@ async fn api_federation_add_peer(
 /// and never remove leaves a peer trusted until someone edits the data directory by hand.
 async fn api_federation_remove_peer(
     axum::extract::State(state): axum::extract::State<AppState>,
-    axum::extract::Path(fingerprint): axum::extract::Path<String>,
+    axum::extract::Path(tail): axum::extract::Path<String>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
+
+    // **The same catch-all carries two removals, and the suffix decides which.** A tail with
+    // `/sessions/` is the bridged operation -- removing a session on the peer; a bare fingerprint is
+    // a peer leaving this registry. Same matcher reason as `accept-key`.
+    if let Some((peer_fingerprint, session)) = tail.split_once("/sessions/") {
+        return bridged_session_delete(state, peer_fingerprint, session).await;
+    }
+    let fingerprint = tail;
 
     // Refused by shape before any path is built. The segment is what a traversal spelling
     // would arrive as, and a fingerprint is the only thing this route may name.
@@ -3340,6 +3411,75 @@ async fn api_federated_peer_activity(
     }
 }
 
+/// **The console's third bridged operation: remove a session on the peer.**
+///
+/// **It does not check the local level, and that is the correction this wiring forced.** This
+/// daemon's registry records what *we* allow that peer to do to us -- the opposite direction from
+/// what the peer must allow us. Gating here would compare the wrong two things and would refuse
+/// operations the peer would have allowed. Like `--allow` on the tunnel, a check in the wrong place
+/// is theatre with the appearance of security.
+///
+/// So the call is made and the peer's answer travels back unchanged: `404` for its four conditions
+/// (indistinguishable on purpose) and `409` for a session that is still live, which is the peer's
+/// own state and not a judgement about the caller.
+async fn bridged_session_delete(state: AppState, fingerprint: &str, session: &str) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    if !is_fingerprint(fingerprint) || !valid_session_id(session) {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "a fingerprint is 64 lowercase hex; a session id is alphanumeric" })),
+        )
+            .into_response();
+    }
+
+    let registry = match peers::list_peers(&state.data_dir.join("peers")) {
+        Ok(peers) => peers,
+        Err(error) => return peer_registry_unreadable(&error),
+    };
+    let Some(peer) = registry.into_iter().find(|peer| peer.fingerprint == fingerprint) else {
+        return (
+            axum::http::StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({ "error": "no peer with that fingerprint is registered" })),
+        )
+            .into_response();
+    };
+    let (Some(endpoint), Some(identity)) = (peer.meta.endpoint.clone(), state.identity.clone()) else {
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(serde_json::json!({
+                "error": "no endpoint for this peer, so there is nowhere to send it"
+            })),
+        )
+            .into_response();
+    };
+
+    let session_owned = session.to_string();
+    let answer = tokio::task::spawn_blocking(move || {
+        federation_client::sessions_delete(&endpoint, &identity, &session_owned, FEDERATION_PROBE_TIMEOUT)
+    })
+    .await;
+
+    match answer {
+        Ok(Ok(())) => axum::http::StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(federation_client::CallFailure::Refused(status))) => (
+            axum::http::StatusCode::from_u16(status).unwrap_or(axum::http::StatusCode::BAD_GATEWAY),
+            axum::Json(serde_json::json!({ "error": "the peer refused the request" })),
+        )
+            .into_response(),
+        Ok(Err(error)) => (
+            axum::http::StatusCode::BAD_GATEWAY,
+            axum::Json(serde_json::json!({ "error": format!("{error:?}") })),
+        )
+            .into_response(),
+        Err(_) => (
+            axum::http::StatusCode::BAD_GATEWAY,
+            axum::Json(serde_json::json!({ "error": "the probe task did not finish" })),
+        )
+            .into_response(),
+    }
+}
+
 /// **`POST /api/federation/peers/{fp}/sessions/{id}/prompt` — the console's write proxy.**
 ///
 /// The mirror of [`api_federated_peer_activity`], and for the same reason: the federated prompt route
@@ -3445,6 +3585,54 @@ async fn api_federated_peer_prompt(
             .into_response(),
     }
 }
+
+/// **Every operation the console may perform on a peer's session, in one table.**
+///
+/// This is the bridge: a federated session is operated the way a local one is, and each row says what
+/// that costs. **Adding a fourth operation means adding a row, not a route** -- the dispatch reads
+/// this list, so a route cannot exist without an entry and an access decision.
+///
+/// A row that cannot be bridged is **absent with its reason**, not silently missing:
+///
+/// - **attachments** (`files`, `bridge/file`): the file lives on the peer's disk, so it is a transfer
+///   between daemons with its own limits, types and quarantine. Its own unit.
+/// - **`bridge/endpoint` (open/renew/revoke)**: it opens a channel to *this* machine's agent. For a
+///   federated session the agent is on the peer, so opening it here would reach the wrong one, or
+///   none. Out by definition, not by caution.
+/// - **`steer`, `ask_answer`, `ask_cancel`**: `write` covers them, but each is a verb with its own
+///   semantics (one interrupts, one answers a question with a shape). They get rows when the bridge
+///   is proven, not before.
+struct BridgedOperation {
+    /// What follows `.../sessions/{id}` in the console URL. Empty is the session itself.
+    suffix: &'static str,
+    /// The federated route the peer must expose, with `{name}` standing for the session.
+    federated: &'static str,
+    method: axum::routing::MethodFilter,
+    /// What the **effective** session level must permit (S4), not the peer's global level.
+    access: peers::Access,
+}
+
+const BRIDGED_OPERATIONS: &[BridgedOperation] = &[
+    BridgedOperation {
+        suffix: "activity",
+        federated: "/federation/sessions/{name}/activity",
+        method: axum::routing::MethodFilter::GET,
+        access: peers::Access::Read,
+    },
+    BridgedOperation {
+        suffix: "prompt",
+        federated: "/federation/sessions/{name}/prompt",
+        method: axum::routing::MethodFilter::POST,
+        access: peers::Access::Write,
+    },
+    BridgedOperation {
+        // The session itself: removing it on the peer. `write`, because it changes that machine.
+        suffix: "",
+        federated: "/federation/sessions/{name}",
+        method: axum::routing::MethodFilter::DELETE,
+        access: peers::Access::Write,
+    },
+];
 
 /// Reload the tunnel's `--allow` list after the peer registry changed, and say what happened.
 ///

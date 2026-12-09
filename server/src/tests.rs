@@ -2576,7 +2576,13 @@ fn the_route_list_is_the_only_place_a_route_is_declared() {
     );
     assert_eq!(
         writes,
-        vec!["/federation/sessions/{name}/prompt", WRITE_PROBE],
+        vec![
+            "/federation/sessions/{name}/prompt",
+            // Removing a session on this machine, at a peer's request: `Write`, and it intersects
+            // per session like the other two.
+            "/federation/sessions/{name}",
+            WRITE_PROBE,
+        ],
         "a product write route exists now, and it was added here deliberately: typing text into \
          another machine's session changes that machine's state at the peer's request. It needs \
          `Write`, and the handler intersects once more per session so a peer narrowed to `read` \
@@ -6786,4 +6792,49 @@ async fn a_forged_write_confirmation_is_not_a_write() {
         StatusCode::BAD_GATEWAY,
         "an answer under another identity is «not a federation answer», not a success: {body}"
     );
+}
+
+/// **Every bridged operation names a federated route that exists, with the same method and access.**
+///
+/// The table is the bridge: adding an operation means adding a row, and the dispatch reads the list.
+/// But a row can be wrong in a way no test of the dispatch would catch — pointing at a path the
+/// federated surface does not expose, or claiming an `Access` the route does not require — and the
+/// failure would be a `404` or a silent escalation at runtime.
+///
+/// So the table is checked against `FEDERATION_ROUTES` itself. **This is what keeps the two lists
+/// from drifting**, and it is why a fourth operation cannot be added with a typo and shipped.
+#[test]
+fn every_bridged_operation_names_a_declared_federated_route() {
+    use crate::peers::Access;
+
+    for operation in crate::BRIDGED_OPERATIONS {
+        let declared = crate::FEDERATION_ROUTES
+            .iter()
+            .find(|route| route.path == operation.federated)
+            .unwrap_or_else(|| {
+                panic!(
+                    "bridged operation {:?} names {:?}, which the federation surface does not expose",
+                    operation.suffix, operation.federated
+                )
+            });
+        assert_eq!(
+            declared.method, operation.method,
+            "{:?}: the bridge says {:?} and the federated route answers {:?}",
+            operation.suffix, operation.method, declared.method
+        );
+        assert_eq!(
+            declared.access, operation.access,
+            "{:?}: the bridge assumes {:?} and the route requires {:?} -- one of the two is wrong",
+            operation.suffix, operation.access, declared.access
+        );
+    }
+    // And the three rows are the three approved, so a silent addition is visible here too.
+    let suffixes: Vec<&str> = crate::BRIDGED_OPERATIONS.iter().map(|op| op.suffix).collect();
+    assert_eq!(
+        suffixes,
+        vec!["activity", "prompt", ""],
+        "the approved table is feed, prompt and remove: {:?}",
+        suffixes
+    );
+    let _ = Access::Write; // the access comparison above is the assertion that matters
 }
