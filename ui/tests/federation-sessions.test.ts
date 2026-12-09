@@ -1,94 +1,121 @@
-// The three ways a peer answers about its sessions, and the words for them.
+// Reading the console route's answer about federated sessions.
 // Run: node --test --experimental-strip-types --no-warnings ui/tests/federation-sessions.test.ts
 //
-// ORQ's rule for this feature: a peer that did not answer, a peer that answered something that is
-// not federation, and a peer that answered with an empty list look identical on screen, and only
-// the third is a statement about sessions. These tests pin that they never collapse.
+// The producer classifies. This file only reads what the route said, and refuses to invent an
+// outcome the route did not report. That refusal is the whole of it: the day a client derives its
+// own classification, two clients disagree about the same peer and neither can be trusted.
 //
-// The shapes below come from the federation route as it exists (`{ "narrowed": …, "sessions": [
-// { "name", "level" } ] }`), not from an invention: a fixture built to please this file would
-// prove only that this file agrees with itself.
+// The shapes below are the route's (`{ fingerprint, outcome, sessions? }`), not invented here.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   isAboutSessions,
-  isFederationReply,
   outcomeKey,
-  readPeerSessions,
+  readPeerReport,
+  readSessions,
   sessionLevelKey
 } from '../src/lib/federation-sessions.ts';
 
-const reply = { narrowed: false, sessions: [{ name: 'alpha', level: 'write' }, { name: 'beta', level: 'read' }] };
+const fingerprint = 'e0e77a50'.repeat(8);
 
 test('a federation reply is read with the levels its daemon computed', () => {
-  const read = readPeerSessions(reply);
-  assert.equal(read.outcome, 'ok');
-  assert.deepEqual(read.sessions, [
+  const report = readPeerReport({
+    fingerprint,
+    outcome: 'ok',
+    sessions: [
+      { name: 'alpha', level: 'write' },
+      { name: 'beta', level: 'read' }
+    ]
+  });
+  assert.equal(report?.outcome, 'ok');
+  assert.deepEqual(report?.sessions, [
     { name: 'alpha', level: 'write' },
     { name: 'beta', level: 'read' }
   ]);
 });
 
-test('nothing came back means the connection failed, and says nothing about sessions', () => {
-  const read = readPeerSessions(null, 'timeout after 3s');
-  assert.equal(read.outcome, 'unreachable');
-  assert.deepEqual(read.sessions, []);
-  assert.equal(read.detail, 'timeout after 3s');
-  assert.equal(isAboutSessions(read.outcome), false, 'this is not a statement about sessions');
+test('the client never derives the outcome: it takes the route\'s word', () => {
+  // An `unreachable` that arrives with a list must NOT become `ok` because a list was seen. The
+  // producer said nothing came back; the list is not evidence the client may weigh.
+  const report = readPeerReport({ fingerprint, outcome: 'unreachable', sessions: [{ name: 'x', level: 'read' }] });
+  assert.equal(report?.outcome, 'unreachable');
+  assert.deepEqual(report?.sessions, [], 'sessions are read only when the producer said there are some');
+  assert.equal(isAboutSessions(report!.outcome), false);
 });
 
-test('a portal page is not an empty list: it is not federation at all', () => {
-  // The case the panel already learned: a 200 with HTML and a 200 with no sessions are different
-  // answers, and only one of them is about sessions.
-  const html = '<!doctype html><html><body>Please sign in</body></html>';
-  const read = readPeerSessions(html);
-  assert.equal(read.outcome, 'not-federation');
-  assert.equal(isAboutSessions(read.outcome), false);
+test('nothing came back is about the connection, not about sessions', () => {
+  const report = readPeerReport({ fingerprint, outcome: 'unreachable' });
+  assert.equal(report?.outcome, 'unreachable');
+  assert.equal(isAboutSessions(report!.outcome), false);
 });
 
-test('a JSON object without `sessions` is not federation', () => {
-  // Something answered in JSON, but not this route: a proxy's error, another API.
-  const read = readPeerSessions({ error: 'not found' });
-  assert.equal(read.outcome, 'not-federation');
-});
-
-test('an array is not a federation reply', () => {
-  assert.equal(isFederationReply([{ name: 'a', level: 'read' }]), false);
+test('an answer that was not federation is about identity, not about sessions', () => {
+  const report = readPeerReport({ fingerprint, outcome: 'not-federation' });
+  assert.equal(report?.outcome, 'not-federation');
+  assert.equal(isAboutSessions(report!.outcome), false);
 });
 
 test('an empty list IS a statement about sessions, and the only one of the three', () => {
-  const read = readPeerSessions({ narrowed: true, sessions: [] });
-  assert.equal(read.outcome, 'ok');
-  assert.deepEqual(read.sessions, []);
-  assert.equal(isAboutSessions(read.outcome), true, 'reached, is who it says, shares nothing');
+  const report = readPeerReport({ fingerprint, outcome: 'ok', sessions: [] });
+  assert.equal(report?.outcome, 'ok');
+  assert.deepEqual(report?.sessions, []);
+  assert.equal(isAboutSessions(report!.outcome), true);
 });
 
-test('a malformed entry is dropped, never rendered with a guessed level', () => {
-  // An unknown level shown as "Read" would understate what the peer may do on its own machine.
-  const read = readPeerSessions({
-    sessions: [
-      { name: 'good', level: 'read' },
-      { name: '', level: 'write' },
-      { name: 'no-level' },
-      { level: 'write' },
-      null,
-      'nonsense'
-    ]
-  });
-  assert.equal(read.outcome, 'ok');
-  assert.deepEqual(read.sessions, [{ name: 'good', level: 'read' }]);
+test('an outcome this build does not know stays unknown, never folded into a known one', () => {
+  // A newer daemon may report a fourth state. Guessing it would put a phrase about sessions on an
+  // answer that said nothing about them.
+  const report = readPeerReport({ fingerprint, outcome: 'rate-limited' });
+  assert.equal(report?.outcome, 'unknown');
+  assert.equal(isAboutSessions(report!.outcome), false);
 });
 
-test('the three outcomes have three different sentences', () => {
-  const keys = new Set([outcomeKey('ok'), outcomeKey('unreachable'), outcomeKey('not-federation')]);
-  assert.equal(keys.size, 3, 'one sentence each, or the reader cannot tell them apart');
+test('a report with no outcome at all is unknown, not an empty registry', () => {
+  const report = readPeerReport({ fingerprint });
+  assert.equal(report?.outcome, 'unknown');
+  assert.equal(isAboutSessions(report!.outcome), false);
+});
+
+test('an entry with no fingerprint is dropped: nothing to attribute the answer to', () => {
+  assert.equal(readPeerReport({ outcome: 'ok', sessions: [] }), null);
+  assert.equal(readPeerReport({ fingerprint: '', outcome: 'ok' }), null);
+  assert.equal(readPeerReport(null), null);
+  assert.equal(readPeerReport('nonsense'), null);
+});
+
+test('a malformed session entry is dropped, never rendered with a guessed level', () => {
+  // An unknown level shown as "Read" would understate what the peer may do on its own machine, and
+  // understating someone else's permission is the dangerous direction.
+  const sessions = readSessions([
+    { name: 'good', level: 'read' },
+    { name: '', level: 'write' },
+    { name: 'no-level' },
+    { level: 'write' },
+    null,
+    'nonsense'
+  ]);
+  assert.deepEqual(sessions, [{ name: 'good', level: 'read' }]);
+});
+
+test('sessions that are not an array are no sessions, not a crash', () => {
+  assert.deepEqual(readSessions(null), []);
+  assert.deepEqual(readSessions({ name: 'x', level: 'read' }), []);
+  assert.deepEqual(readSessions(undefined), []);
+});
+
+test('the four outcomes have four different sentences', () => {
+  const keys = new Set([
+    outcomeKey('ok'),
+    outcomeKey('unreachable'),
+    outcomeKey('not-federation'),
+    outcomeKey('unknown')
+  ]);
+  assert.equal(keys.size, 4, 'one sentence each, or the reader cannot tell them apart');
   assert.equal(outcomeKey('ok'), 'federation.sessions.empty');
 });
 
 test('write on another machine gets its own words, not a reused "Write"', () => {
-  // `write` here runs something on someone else's computer. The key must differ from the peer
-  // level's, because that one describes access to MY daemon.
   assert.equal(sessionLevelKey('write'), 'federation.session.level.write');
   assert.notEqual(sessionLevelKey('write'), 'federation.level.write');
   assert.equal(sessionLevelKey('read'), 'federation.session.level.read');
