@@ -11,8 +11,22 @@
 // chosen here: a field named differently would read as `undefined` and the screen would quietly
 // show the wrong thing.
 
-/** What the route said happened, as the route spells it. */
-export type PeerSessionsState = 'answered' | 'not-federation' | 'unreachable' | 'unknown';
+/**
+ * Whether MY call to that peer worked, as the aggregate route spells it.
+ *
+ * Called `fetch` and not `state` since `ae4af1e`, because `/api/federation/peers` already has a
+ * `state` and they are different measurements: that one is the peer's health from a probe ladder
+ * that may be ten minutes old, this one is whether this call just succeeded. One name for both
+ * made a screen compare them.
+ */
+export type PeerSessionsFetch = 'answered' | 'not-federation' | 'unreachable' | 'unknown';
+
+/**
+ * Kept as an alias so the many call sites do not have to be renamed at once.
+ *
+ * @deprecated read `PeerSessionsFetch`: the field it describes is `fetch` now.
+ */
+export type PeerSessionsState = PeerSessionsFetch;
 
 /** One peer's row from `GET /api/federation/sessions`. */
 export interface FederatedPeerRow {
@@ -20,7 +34,12 @@ export interface FederatedPeerRow {
   label: string;
   /** The peer's level **here**, on this daemon. Not what it grants us. */
   level: string | null;
-  state: PeerSessionsState;
+  /**
+   * Whether this console's call to the peer worked. Absent in the payload means `unknown`, never
+   * `answered`: a missing field is not one of the three states, it is "I cannot tell whether this
+   * call was made" -- the `null` vs `[]` lesson on a third surface.
+   */
+  fetch: PeerSessionsState;
   /** The daemon's sentence when it gave one. Never invented. */
   reason: string | null;
   /**
@@ -79,9 +98,12 @@ export function readFederatedPeer(entry: unknown): FederatedPeerRow | null {
   const fingerprint = record.fingerprint;
   if (typeof fingerprint !== 'string' || fingerprint === '') return null;
 
-  const rawState = record.state;
+  // `fetch` since `ae4af1e`. An absent field falls to `unknown`, which is not any of the three
+  // states: it says "I cannot tell whether this call was made", and treating it as `answered` or
+  // `unreachable` would both be claims the payload did not make.
+  const rawFetch = record.fetch;
   const state: PeerSessionsState =
-    typeof rawState === 'string' && KNOWN_STATES.includes(rawState) ? (rawState as PeerSessionsState) : 'unknown';
+    typeof rawFetch === 'string' && KNOWN_STATES.includes(rawFetch) ? (rawFetch as PeerSessionsState) : 'unknown';
 
   // Sessions are read only when the producer said it answered. A payload that carried a list next
   // to "did not answer" must not win: the producer said nothing came back, and a spare field is
@@ -93,7 +115,7 @@ export function readFederatedPeer(entry: unknown): FederatedPeerRow | null {
     fingerprint,
     label: typeof record.label === 'string' ? record.label : '',
     level: typeof record.level === 'string' ? record.level : null,
-    state,
+    fetch: state,
     reason: typeof record.reason === 'string' ? record.reason : null,
     sessions,
     narrowed

@@ -33,27 +33,27 @@ test('an answered peer is read with the levels its daemon computed', () => {
     fingerprint,
     label: 'ricardoHP',
     level: 'write',
-    state: 'answered',
+    fetch: 'answered',
     narrowed: true,
     sessions: [
       { id: 's-work', level: 'read' },
       { id: 's-otra', level: 'write' }
     ]
   });
-  assert.equal(row?.state, 'answered');
+  assert.equal(row?.fetch, 'answered');
   assert.equal(row?.narrowed, true);
   assert.deepEqual(row?.sessions, [
     { id: 's-work', level: 'read' },
     { id: 's-otra', level: 'write' }
   ]);
-  assert.equal(isAboutSessions(row!.state), true);
+  assert.equal(isAboutSessions(row!.fetch), true);
 });
 
 test('answered with an empty list is the ONLY "shares nothing" there is', () => {
-  const row = readFederatedPeer({ fingerprint, state: 'answered', narrowed: true, sessions: [] });
-  assert.equal(row?.state, 'answered');
+  const row = readFederatedPeer({ fingerprint, fetch: 'answered', narrowed: true, sessions: [] });
+  assert.equal(row?.fetch, 'answered');
   assert.deepEqual(row?.sessions, []);
-  assert.equal(isAboutSessions(row!.state), true);
+  assert.equal(isAboutSessions(row!.fetch), true);
 });
 
 test('not-federation carries no session list, and must never read as "shares nothing"', () => {
@@ -61,20 +61,20 @@ test('not-federation carries no session list, and must never read as "shares not
   // its sessions -- and painting an empty list here says the opposite of what happened.
   const row = readFederatedPeer({
     fingerprint,
-    state: 'not-federation',
+    fetch: 'not-federation',
     reason: 'answered as X, expected Y',
     sessions: null
   });
-  assert.equal(row?.state, 'not-federation');
+  assert.equal(row?.fetch, 'not-federation');
   assert.equal(row?.sessions, null, 'null, not []');
   assert.equal(row?.reason, 'answered as X, expected Y');
-  assert.equal(isAboutSessions(row!.state), false);
+  assert.equal(isAboutSessions(row!.fetch), false);
 });
 
 test('unreachable carries no session list either', () => {
-  const row = readFederatedPeer({ fingerprint, state: 'unreachable', reason: 'NoConnection', sessions: null });
+  const row = readFederatedPeer({ fingerprint, fetch: 'unreachable', reason: 'NoConnection', sessions: null });
   assert.equal(row?.sessions, null);
-  assert.equal(isAboutSessions(row!.state), false);
+  assert.equal(isAboutSessions(row!.fetch), false);
 });
 
 test('the client never derives the state: a list beside "unreachable" does not win', () => {
@@ -82,22 +82,22 @@ test('the client never derives the state: a list beside "unreachable" does not w
   // decides.
   const row = readFederatedPeer({
     fingerprint,
-    state: 'unreachable',
+    fetch: 'unreachable',
     sessions: [{ id: 's-work', level: 'read' }]
   });
-  assert.equal(row?.state, 'unreachable');
+  assert.equal(row?.fetch, 'unreachable');
   assert.equal(row?.sessions, null, 'sessions are read only when the producer said it answered');
 });
 
 test('a state this build does not know stays unknown, never folded into a known one', () => {
-  const row = readFederatedPeer({ fingerprint, state: 'rate-limited', sessions: [] });
-  assert.equal(row?.state, 'unknown');
-  assert.equal(isAboutSessions(row!.state), false);
+  const row = readFederatedPeer({ fingerprint, fetch: 'rate-limited', sessions: [] });
+  assert.equal(row?.fetch, 'unknown');
+  assert.equal(isAboutSessions(row!.fetch), false);
 });
 
 test('a row with no fingerprint is dropped: nothing to attribute the answer to', () => {
-  assert.equal(readFederatedPeer({ state: 'answered' }), null);
-  assert.equal(readFederatedPeer({ fingerprint: '', state: 'answered' }), null);
+  assert.equal(readFederatedPeer({ fetch: 'answered' }), null);
+  assert.equal(readFederatedPeer({ fingerprint: '', fetch: 'answered' }), null);
   assert.equal(readFederatedPeer(null), null);
   assert.equal(readFederatedPeer('nonsense'), null);
 });
@@ -105,7 +105,7 @@ test('a row with no fingerprint is dropped: nothing to attribute the answer to',
 test('a malformed session entry is dropped, never shown with a guessed level', () => {
   const row = readFederatedPeer({
     fingerprint,
-    state: 'answered',
+    fetch: 'answered',
     narrowed: false,
     sessions: [{ id: 's-good', level: 'read' }, { id: '', level: 'write' }, { level: 'write' }, null, 'x']
   });
@@ -239,12 +239,12 @@ test('only an answered peer contributes sessions to the mixed list', () => {
   // The rule the list must not lose: `not-federation` and `unreachable` say nothing about
   // sessions. Listing an empty block under «shared» would turn «I never reached it» into «it
   // shares nothing», which is the inversion the whole feature exists to prevent.
-  const answered = readFederatedPeer({ fingerprint, state: 'answered', narrowed: false, sessions: [{ id: 's-1', level: 'read' }] });
-  const silent = readFederatedPeer({ fingerprint: 'a1b2', state: 'unreachable', sessions: null });
-  const portal = readFederatedPeer({ fingerprint: 'c3d4', state: 'not-federation', sessions: null });
+  const answered = readFederatedPeer({ fingerprint, fetch: 'answered', narrowed: false, sessions: [{ id: 's-1', level: 'read' }] });
+  const silent = readFederatedPeer({ fingerprint: 'a1b2', fetch: 'unreachable', sessions: null });
+  const portal = readFederatedPeer({ fingerprint: 'c3d4', fetch: 'not-federation', sessions: null });
 
   const contributes = (row: { state: string; sessions: unknown[] | null } | null) =>
-    row !== null && row.state === 'answered' && (row.sessions?.length ?? 0) > 0;
+    row !== null && row.fetch === 'answered' && (row.sessions?.length ?? 0) > 0;
 
   assert.equal(contributes(answered), true);
   assert.equal(contributes(silent), false, 'a peer that did not answer contributes nothing');
@@ -252,7 +252,24 @@ test('only an answered peer contributes sessions to the mixed list', () => {
 });
 
 test('an answered peer that shares nothing contributes no rows either', () => {
-  const empty = readFederatedPeer({ fingerprint, state: 'answered', narrowed: true, sessions: [] });
-  assert.equal(empty?.state, 'answered');
+  const empty = readFederatedPeer({ fingerprint, fetch: 'answered', narrowed: true, sessions: [] });
+  assert.equal(empty?.fetch, 'answered');
   assert.equal((empty?.sessions?.length ?? 0) > 0, false);
+});
+
+test('the aggregate says `fetch`, and an absent field is unknown -- never answered', () => {
+  // `ae4af1e` renamed `state` to `fetch` on this route only: `/api/federation/peers` keeps `state`
+  // because it is a different measurement (a probe ladder that may be minutes old, versus whether
+  // this call just succeeded). One name for both made a screen compare them.
+  //
+  // A missing `fetch` is not one of the three states: it is "I cannot tell whether this call was
+  // made". Reading it as `answered` would claim a conversation that may not have happened.
+  const renamed = readFederatedPeer({ fingerprint, fetch: 'answered', narrowed: false, sessions: [] });
+  assert.equal(renamed?.fetch, 'answered');
+
+  const missing = readFederatedPeer({ fingerprint, sessions: null });
+  assert.equal(missing?.fetch, 'unknown', 'absent is unknown, not answered');
+
+  const oldField = readFederatedPeer({ fingerprint, state: 'answered', sessions: [] });
+  assert.equal(oldField?.fetch, 'unknown', 'the old name is not read: it would hide the rename');
 });

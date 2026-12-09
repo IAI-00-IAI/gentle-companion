@@ -159,7 +159,7 @@
 
   /** A row's sessions, or `null` when the answer said nothing about sessions. */
   function sessionsOf(row: FederatedPeerRow): PeerSession[] | null {
-    return isAboutSessions(row.state) ? row.sessions : null;
+    return isAboutSessions(row.fetch) ? row.sessions : null;
   }
 
   function startEditing(row: PeerGrantRow): void {
@@ -279,13 +279,13 @@
     {:else}
       <ul class="peer-rows">
         {#each rows as row (row.fingerprint)}
-          <li class="peer-row" class:not-sessions={!isAboutSessions(row.state)}>
+          <li class="peer-row" class:not-sessions={!isAboutSessions(row.fetch)}>
             <div class="peer-head">
               <strong>{nameOf(row.fingerprint)}</strong>
               <!-- The state, worded by the key: three phrases that must not be read as one. -->
-              <span class="badge state" class:answered={isAboutSessions(row.state)}>{t(stateKey(row.state))}</span>
+              <span class="badge state" class:answered={isAboutSessions(row.fetch)}>{t(stateKey(row.fetch))}</span>
             </div>
-            {#if !isAboutSessions(row.state)}
+            {#if !isAboutSessions(row.fetch)}
               <!-- Said beside it, not instead of it: the reader needs to know this row is about
                    reaching the peer and not about what it shares. -->
               <p class="subtle separate">{t('federation.sessions.list.separate')}</p>
