@@ -176,3 +176,34 @@ export function sessionLevelKey(level: string | null): string {
 export function grantsBody(sessions: PeerSession[] | null): string {
   return JSON.stringify({ sessions });
 }
+
+/**
+ * The sessions this daemon shares, as candidates for a grant.
+ *
+ * `GET /api/sessions` already answers this, so no route was added for it: a second answer to one
+ * question is a second answer that goes stale.
+ *
+ * **`remoteEnabled` is «this session is shared with devices and peers», not «shared with THIS
+ * peer».** So this is a list of candidates, and picking one grants nothing: the grant is what
+ * grants, and the server intersects it when it reads. The hint beside the editor says that.
+ *
+ * The identifier is `id` and not `name`, and that was measured, not assumed: `valid_session_id`
+ * accepts only alphanumerics, `-` and `_`, and `GET …/activity` answers 200 for the uuid and 404
+ * for the readable name. A grant holding the name would name a session the daemon cannot find.
+ */
+export interface SharedSessionCandidate {
+  /** What a grant must carry: the map key, which is the session's `id`. */
+  id: string;
+  /** What a person reads. Never sent to the daemon, because it does not resolve. */
+  name: string | null;
+}
+
+export function readSharedCandidates(entry: unknown): SharedSessionCandidate | null {
+  if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return null;
+  const record = entry as Record<string, unknown>;
+  if (record.remoteEnabled !== true) return null;
+  const id = record.id;
+  if (typeof id !== 'string' || id === '') return null;
+  const name = typeof record.name === 'string' && record.name !== '' ? record.name : null;
+  return { id, name };
+}

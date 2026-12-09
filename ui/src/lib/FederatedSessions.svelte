@@ -20,6 +20,7 @@
     isAboutSessions,
     readFederatedPeer,
     readPeerGrant,
+    readSharedCandidates,
     sessionLevelKey,
     stateKey,
     type FederatedPeerRow,
@@ -42,6 +43,16 @@
   /** My grants, per peer: what they may reach on this machine. */
   let grants = $state<PeerGrantRow[]>([]);
   let grantsError = $state('');
+
+  /**
+   * The sessions this daemon shares, as candidates for a grant.
+   *
+   * From `GET /api/sessions`, which already answers it, so no route was added: a second answer to
+   * one question is one that goes stale. `remoteEnabled` means "shared with devices and peers",
+   * NOT "shared with this peer" -- so picking one grants nothing. The grant grants, and the
+   * server intersects it when it reads.
+   */
+  let candidates = $state<{ id: string; name: string | null }[]>([]);
 
   /** The panel's own narrowing editor, one peer at a time. */
   let editing = $state<string | null>(null);
@@ -66,6 +77,19 @@
     }
   }
 
+  async function loadCandidates(): Promise<void> {
+    try {
+      const answer = await companion.request<{ sessions: unknown[] }>('/api/sessions');
+      candidates = (answer.sessions ?? [])
+        .map(readSharedCandidates)
+        .filter((entry): entry is { id: string; name: string | null } => entry !== null);
+    } catch {
+      // Not an error of its own: without candidates the editor still works by name, which is the
+      // path that accepts a session that does not exist yet.
+      candidates = [];
+    }
+  }
+
   async function loadGrants(): Promise<void> {
     grantsError = '';
     try {
@@ -80,6 +104,7 @@
   $effect(() => {
     void ask();
     void loadGrants();
+    void loadCandidates();
   });
 
   function nameOf(fingerprint: string): string {
@@ -274,19 +299,26 @@
                 </fieldset>
 
                 {#if mode === 'only'}
-                  <!-- The sessions this daemon can actually share, offered by name. -->
+                  <p class="hint">{t('federation.sessions.grant.candidates')}</p>
+                  <!-- The sessions this daemon actually shares, offered by the id a grant must
+                       carry and labelled with the name a person reads. Picking one grants nothing:
+                       the grant grants, and the server intersects it. -->
                   <div class="picks">
-                    {#each [...new Set([...(row.sessions ?? []).map((s) => s.name)])] as name (name)}
-                      {@const chosen = (draft ?? []).find((session) => session.name === name)}
+                    {#each [...new Set([
+                      ...candidates.map((c) => c.id),
+                      ...(row.sessions ?? []).map((s) => s.name)
+                    ])] as id (id)}
+                      {@const chosen = (draft ?? []).find((session) => session.name === id)}
+                      {@const shown = candidates.find((c) => c.id === id)?.name ?? id}
                       <label class="option" class:on={Boolean(chosen)}>
-                        <input type="checkbox" checked={Boolean(chosen)} onchange={() => pick(name)} />
-                        <span class="mono">{name}</span>
+                        <input type="checkbox" checked={Boolean(chosen)} onchange={() => pick(id)} />
+                        <span class="candidate">{shown}{#if shown !== id}<span class="subtle mono id-tail">{id.slice(0, 8)}</span>{/if}</span>
                         {#if chosen}
                           <!-- `read` and `write` are the only two the daemon accepts; an
                                unrecognised value here would be a 400 the owner cannot act on. -->
                           <select
                             value={chosen.level === 'write' ? 'write' : 'read'}
-                            onchange={(event) => toggle(name, (event.currentTarget as HTMLSelectElement).value === 'write' ? 'write' : 'read')}
+                            onchange={(event) => toggle(id, (event.currentTarget as HTMLSelectElement).value === 'write' ? 'write' : 'read')}
                           >
                             <option value="read">{t('federation.session.level.read')}</option>
                             <option value="write">{t('federation.session.level.write', { peer: nameOf(row.fingerprint) })}</option>
@@ -393,6 +425,17 @@
 
   .session-name {
     overflow-wrap: anywhere;
+  }
+
+  .candidate {
+    display: flex;
+    gap: 6px;
+    align-items: baseline;
+    min-width: 0;
+  }
+
+  .id-tail {
+    font-size: 0.75rem;
   }
 
   .separate,

@@ -19,6 +19,7 @@ import {
   readFederatedPeer,
   readPeerGrant,
   readSessions,
+  readSharedCandidates,
   sessionLevelKey,
   stateKey
 } from '../src/lib/federation-sessions.ts';
@@ -178,4 +179,41 @@ test('sessions that are not an array are no sessions, not a crash', () => {
   assert.deepEqual(readSessions(null), []);
   assert.deepEqual(readSessions({ name: 'x', level: 'read' }), []);
   assert.deepEqual(readSessions(undefined), []);
+});
+
+// --- the candidates the editor offers ------------------------------------------------------
+//
+// The list comes from `GET /api/sessions`, which already answers it, so no route was added: a
+// second answer to one question is one that goes stale.
+//
+// **The identifier is `id`, not `name`, and that was measured.** `valid_session_id` accepts only
+// alphanumerics, `-` and `_`; `GET /api/sessions/<uuid>/activity` answers 200 and
+// `GET /api/sessions/ORQFed/activity` answers 404. A grant carrying the readable name would name
+// a session the daemon cannot find, and the whole narrowing would silently grant nothing.
+
+test('a shared session is a candidate by id, labelled with its name', () => {
+  const candidate = readSharedCandidates({ id: '01a25363-b25e-718a-924e-c06fc93d6e20', name: 'ORQFed', remoteEnabled: true });
+  assert.deepEqual(candidate, { id: '01a25363-b25e-718a-924e-c06fc93d6e20', name: 'ORQFed' });
+});
+
+test('a session that is not shared is not a candidate', () => {
+  assert.equal(readSharedCandidates({ id: 'x', name: 'y', remoteEnabled: false }), null);
+  // Absent is not `true`: a snapshot without the flag is not a shared session.
+  assert.equal(readSharedCandidates({ id: 'x', name: 'y' }), null);
+});
+
+test('a session with no id is not a candidate, however well named', () => {
+  // The name does not resolve, so an entry keyed by it could not be granted.
+  assert.equal(readSharedCandidates({ name: 'ORQFed', remoteEnabled: true }), null);
+  assert.equal(readSharedCandidates({ id: '', name: 'ORQFed', remoteEnabled: true }), null);
+});
+
+test('a session with no readable name is still a candidate, labelled by its id', () => {
+  assert.deepEqual(readSharedCandidates({ id: 'abc-123', remoteEnabled: true }), { id: 'abc-123', name: null });
+});
+
+test('nonsense is not a candidate', () => {
+  assert.equal(readSharedCandidates(null), null);
+  assert.equal(readSharedCandidates('x'), null);
+  assert.equal(readSharedCandidates([]), null);
 });
