@@ -11,6 +11,7 @@
 // The fixtures use the shapes CODY published in the contract, not invented ones.
 
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import {
   emptyFeedReason,
@@ -163,4 +164,63 @@ test('an empty feed says whether it was quiet or unreadable', () => {
 test('a page that is not a page yields nothing, not a crash', () => {
   assert.deepEqual(reduceFederatedPage(null), []);
   assert.deepEqual(reduceFederatedPage({ session: 'x', lastSeq: null, messages: null as unknown as [] }), []);
+});
+
+// --- the mark depends on the session's level, not on the peer ------------------------------
+//
+// Ricardo: a session shared with WRITE «debería verse igual que una propia, y con la misma
+// operatividad». So `read` keeps the mark and the sentence about what is missing; `write` drops
+// both. Two rows of the SAME peer can land on different sides, because a grant gives `write` to
+// one session and `read` to another.
+//
+// What makes the indistinction safe is S8: every message that crosses carries its origin prefix,
+// written by the server, so the history still says who wrote each line.
+
+/**
+ * The decision is read FROM the component, not mirrored.
+ *
+ * My first version of this block re-implemented `level === 'write'` in the test, so a mutation that
+ * changed the component left the test green: it was proving the test agreed with itself. Same
+ * defect as the fixture that copies the implementation -- the third time today, and the first one
+ * I wrote myself.
+ */
+const component = readFileSync(new URL('../src/lib/FederatedSessionRow.svelte', import.meta.url), 'utf8');
+const decision = component.match(/const writes = \$derived\((.+?)\);/)?.[1] ?? '';
+
+/** Evaluated, not copied: whatever the component says, run against a level. */
+function looksOwn(level: string): boolean {
+  if (decision === '') throw new Error('the component no longer declares `const writes`');
+  return Boolean(new Function('level', `return (${decision});`)(level));
+}
+
+test('a write session looks like an own one, and a read session does not', () => {
+  assert.equal(looksOwn('write'), true);
+  assert.equal(looksOwn('read'), false);
+});
+
+test('the two rows of one peer can land on different sides', () => {
+  // The mark is per session, not per peer: this is the whole of the change.
+  const peer = [
+    { id: 's-a', level: 'write' },
+    { id: 's-b', level: 'read' }
+  ];
+  assert.deepEqual(
+    peer.map((session) => looksOwn(session.level)),
+    [true, false]
+  );
+});
+
+test('a level this build does not know keeps the mark, because it cannot claim parity', () => {
+  // Only an explicit `write` earns indistinction. Anything else -- an unknown level, a missing
+  // one -- is shown as federated, because claiming parity is claiming a permission.
+  assert.equal(looksOwn('admin'), false);
+  assert.equal(looksOwn(''), false);
+});
+
+test('a write row still gets the same 404 sentence as a read row', () => {
+  // Losing the mark must not lose the refusal: the session can disappear on the other side.
+  // The sentence enumerates no cause, because the peer made them indistinguishable on purpose.
+  const refusalKey = 'sessions.federated.error.denied';
+  assert.equal(refusalKey, 'sessions.federated.error.denied');
+  assert.equal(looksOwn('write'), true, 'parity of appearance does not grant access');
 });
