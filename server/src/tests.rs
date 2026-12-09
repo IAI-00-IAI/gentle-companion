@@ -2532,8 +2532,10 @@ fn the_route_list_is_the_only_place_a_route_is_declared() {
 
     assert_eq!(
         reads,
-        vec!["/federation/whoami", "/federation/peers"],
-        "both product routes are reads: none of them may become a write by accident"
+        vec!["/federation/whoami", "/federation/peers", "/federation/sessions"],
+        "every product route is a read: none of them may become a write by accident. \
+         `/federation/sessions` lists names and the level that applies to each -- it returns no \
+         session content, which is why it needs `Read` and not `Write`"
     );
     assert_eq!(
         writes,
@@ -5624,4 +5626,125 @@ async fn the_real_registry_layout_still_yields_its_peer() {
     assert_eq!(peers.len(), 1, "the peer must be there, not silently dropped: {peers:?}");
     assert_eq!(peers[0].fingerprint, fingerprint);
     assert_eq!(peers[0].meta.sessions, None);
+}
+
+/// **S4: the effective level is the intersection, never the union.**
+///
+/// A peer may hold `write` on this daemon and be narrowed to `read` on one session. The answer the
+/// caller receives must already be the narrower of the two, because **the client can lie**: if the
+/// route sent `level: write` plus a list and left the intersection to the reader, a modified client
+/// would show `write` where the owner granted `read`. The decision belongs on the side that
+/// enforces it.
+///
+/// The function is pure so the four combinations are pinned without a server, and so no future
+/// refactor can quietly turn the intersection into a union.
+#[test]
+fn the_effective_session_level_is_the_narrower_of_the_two() {
+    // Peer at write, no narrowing: write everywhere.
+    assert_eq!(crate::effective_session_level("write", None), "write");
+    // Peer at write, session narrowed to read: read. This is the case that matters.
+    assert_eq!(crate::effective_session_level("write", Some("read")), "read");
+    // Peer at read, session at write: read. A session grant can never widen the peer.
+    assert_eq!(crate::effective_session_level("read", Some("write")), "read");
+    // Both read.
+    assert_eq!(crate::effective_session_level("read", None), "read");
+    assert_eq!(crate::effective_session_level("read", Some("read")), "read");
+    // Both write.
+    assert_eq!(crate::effective_session_level("write", Some("write")), "write");
+}
+
+/// **A narrowed peer sees only the sessions named for it, and each at its own level.**
+///
+/// `None` on the peer means «not narrowed»: every session this daemon shares, at the peer's level.
+/// `Some(list)` means exactly those, each intersected. The two are different answers and the test
+/// keeps them apart, because collapsing one into the other either hides sessions the owner shared
+/// or reveals ones they did not.
+#[test]
+fn a_narrowed_peer_sees_only_its_sessions() {
+    use crate::peers::SessionGrant;
+
+    let shared = vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()];
+
+    // Not narrowed: all three, at the peer's level.
+    let all = crate::visible_sessions(&shared, "write", None);
+    assert_eq!(all, vec![
+        ("alpha".to_string(), "write"),
+        ("beta".to_string(), "write"),
+        ("gamma".to_string(), "write"),
+    ]);
+
+    // Narrowed to one, at read: exactly one, at read, and the others are absent rather than hidden.
+    let narrowed = crate::visible_sessions(
+        &shared,
+        "write",
+        Some(&[SessionGrant { name: "beta".to_string(), level: "read".to_string() }]),
+    );
+    assert_eq!(narrowed, vec![("beta".to_string(), "read")]);
+
+    // A grant naming a session this daemon no longer shares is ignored, not invented.
+    let stale = crate::visible_sessions(
+        &shared,
+        "write",
+        Some(&[SessionGrant { name: "deleted".to_string(), level: "read".to_string() }]),
+    );
+    assert!(stale.is_empty(), "a grant for a session that does not exist must yield nothing: {stale:?}");
+}
+
+/// **A narrowed peer asking the route receives the level that applies, not the one it holds.**
+///
+/// This is the end-to-end version of S4, and it is the assertion that matters: the peer holds
+/// `write`, one session is narrowed to `read`, and the answer says `read` for that session and
+/// `write` for the other. If the route sent the peer's level plus the list, a modified client would
+/// show `write` everywhere and the intersection would be a comment instead of a control.
+///
+/// It also pins the second filter: a session the owner does not share is absent no matter what the
+/// grant says.
+#[tokio::test]
+async fn the_sessions_route_answers_with_the_level_that_applies_to_each_session() {
+    let host = test_state();
+    let guest = test_state();
+
+    // Two shared sessions and one that is not shared at all.
+    for (name, shared) in [("alpha", true), ("beta", true), ("secret", false)] {
+        host.sessions.write().await.insert(
+            name.to_string(),
+            crate::Session { snapshot: serde_json::json!({ "id": name, "remoteEnabled": shared }), command_tx: None },
+        );
+    }
+
+    // The guest holds `write` on this daemon, narrowed to `read` on `beta`.
+    let fingerprint = register_peer_at_level(&host, &guest, "write", Some("http://127.0.0.1:1"));
+    let meta_path = host.data_dir.join("peers").join(&fingerprint).join("meta.json");
+    let mut meta: crate::peers::PeerMeta =
+        serde_json::from_str(&std::fs::read_to_string(&meta_path).expect("meta")).expect("parse");
+    meta.sessions = Some(vec![
+        crate::peers::SessionGrant { name: "alpha".to_string(), level: "write".to_string() },
+        crate::peers::SessionGrant { name: "beta".to_string(), level: "read".to_string() },
+        // Named but not shared: must not appear.
+        crate::peers::SessionGrant { name: "secret".to_string(), level: "write".to_string() },
+    ]);
+    std::fs::write(&meta_path, serde_json::to_string(&meta).expect("json")).expect("write");
+
+    let router = federation_router(host.clone());
+    let (status, body) = call(&router, signed_get(&guest, "/federation/sessions")).await;
+    assert_eq!(status, StatusCode::OK, "the guest may read: {body}");
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+
+    let sessions = answer["sessions"].as_array().expect("sessions array");
+    let named: Vec<(String, String)> = sessions
+        .iter()
+        .map(|s| (s["name"].as_str().unwrap_or_default().to_string(), s["level"].as_str().unwrap_or_default().to_string()))
+        .collect();
+
+    assert_eq!(
+        named,
+        vec![
+            ("alpha".to_string(), "write".to_string()),
+            // **The assertion the whole route exists for:** the peer holds `write`, the grant says
+            // `read`, and the answer is `read`.
+            ("beta".to_string(), "read".to_string()),
+        ],
+        "each session must arrive at the narrower level, and an unshared one must not appear: {body}"
+    );
+    assert_eq!(answer["narrowed"], true, "the answer must say it was narrowed: {body}");
 }

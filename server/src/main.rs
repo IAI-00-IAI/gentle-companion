@@ -106,6 +106,58 @@ fn federation_addr() -> &'static str {
     FEDERATION_ADDR_CELL.get_or_init(|| listen_addr("PI_COMPANION_FEDERATION_ADDR", "127.0.0.1:43724"))
 }
 
+/// The level that actually applies to one session: **the narrower of the peer's and the grant's.**
+///
+/// S4, in one function. A peer may hold `write` on this daemon and be narrowed to `read` on a
+/// single session; the effective answer is `read`. The reverse can never happen -- a session grant
+/// whose level is wider than the peer's is reduced to the peer's, so a grant cannot be used to
+/// widen a peer by editing one file.
+///
+/// **Computed here, on the side that enforces it, and never left to the reader.** A client that
+/// receives `level: write` and a list can be modified to ignore the list; a client that receives
+/// the already-narrowed answer cannot show more than it was given.
+fn effective_session_level(peer_level: &str, grant_level: Option<&str>) -> &'static str {
+    let peer_write = peers::permits(peer_level, peers::Access::Write);
+    let grant_write = match grant_level {
+        None => true,
+        Some(level) => peers::permits(level, peers::Access::Write),
+    };
+    if peer_write && grant_write {
+        "write"
+    } else {
+        "read"
+    }
+}
+
+/// Which of the sessions this daemon shares are visible to one peer, and at what level.
+///
+/// `grants` is the peer's `sessions` field: `None` means «not narrowed», so every shared session
+/// appears at the peer's level; `Some(list)` means exactly the named ones, each intersected.
+///
+/// A grant naming a session that is no longer shared yields nothing. It is not an error: the owner
+/// may have removed the session after granting it, and inventing an entry for it would report a
+/// session that does not exist.
+fn visible_sessions<'a>(
+    shared: &[String],
+    peer_level: &'a str,
+    grants: Option<&[peers::SessionGrant]>,
+) -> Vec<(String, &'a str)> {
+    match grants {
+        None => shared
+            .iter()
+            .map(|name| (name.clone(), effective_session_level(peer_level, None)))
+            .collect(),
+        Some(grants) => grants
+            .iter()
+            .filter(|grant| shared.contains(&grant.name))
+            .map(|grant| {
+                let level = effective_session_level(peer_level, Some(grant.level.as_str()));
+                (grant.name.clone(), level)
+            })
+            .collect(),
+    }
+}
+
 /// The `endpoint` an invitation may carry: the bind address, but only when it names a place
 /// another machine can actually dial.
 ///
@@ -1025,6 +1077,14 @@ const FEDERATION_ROUTES: &[FederationRoute] = &[
         method: axum::routing::MethodFilter::GET,
         access: peers::Access::Read,
     },
+    // The sessions this daemon shares with the caller, **already narrowed** to the level that
+    // applies. `Read` because listing is reading; the answer carries, per session, what the caller
+    // may do with it, and that value is computed here (S4) rather than left to the reader.
+    FederationRoute {
+        path: "/federation/sessions",
+        method: axum::routing::MethodFilter::GET,
+        access: peers::Access::Read,
+    },
     // Test only, and the only `Access::Write` in the daemon. Reaching this handler is the proof;
     // it writes nothing. The day a real write route exists, this arm disappears and that route
     // takes its place in the list, with the same guard, signature check and registry read.
@@ -1047,6 +1107,7 @@ fn federation_handler(method: axum::routing::MethodFilter, path: &str) -> axum::
     match path {
         "/federation/whoami" => axum::routing::on(method, federation_whoami),
         "/federation/peers" => axum::routing::on(method, federation_peers),
+        "/federation/sessions" => axum::routing::on(method, federation_sessions),
         #[cfg(test)]
         "/federation/write-probe" => axum::routing::on(method, federation_write_probe),
         // Unreachable: this is only called with paths taken from `FEDERATION_ROUTES`.
@@ -1434,6 +1495,76 @@ async fn federation_peers(
     }
 
     axum::Json(serde_json::json!({ "peers": reports })).into_response()
+}
+
+/// The sessions this daemon shares with the calling peer, **at the level that actually applies**.
+///
+/// Two filters, and both are required:
+///
+/// 1. **`remoteEnabled`** -- the switch the owner sets per session today. A session the owner did
+///    not share is invisible to every peer, narrowed or not. Reusing it rather than inventing a
+///    second switch is the point: one session has one «is it shared» answer, and two would drift.
+/// 2. **The peer's `sessions` grant** -- `None` means every shared session at the peer's level;
+///    `Some(list)` means exactly the named ones.
+///
+/// **The level in the answer is the intersection, computed here (S4).** A caller receives `read`
+/// where the owner granted `read`, even when its own level is `write`. Sending the peer's level
+/// plus a list, and leaving the intersection to the reader, would let a modified client show
+/// `write` where the owner granted `read` -- the decision belongs where it is enforced.
+///
+/// No session content is returned, only names and levels: this route answers «which, and how far».
+/// Reading a session's activity is a separate route with its own `Access`.
+async fn federation_sessions(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    caller: FederationCaller,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    // The peer record the guard just verified, read again for the one field it does not carry: the
+    // per-session grant. The `level` comes from the caller and is not re-read, so the answer is
+    // narrowed against the record that was actually checked.
+    let registry = match peers::list_peers(&state.data_dir.join("peers")) {
+        Ok(peers) => peers,
+        Err(error) => return peer_registry_unreadable(&error),
+    };
+    let Some(record) = registry.into_iter().find(|peer| peer.fingerprint == caller.fingerprint) else {
+        // The guard verified this caller against this registry moments ago, so a miss here is a
+        // registry that changed underneath -- not a caller who forged anything.
+        return (
+            axum::http::StatusCode::CONFLICT,
+            axum::Json(serde_json::json!({
+                "error": "the peer record disappeared between the guard and this handler"
+            })),
+        )
+            .into_response();
+    };
+
+    // Only what the owner already shares, in a stable order so two reads agree.
+    let mut shared: Vec<String> = state
+        .sessions
+        .read()
+        .await
+        .iter()
+        .filter(|(_, session)| {
+            session.snapshot.get("remoteEnabled").and_then(serde_json::Value::as_bool) == Some(true)
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    shared.sort();
+
+    let visible = visible_sessions(&shared, &caller.level, record.meta.sessions.as_deref());
+    let reports: Vec<serde_json::Value> = visible
+        .into_iter()
+        .map(|(name, level)| serde_json::json!({ "name": name, "level": level }))
+        .collect();
+
+    axum::Json(serde_json::json!({
+        // Stated so a reader can tell «narrowed to nothing» from «no narrowing and nothing
+        // shared»: an empty list with `narrowed: true` means the grant names no shared session.
+        "narrowed": record.meta.sessions.is_some(),
+        "sessions": reports,
+    }))
+    .into_response()
 }
 
 struct Measured {
