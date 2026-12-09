@@ -37,8 +37,25 @@ const IMMUTABLE_PREFIX: &str = "_app/immutable/";
 /// App resources remain same-origin. HTTPS frames are reserved for explicit,
 /// sandboxed website previews; shared HTML uses a stricter sandboxed srcdoc policy.
 /// Inline scripts support SvelteKit/bootstrap and inline styles support the UI.
+///
+/// **`connect-src` carries two different things and they are not interchangeable.**
+///
+/// `https://tailcat.dev` is where the **DERP map** is fetched from (`CANONICAL_DERP_MAP_URL` in
+/// `ui/src/lib/tailcat-runtime.ts`). The map is a document; fetching it was never the problem.
+///
+/// `https://*.ipn.dev` is what the map **names**: the relay hosts (`tc303a.ipn.dev` and whatever
+/// else the chosen region lists). Without it the WASM tunnel downloads the map successfully and
+/// then cannot probe a single relay, so `dial` fails with `ping: context deadline exceeded` --
+/// measured 2026-12-09, and the policy had been that way since 2026-11-16 (`2516d90`) because the
+/// federation probe uses direct HTTP and never exercised this path.
+///
+/// **The wildcard and not one host**, because the map picks a region and the names change with it.
+/// **And the wildcard is narrower than what this policy already allows:** `ws:` and `wss:` carry no
+/// host, so any origin is already reachable over WebSocket. Refusing `*.ipn.dev` for `fetch` while
+/// those are open is not caution, it is inconsistency -- and `.ipn.dev` is the infrastructure the
+/// tunnel already sends all of its traffic through.
 const CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; \
-img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' https://tailcat.dev ws: wss:; font-src 'self'; object-src 'none'; \
+img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' https://tailcat.dev https://*.ipn.dev ws: wss:; font-src 'self'; object-src 'none'; \
 base-uri 'self'; form-action 'self'; frame-src 'self' https:; frame-ancestors 'none'";
 
 fn looks_like_file(path: &str) -> bool {
@@ -277,8 +294,17 @@ mod tests {
         assert!(policy.contains("media-src 'self' blob:"));
         assert!(policy.contains("frame-src 'self' https:"));
         assert!(policy.contains("frame-ancestors 'none'"));
-        assert!(policy.contains("connect-src 'self' https://tailcat.dev ws: wss:"));
-        // The canonical tailcat DERP map is the only cross-origin connect the UI needs.
+        // Two entries, two jobs: the map is fetched from `tailcat.dev`, and the relays the map
+        // names live under `*.ipn.dev`. Before this, the map downloaded and every relay probe was
+        // refused -- the tunnel could not come up in a browser and nothing said why.
+        assert!(policy.contains("https://tailcat.dev"), "the DERP map's origin must be reachable");
+        assert!(
+            policy.contains("https://*.ipn.dev"),
+            "the relays the map names must be reachable, or the map is a document nobody can use"
+        );
+        assert!(policy.contains("connect-src 'self' https://tailcat.dev https://*.ipn.dev ws: wss:"));
+        // The map's origin is not the relays' origin: asserting one would pass while the other is
+        // missing, which is exactly the three weeks this took to find.
         // The tailcat WASM runtime compiles in the browser: wasm-unsafe-eval, not
         // blanket unsafe-eval (JS is still barred from eval()).
         assert!(policy.contains("script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'"));
