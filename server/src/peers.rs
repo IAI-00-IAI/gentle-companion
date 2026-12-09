@@ -113,8 +113,15 @@ pub struct PeerMeta {
 /// other's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionGrant {
-    /// The session name, as this daemon's `sessions` map holds it.
-    pub name: String,
+    /// **The session's `id` — the key of this daemon's `sessions` map, which for Pi is a UUID.**
+    ///
+    /// Not its display name. `GET /api/sessions/{id}/activity` resolves and
+    /// `GET /api/sessions/{name}/activity` answers 404, measured 2026-12-09: a grant carrying the
+    /// legible label would name a session the daemon cannot find, so the narrowing would grant
+    /// nothing while looking correct. The field was called `name` and that read as «the readable
+    /// name» to everyone who touched it -- the same shape as `nodeKey`, which read as a key and was
+    /// not one.
+    pub id: String,
     /// `read` or `write`. Intersected with the peer's `level`, never widened by it.
     pub level: String,
 }
@@ -705,14 +712,14 @@ pub fn set_session_grants(
                     field: "level",
                     reason: format!(
                         "session {:?} has level {:?}; must be one of {FEDERATION_LEVELS:?}",
-                        grant.name, grant.level
+                        grant.id, grant.level
                     ),
                 });
             }
-            if grant.name.trim().is_empty() {
+            if grant.id.trim().is_empty() {
                 return Err(SetGrantsError::Invalid {
-                    field: "name",
-                    reason: "a grant needs a session name; an unnamed grant names nothing".into(),
+                    field: "id",
+                    reason: "a grant needs a session id; a grant that names nothing concedes nothing".into(),
                 });
             }
         }

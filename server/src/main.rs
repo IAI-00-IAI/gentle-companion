@@ -149,10 +149,10 @@ fn visible_sessions<'a>(
             .collect(),
         Some(grants) => grants
             .iter()
-            .filter(|grant| shared.contains(&grant.name))
+            .filter(|grant| shared.contains(&grant.id))
             .map(|grant| {
                 let level = effective_session_level(peer_level, Some(grant.level.as_str()));
-                (grant.name.clone(), level)
+                (grant.id.clone(), level)
             })
             .collect(),
     }
@@ -1575,7 +1575,7 @@ async fn federation_sessions(
     let visible = visible_sessions(&shared, &caller.level, record.meta.sessions.as_deref());
     let reports: Vec<serde_json::Value> = visible
         .into_iter()
-        .map(|(name, level)| serde_json::json!({ "name": name, "level": level }))
+        .map(|(id, level)| serde_json::json!({ "id": id, "level": level }))
         .collect();
 
     axum::Json(serde_json::json!({
@@ -1743,7 +1743,7 @@ fn grant_level<'a>(grants: &'a Option<Vec<peers::SessionGrant>>, name: &str) -> 
     grants
         .as_ref()?
         .iter()
-        .find(|grant| grant.name == name)
+        .find(|grant| grant.id == name)
         .map(|grant| grant.level.as_str())
 }
 
@@ -2342,7 +2342,7 @@ async fn api_federated_sessions(axum::extract::State(state): axum::extract::Stat
                 row["sessions"] = serde_json::json!(answer
                     .sessions
                     .iter()
-                    .map(|session| serde_json::json!({ "name": session.name, "level": session.level }))
+                    .map(|session| serde_json::json!({ "id": session.id, "level": session.level }))
                     .collect::<Vec<_>>());
             }
             // Something answered and it is not the peer: the distinction that keeps «shares

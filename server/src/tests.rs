@@ -5711,7 +5711,7 @@ fn a_narrowed_peer_sees_only_its_sessions() {
     let narrowed = crate::visible_sessions(
         &shared,
         "write",
-        Some(&[SessionGrant { name: "beta".to_string(), level: "read".to_string() }]),
+        Some(&[SessionGrant { id: "beta".to_string(), level: "read".to_string() }]),
     );
     assert_eq!(narrowed, vec![("beta".to_string(), "read")]);
 
@@ -5719,7 +5719,7 @@ fn a_narrowed_peer_sees_only_its_sessions() {
     let stale = crate::visible_sessions(
         &shared,
         "write",
-        Some(&[SessionGrant { name: "deleted".to_string(), level: "read".to_string() }]),
+        Some(&[SessionGrant { id: "deleted".to_string(), level: "read".to_string() }]),
     );
     assert!(stale.is_empty(), "a grant for a session that does not exist must yield nothing: {stale:?}");
 }
@@ -5752,10 +5752,10 @@ async fn the_sessions_route_answers_with_the_level_that_applies_to_each_session(
     let mut meta: crate::peers::PeerMeta =
         serde_json::from_str(&std::fs::read_to_string(&meta_path).expect("meta")).expect("parse");
     meta.sessions = Some(vec![
-        crate::peers::SessionGrant { name: "alpha".to_string(), level: "write".to_string() },
-        crate::peers::SessionGrant { name: "beta".to_string(), level: "read".to_string() },
+        crate::peers::SessionGrant { id: "alpha".to_string(), level: "write".to_string() },
+        crate::peers::SessionGrant { id: "beta".to_string(), level: "read".to_string() },
         // Named but not shared: must not appear.
-        crate::peers::SessionGrant { name: "secret".to_string(), level: "write".to_string() },
+        crate::peers::SessionGrant { id: "secret".to_string(), level: "write".to_string() },
     ]);
     std::fs::write(&meta_path, serde_json::to_string(&meta).expect("json")).expect("write");
 
@@ -5767,7 +5767,7 @@ async fn the_sessions_route_answers_with_the_level_that_applies_to_each_session(
     let sessions = answer["sessions"].as_array().expect("sessions array");
     let named: Vec<(String, String)> = sessions
         .iter()
-        .map(|s| (s["name"].as_str().unwrap_or_default().to_string(), s["level"].as_str().unwrap_or_default().to_string()))
+        .map(|s| (s["id"].as_str().unwrap_or_default().to_string(), s["level"].as_str().unwrap_or_default().to_string()))
         .collect();
 
     assert_eq!(
@@ -5817,9 +5817,9 @@ async fn a_federated_write_is_gated_by_the_intersection_and_refusals_are_indisti
     let mut meta: crate::peers::PeerMeta =
         serde_json::from_str(&std::fs::read_to_string(&meta_path).expect("meta")).expect("parse");
     meta.sessions = Some(vec![
-        crate::peers::SessionGrant { name: "open".to_string(), level: "write".to_string() },
-        crate::peers::SessionGrant { name: "narrow".to_string(), level: "read".to_string() },
-        crate::peers::SessionGrant { name: "private".to_string(), level: "write".to_string() },
+        crate::peers::SessionGrant { id: "open".to_string(), level: "write".to_string() },
+        crate::peers::SessionGrant { id: "narrow".to_string(), level: "read".to_string() },
+        crate::peers::SessionGrant { id: "private".to_string(), level: "write".to_string() },
     ]);
     std::fs::write(&meta_path, serde_json::to_string(&meta).expect("json")).expect("write");
 
@@ -5952,6 +5952,7 @@ async fn a_caller_cannot_supply_its_own_origin() {
         "origin": "trusted-admin",
         "session": "someone-elses-session",
         "name": "../escape",
+        "id": "../../etc/passwd",
     })
     .to_string();
     let (status, reply) = call(&router, signed_post(&guest, "/federation/sessions/work/prompt", &body)).await;
@@ -6047,8 +6048,8 @@ async fn the_owner_narrows_a_peer_and_reads_it_back() {
     // 1. Narrow to two sessions, one of them not created yet.
     let body = serde_json::json!({
         "sessions": [
-            { "name": "work", "level": "read" },
-            { "name": "not-created-yet", "level": "write" },
+            { "id": "work", "level": "read" },
+            { "id": "not-created-yet", "level": "write" },
         ]
     })
     .to_string();
@@ -6058,8 +6059,8 @@ async fn the_owner_narrows_a_peer_and_reads_it_back() {
     assert_eq!(
         written["sessions"],
         serde_json::Value::Array(vec![
-            serde_json::json!({ "name": "work", "level": "read" }),
-            serde_json::json!({ "name": "not-created-yet", "level": "write" }),
+            serde_json::json!({ "id": "work", "level": "read" }),
+            serde_json::json!({ "id": "not-created-yet", "level": "write" }),
         ]),
         "the report must carry what was written, including a name that does not exist yet: {reply}"
     );
@@ -6104,7 +6105,7 @@ async fn an_unknown_session_level_is_refused() {
 
     let (status, reply) = call(
         &router,
-        put_json(&path, None, serde_json::json!({ "sessions": [{ "name": "work", "level": "admin" }] })),
+        put_json(&path, None, serde_json::json!({ "sessions": [{ "id": "work", "level": "admin" }] })),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "an unknown level must be refused: {reply}");
@@ -6205,4 +6206,63 @@ async fn a_peer_that_did_not_answer_is_not_a_peer_that_shares_nothing() {
         );
     }
     let _ = host_identity;
+}
+
+/// **A grant must name the session's `id`, and a grant by its display name grants nothing.**
+///
+/// This is the defect PINTO measured on a live daemon: `GET /api/sessions/{id}/activity` answers
+/// 200 and `GET /api/sessions/{name}/activity` answers 404. The map key is an id; the readable name
+/// is a label that resolves nothing. So a narrowing written with the label would name a session the
+/// daemon cannot find -- **the narrowing would grant nothing while looking correct on screen**,
+/// which is the worst kind of wrong.
+///
+/// The fixture is the shape the real daemon produces: a UUID key with a human label beside it, one
+/// of which contains a space and a colon and would not even pass `valid_session_id`.
+#[tokio::test]
+async fn a_grant_by_display_name_grants_nothing() {
+    let state = test_state();
+    let peer = test_state();
+    let id = "01a25363-ebf5-7028-9a6a-0b3842682f58";
+    let label = "BONSAI: Fotografia e Imagen.2";
+
+    state.sessions.write().await.insert(
+        id.to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": id, "name": label, "remoteEnabled": true }),
+            command_tx: None,
+        },
+    );
+
+    let fingerprint = register_peer_at_level(&state, &peer, "write", Some("http://127.0.0.1:1"));
+    let meta_path = state.data_dir.join("peers").join(&fingerprint).join("meta.json");
+    let mut meta: crate::peers::PeerMeta =
+        serde_json::from_str(&std::fs::read_to_string(&meta_path).expect("meta")).expect("parse");
+
+    // Narrowed by the label: names a session that does not exist under that key.
+    meta.sessions = Some(vec![crate::peers::SessionGrant {
+        id: label.to_string(),
+        level: "write".to_string(),
+    }]);
+    std::fs::write(&meta_path, serde_json::to_string(&meta).expect("json")).expect("write");
+
+    let router = federation_router(state.clone());
+    let (_, body) = call(&router, signed_get(&peer, "/federation/sessions")).await;
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(
+        answer["sessions"],
+        serde_json::json!([]),
+        "a grant by display name must match nothing: the label is not the key ({body})"
+    );
+
+    // And narrowed by the id: the same session is now visible.
+    meta.sessions = Some(vec![crate::peers::SessionGrant { id: id.to_string(), level: "write".to_string() }]);
+    std::fs::write(&meta_path, serde_json::to_string(&meta).expect("json")).expect("write");
+
+    let (_, body) = call(&router, signed_get(&peer, "/federation/sessions")).await;
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(
+        answer["sessions"],
+        serde_json::json!([{ "id": id, "level": "write" }]),
+        "the id is what resolves: {body}"
+    );
 }

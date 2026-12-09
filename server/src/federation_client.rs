@@ -259,7 +259,8 @@ pub fn whoami(endpoint: &str, identity: &Identity, timeout: Duration) -> Result<
 /// One session the peer shares, and what this side may do with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteSession {
-    pub name: String,
+    /// The session's `id`, not its display name: see `peers::SessionGrant::id`.
+    pub id: String,
     /// Already narrowed by the peer: it computed the intersection, so this side never has to.
     pub level: String,
 }
@@ -359,9 +360,9 @@ pub fn sessions(
         .ok_or_else(|| CallFailure::Malformed("no sessions array in the answer".into()))?;
     let mut sessions = Vec::with_capacity(list.len());
     for entry in list {
-        let name = entry["name"]
+        let id = entry["id"]
             .as_str()
-            .ok_or_else(|| CallFailure::Malformed("a session without a name".into()))?;
+            .ok_or_else(|| CallFailure::Malformed("a session without an id".into()))?;
         let level = entry["level"]
             .as_str()
             .ok_or_else(|| CallFailure::Malformed("a session without a level".into()))?;
@@ -370,7 +371,7 @@ pub fn sessions(
         if !crate::config::FEDERATION_LEVELS.contains(&level) {
             return Err(CallFailure::Malformed(format!("unknown level {level:?}")));
         }
-        sessions.push(RemoteSession { name: name.to_string(), level: level.to_string() });
+        sessions.push(RemoteSession { id: id.to_string(), level: level.to_string() });
     }
 
     Ok(SessionsAnswer { fingerprint: answered.to_string(), narrowed, sessions })
