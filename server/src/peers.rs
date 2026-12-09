@@ -81,6 +81,42 @@ pub struct PeerMeta {
     /// Tailcat's tunnel address. This is distinct from `transport.key` and is secret.
     #[serde(default)]
     pub address: Option<String>,
+    /// Which of **our** sessions this peer may see, and how far it may go with each.
+    ///
+    /// `None` means «not narrowed»: the peer's `level` applies to every session, which is the
+    /// behaviour of every registry written before this field existed. It does **not** mean «no
+    /// sessions» -- that is `Some(vec![])`, and the two answer opposite questions, one of which
+    /// refuses work the operator expects to work.
+    ///
+    /// `#[serde(default)]` is correct here and **not** what saves an old registry: serde already
+    /// treats `Option` as absent-when-missing, so removing this attribute leaves the real file
+    /// parsing. Measured 2026-12-08 — the first version of the comment above claimed otherwise.
+    /// What actually breaks old registries is changing the type away from `Option` without a
+    /// default: `Vec<SessionGrant>` fails with `missing field 'sessions', line: 8`, and that is the
+    /// mutation `a_meta_json_without_the_sessions_field_still_parses` was checked against.
+    ///
+    /// The attribute stays because it states the intent at the field and survives a future change
+    /// of type; the test is what keeps the intent true.
+    ///
+    /// **A level here can only narrow, never widen** (S4): the effective permission for a session
+    /// is the intersection with the peer's `level`, never the union. A peer with `write` and one
+    /// session at `read` cannot write in that session.
+    #[serde(default)]
+    pub sessions: Option<Vec<SessionGrant>>,
+}
+
+/// One session, and how far one peer may go with it.
+///
+/// The name is the session's name **as this daemon knows it**, and the grant lives inside that
+/// peer's own `meta.json` -- so the pair «this peer, this name» is already the composite key S3
+/// needs. Two machines can each have a session called `work` and neither list can reach the
+/// other's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionGrant {
+    /// The session name, as this daemon's `sessions` map holds it.
+    pub name: String,
+    /// `read` or `write`. Intersected with the peer's `level`, never widened by it.
+    pub level: String,
 }
 
 /// A peer read from the registry.
@@ -357,6 +393,11 @@ pub fn add_peer(peers_dir: &Path, request: &NewPeer) -> Result<Peer, AddError> {
         last_seen: None,
         endpoint,
         address,
+        // **`None`: not narrowed.** A peer registered today gets its `level` applied to every
+        // session, which is exactly what the daemon did before this field existed. Writing
+        // `Some(vec![])` here would silently mean «no session at all», and every enlistment would
+        // produce a peer that cannot see anything -- a change nobody asked for, made by a default.
+        sessions: None,
     };
 
     std::fs::create_dir_all(peers_dir)
@@ -633,6 +674,97 @@ pub fn list_peers(peers_dir: &Path) -> Result<Vec<Peer>, String> {
 ///
 /// A registry that cannot be read is an error, never "not found". Reporting a broken registry
 /// as an unregistered peer would tell an operator to pair a peer that is already registered.
+/// **Replace the per-session grants for one peer. `None` removes the narrowing entirely.**
+///
+/// The only writer of this field after enlistment. It follows `add_peer`'s shape -- staging
+/// directory, write, verify, rename -- because `meta.json` is read by the guard on every federation
+/// request, and a half-written file would make the peer unreachable instead of wrong: `list_peers`
+/// fails, and an unreadable registry reads as «the peer vanished».
+///
+/// **A grant naming a session that does not exist is accepted.** It is a statement of intent, not a
+/// mirror of the catalogue: the owner may narrow a peer on a session they are about to create, and
+/// validating against today's names would forbid that. The intersection filters at read time, so a
+/// stale grant grants nothing.
+///
+/// `read` and `write` only. An unknown level is refused rather than stored: a level nobody can
+/// interpret would be filtered out by `permits` and silently mean `read`, which is a permission the
+/// owner did not choose.
+pub fn set_session_grants(
+    peers_dir: &Path,
+    fingerprint: &str,
+    grants: Option<Vec<SessionGrant>>,
+) -> Result<Peer, SetGrantsError> {
+    let peer = get(peers_dir, fingerprint)
+        .map_err(SetGrantsError::Registry)?
+        .ok_or_else(|| SetGrantsError::Absent { fingerprint: fingerprint.to_string() })?;
+
+    if let Some(grants) = &grants {
+        for grant in grants {
+            if !FEDERATION_LEVELS.contains(&grant.level.as_str()) {
+                return Err(SetGrantsError::Invalid {
+                    field: "level",
+                    reason: format!(
+                        "session {:?} has level {:?}; must be one of {FEDERATION_LEVELS:?}",
+                        grant.name, grant.level
+                    ),
+                });
+            }
+            if grant.name.trim().is_empty() {
+                return Err(SetGrantsError::Invalid {
+                    field: "name",
+                    reason: "a grant needs a session name; an unnamed grant names nothing".into(),
+                });
+            }
+        }
+    }
+
+    let mut meta = peer.meta.clone();
+    meta.sessions = grants;
+
+    // Staged next to the real file and renamed over it, so a reader sees either the old record or
+    // the new one. `add_peer` does the same and for the same reason.
+    let staging = peer.dir.join(format!(
+        ".tmp-meta-{}-{}.json",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let meta_json = serde_json::to_vec_pretty(&meta)
+        .map_err(|error| SetGrantsError::Write(format!("cannot serialise peer metadata: {error}")))?;
+    if let Err(error) = write_private_peer_file(&staging, &meta_json) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(SetGrantsError::Write(format!("{error}")));
+    }
+    if let Err(error) = std::fs::rename(&staging, peer.dir.join("meta.json")) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(SetGrantsError::Write(format!(
+            "cannot move the new metadata into {}: {error}",
+            peer.dir.display()
+        )));
+    }
+
+    Ok(Peer { meta, ..peer })
+}
+
+/// Why a grant update was refused. Each variant names what a person needs to act on.
+#[derive(Debug)]
+pub enum SetGrantsError {
+    Invalid { field: &'static str, reason: String },
+    Absent { fingerprint: String },
+    Registry(String),
+    Write(String),
+}
+
+impl std::fmt::Display for SetGrantsError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid { field, reason } => write!(formatter, "{field}: {reason}"),
+            Self::Absent { fingerprint } => write!(formatter, "no peer with fingerprint {fingerprint}"),
+            Self::Registry(error) => write!(formatter, "cannot read the registry: {error}"),
+            Self::Write(error) => write!(formatter, "{error}"),
+        }
+    }
+}
+
 pub fn get(peers_dir: &Path, fingerprint: &str) -> Result<Option<Peer>, String> {
     Ok(list_peers(peers_dir)?
         .into_iter()

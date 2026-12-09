@@ -256,6 +256,126 @@ pub fn whoami(endpoint: &str, identity: &Identity, timeout: Duration) -> Result<
     })
 }
 
+/// One session the peer shares, and what this side may do with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteSession {
+    pub name: String,
+    /// Already narrowed by the peer: it computed the intersection, so this side never has to.
+    pub level: String,
+}
+
+/// What a peer answered when asked which sessions it shares.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionsAnswer {
+    /// The fingerprint that answered, validated the same way `whoami` validates one.
+    pub fingerprint: String,
+    /// Whether the peer is narrowed at all. `false` means its level applies to every session.
+    pub narrowed: bool,
+    pub sessions: Vec<RemoteSession>,
+}
+
+/// Ask a peer which order shares.
+///
+/// **The fingerprint in the answer is validated, and that is the point of the whole shape.** An
+/// empty list from a captive portal, a proxy, or anything else that is not this daemon must not be
+/// readable as «the peer shares nothing»: it must be readable as «this is not a federation answer».
+/// The difference is invisible in the body alone, and this is the only place that can see it,
+/// because this is the only place that knows which fingerprint was expected.
+pub fn sessions(
+    endpoint: &str,
+    identity: &Identity,
+    expected_fingerprint: &str,
+    timeout: Duration,
+) -> Result<SessionsAnswer, CallFailure> {
+    let authority = authority(endpoint)?;
+    let path = "/federation/sessions";
+    let mut request = SignedRequest {
+        method: "GET".into(),
+        path: path.into(),
+        body_sha256: federation_auth::sha256_hex(&[]),
+        fingerprint: identity.fingerprint(),
+        time: federation_auth::now_secs(),
+        nonce: fresh_nonce(),
+        signature: Vec::new(),
+    };
+    request.signature = identity.sign(request.canonical().as_bytes());
+
+    let mut stream = connect(&authority, timeout)?;
+    let wire = format!(
+        "GET {path} HTTP/1.1\r\n\
+         Host: {authority}\r\n\
+         {key}: {fingerprint}\r\n\
+         {time}: {at}\r\n\
+         {nonce}: {nonce_value}\r\n\
+         {signature_header}: {signature}\r\n\
+         Connection: close\r\n\
+         \r\n",
+        key = federation_auth::HEADER_KEY,
+        fingerprint = request.fingerprint,
+        time = federation_auth::HEADER_TIME,
+        at = request.time,
+        nonce = federation_auth::HEADER_NONCE,
+        nonce_value = request.nonce,
+        signature_header = federation_auth::HEADER_SIGNATURE,
+        signature = federation_auth::hex_encode(&request.signature),
+    );
+    stream.write_all(wire.as_bytes()).map_err(|_| CallFailure::NoAnswer)?;
+
+    let (status, body) = read_response(&mut stream, timeout)?;
+    if status != 200 {
+        return Err(CallFailure::Refused(status));
+    }
+    let text = String::from_utf8(body).map_err(|_| CallFailure::Malformed("body is not utf-8".into()))?;
+    let parsed: serde_json::Value =
+        serde_json::from_str(&text).map_err(|error| CallFailure::Malformed(error.to_string()))?;
+
+    // Validated through the same constructor `whoami` uses, so an answer this client would refuse
+    // to compare is one it also cannot accept as a session list.
+    let answered = parsed["fingerprint"]
+        .as_str()
+        .ok_or_else(|| CallFailure::Malformed("no fingerprint in the answer".into()))?;
+    // **Shape only, and deliberately not `whoami`: that constructor also validates a public key,
+    // which this route does not return.** Validating through it made an impostor fail for an
+    // unrelated reason -- an empty key -- and a test written that way passes while proving nothing
+    // about the comparison below. Found by mutating: the comparison could be removed and the test
+    // still passed, because the *validation* was doing the rejecting.
+    if answered.len() != 64
+        || !answered.chars().all(|c| c.is_ascii_hexdigit())
+        || answered != answered.to_ascii_lowercase()
+    {
+        return Err(CallFailure::Malformed(format!("unusable fingerprint {answered:?}")));
+    }
+    if answered != expected_fingerprint {
+        // Not an empty list: a different machine answered. Telling them apart is the difference
+        // between «shares nothing» and «I never spoke to the peer».
+        return Err(CallFailure::Malformed(format!(
+            "answered as {answered}, expected {expected_fingerprint}"
+        )));
+    }
+
+    let narrowed = parsed["narrowed"].as_bool().unwrap_or(false);
+    let list = parsed["sessions"]
+        .as_array()
+        .ok_or_else(|| CallFailure::Malformed("no sessions array in the answer".into()))?;
+    let mut sessions = Vec::with_capacity(list.len());
+    for entry in list {
+        let name = entry["name"]
+            .as_str()
+            .ok_or_else(|| CallFailure::Malformed("a session without a name".into()))?;
+        let level = entry["level"]
+            .as_str()
+            .ok_or_else(|| CallFailure::Malformed("a session without a level".into()))?;
+        // The peer computes the intersection, so a level it sends is one it already narrowed.
+        // Refusing an unknown one keeps «I do not understand this» from reading as «no access».
+        if !crate::config::FEDERATION_LEVELS.contains(&level) {
+            return Err(CallFailure::Malformed(format!("unknown level {level:?}")));
+        }
+        sessions.push(RemoteSession { name: name.to_string(), level: level.to_string() });
+    }
+
+    Ok(SessionsAnswer { fingerprint: answered.to_string(), narrowed, sessions })
+}
+
 /// A peer's answer, owned, so it outlives the parse it came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Answer {

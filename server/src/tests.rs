@@ -2291,6 +2291,38 @@ fn signed_get(signer: &AppState, path: &str) -> HttpRequest<Body> {
         .expect("request")
 }
 
+/// The same signing, for a POST with a body. The digest covers the exact bytes the handler reads,
+/// so a signed request and the body it authorises cannot be separated.
+fn signed_post(signer: &AppState, path: &str, body: &str) -> HttpRequest<Body> {
+    let identity = signer.identity.clone().expect("the signer has an identity");
+    let nonce: [u8; 16] = ring::rand::generate(&ring::rand::SystemRandom::new())
+        .expect("random")
+        .expose();
+    let mut request = federation_auth::SignedRequest {
+        method: "POST".into(),
+        path: path.into(),
+        body_sha256: federation_auth::sha256_hex(body.as_bytes()),
+        fingerprint: identity.fingerprint(),
+        time: federation_auth::now_secs(),
+        nonce: federation_auth::hex_encode(&nonce),
+        signature: Vec::new(),
+    };
+    request.signature = identity.sign(request.canonical().as_bytes());
+    HttpRequest::builder()
+        .method("POST")
+        .uri(path)
+        .header(federation_auth::HEADER_KEY, &request.fingerprint)
+        .header(federation_auth::HEADER_TIME, request.time.to_string())
+        .header(federation_auth::HEADER_NONCE, &request.nonce)
+        .header(
+            federation_auth::HEADER_SIGNATURE,
+            federation_auth::hex_encode(&request.signature),
+        )
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("request")
+}
+
 #[tokio::test]
 async fn two_nodes_measure_each_other_and_each_names_its_own_identity() {
     let a = test_state();
@@ -2532,14 +2564,18 @@ fn the_route_list_is_the_only_place_a_route_is_declared() {
 
     assert_eq!(
         reads,
-        vec!["/federation/whoami", "/federation/peers"],
-        "both product routes are reads: none of them may become a write by accident"
+        vec!["/federation/whoami", "/federation/peers", "/federation/sessions"],
+        "every product route is a read: none of them may become a write by accident. \
+         `/federation/sessions` lists names and the level that applies to each -- it returns no \
+         session content, which is why it needs `Read` and not `Write`"
     );
     assert_eq!(
         writes,
-        vec![WRITE_PROBE],
-        "the only write route is the test probe: a product write route must be added here, \
-         deliberately, with the level it needs"
+        vec!["/federation/sessions/{name}/prompt", WRITE_PROBE],
+        "a product write route exists now, and it was added here deliberately: typing text into \
+         another machine's session changes that machine's state at the peer's request. It needs \
+         `Write`, and the handler intersects once more per session so a peer narrowed to `read` \
+         on a session cannot type into it"
     );
 }
 
@@ -5552,4 +5588,621 @@ fn a_published_endpoint_parses_as_a_host_and_port() {
         crate::federation_client::authority("http://tcpGFwWCCexampleTunnelAddress").is_err(),
         "a tailcat address is not a host:port; if this starts passing, the decision may be revisited"
     );
+}
+
+/// **A `meta.json` written by the running daemon must keep parsing after the per-session field
+/// arrives.**
+///
+/// `PeerMeta` is read with a plain `serde_json::from_str` (`peers.rs:617`) and every optional field
+/// carries its own `#[serde(default)]`; there is no global tolerance. So a new field without one
+/// makes **every registry written by the previous version unreadable** — and unreadable does not
+/// error visibly: `list_peers` fails, the peer list comes back empty, and the operator sees a peer
+/// that vanished.
+///
+/// **The JSON below is not one I wrote: it is the file the daemon produced for `ricardoHP` on
+/// 2026-12-08**, transcribed byte for byte, field order included. A fixture I invented would agree
+/// with my own struct by construction; this one was written by the code that was running when the
+/// two machines reached `state=ready`.
+#[test]
+fn a_meta_json_without_the_sessions_field_still_parses() {
+    const REAL: &str = r#"{
+  "label": "ricardoHP",
+  "added_at": "2026-12-08",
+  "level": "write",
+  "last_seen": null,
+  "endpoint": "http://192.168.2.20:43724",
+  "address": null
+}"#;
+    let meta: crate::peers::PeerMeta = serde_json::from_str(REAL).expect(
+        "a registry written by the running daemon must keep parsing after this field is added; \
+         without `#[serde(default)]` the peer disappears instead of erroring",
+    );
+    assert_eq!(meta.label, "ricardoHP");
+    assert_eq!(meta.level, "write");
+    assert_eq!(
+        meta.endpoint.as_deref(),
+        Some("http://192.168.2.20:43724"),
+        "the endpoint that made federation work must survive"
+    );
+    assert_eq!(
+        meta.sessions, None,
+        "a registry that says nothing about sessions means «not narrowed», not «nothing allowed»"
+    );
+}
+
+/// **And the same file, through the real registry reader, is still one peer.**
+///
+/// The parse test proves the struct accepts it; this proves the path an operator hits does —
+/// `list_peers` is what the console and the federation surface call, and its failure mode is the
+/// quiet one: an error string nobody displays while the peer is simply absent.
+#[tokio::test]
+async fn the_real_registry_layout_still_yields_its_peer() {
+    let state = test_state();
+    let peer = test_state();
+    // The helper writes the whole layout the daemon writes; its `meta.json` is then replaced with
+    // the real one, so the file under test is the file the daemon produced.
+    let fingerprint = register_peer_at_level(&state, &peer, "write", Some("http://192.168.2.20:43724"));
+    std::fs::write(
+        state.data_dir.join("peers").join(&fingerprint).join("meta.json"),
+        r#"{
+  "label": "ricardoHP",
+  "added_at": "2026-12-08",
+  "level": "write",
+  "last_seen": null,
+  "endpoint": "http://192.168.2.20:43724",
+  "address": null
+}"#,
+    )
+    .expect("meta");
+
+    let peers = crate::peers::list_peers(&state.data_dir.join("peers"))
+        .expect("a registry written by the previous version must still be readable");
+    assert_eq!(peers.len(), 1, "the peer must be there, not silently dropped: {peers:?}");
+    assert_eq!(peers[0].fingerprint, fingerprint);
+    assert_eq!(peers[0].meta.sessions, None);
+}
+
+/// **S4: the effective level is the intersection, never the union.**
+///
+/// A peer may hold `write` on this daemon and be narrowed to `read` on one session. The answer the
+/// caller receives must already be the narrower of the two, because **the client can lie**: if the
+/// route sent `level: write` plus a list and left the intersection to the reader, a modified client
+/// would show `write` where the owner granted `read`. The decision belongs on the side that
+/// enforces it.
+///
+/// The function is pure so the four combinations are pinned without a server, and so no future
+/// refactor can quietly turn the intersection into a union.
+#[test]
+fn the_effective_session_level_is_the_narrower_of_the_two() {
+    // Peer at write, no narrowing: write everywhere.
+    assert_eq!(crate::effective_session_level("write", None), "write");
+    // Peer at write, session narrowed to read: read. This is the case that matters.
+    assert_eq!(crate::effective_session_level("write", Some("read")), "read");
+    // Peer at read, session at write: read. A session grant can never widen the peer.
+    assert_eq!(crate::effective_session_level("read", Some("write")), "read");
+    // Both read.
+    assert_eq!(crate::effective_session_level("read", None), "read");
+    assert_eq!(crate::effective_session_level("read", Some("read")), "read");
+    // Both write.
+    assert_eq!(crate::effective_session_level("write", Some("write")), "write");
+}
+
+/// **A narrowed peer sees only the sessions named for it, and each at its own level.**
+///
+/// `None` on the peer means «not narrowed»: every session this daemon shares, at the peer's level.
+/// `Some(list)` means exactly those, each intersected. The two are different answers and the test
+/// keeps them apart, because collapsing one into the other either hides sessions the owner shared
+/// or reveals ones they did not.
+#[test]
+fn a_narrowed_peer_sees_only_its_sessions() {
+    use crate::peers::SessionGrant;
+
+    let shared = vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()];
+
+    // Not narrowed: all three, at the peer's level.
+    let all = crate::visible_sessions(&shared, "write", None);
+    assert_eq!(all, vec![
+        ("alpha".to_string(), "write"),
+        ("beta".to_string(), "write"),
+        ("gamma".to_string(), "write"),
+    ]);
+
+    // Narrowed to one, at read: exactly one, at read, and the others are absent rather than hidden.
+    let narrowed = crate::visible_sessions(
+        &shared,
+        "write",
+        Some(&[SessionGrant { name: "beta".to_string(), level: "read".to_string() }]),
+    );
+    assert_eq!(narrowed, vec![("beta".to_string(), "read")]);
+
+    // A grant naming a session this daemon no longer shares is ignored, not invented.
+    let stale = crate::visible_sessions(
+        &shared,
+        "write",
+        Some(&[SessionGrant { name: "deleted".to_string(), level: "read".to_string() }]),
+    );
+    assert!(stale.is_empty(), "a grant for a session that does not exist must yield nothing: {stale:?}");
+}
+
+/// **A narrowed peer asking the route receives the level that applies, not the one it holds.**
+///
+/// This is the end-to-end version of S4, and it is the assertion that matters: the peer holds
+/// `write`, one session is narrowed to `read`, and the answer says `read` for that session and
+/// `write` for the other. If the route sent the peer's level plus the list, a modified client would
+/// show `write` everywhere and the intersection would be a comment instead of a control.
+///
+/// It also pins the second filter: a session the owner does not share is absent no matter what the
+/// grant says.
+#[tokio::test]
+async fn the_sessions_route_answers_with_the_level_that_applies_to_each_session() {
+    let host = test_state();
+    let guest = test_state();
+
+    // Two shared sessions and one that is not shared at all.
+    for (name, shared) in [("alpha", true), ("beta", true), ("secret", false)] {
+        host.sessions.write().await.insert(
+            name.to_string(),
+            crate::Session { snapshot: serde_json::json!({ "id": name, "remoteEnabled": shared }), command_tx: None },
+        );
+    }
+
+    // The guest holds `write` on this daemon, narrowed to `read` on `beta`.
+    let fingerprint = register_peer_at_level(&host, &guest, "write", Some("http://127.0.0.1:1"));
+    let meta_path = host.data_dir.join("peers").join(&fingerprint).join("meta.json");
+    let mut meta: crate::peers::PeerMeta =
+        serde_json::from_str(&std::fs::read_to_string(&meta_path).expect("meta")).expect("parse");
+    meta.sessions = Some(vec![
+        crate::peers::SessionGrant { name: "alpha".to_string(), level: "write".to_string() },
+        crate::peers::SessionGrant { name: "beta".to_string(), level: "read".to_string() },
+        // Named but not shared: must not appear.
+        crate::peers::SessionGrant { name: "secret".to_string(), level: "write".to_string() },
+    ]);
+    std::fs::write(&meta_path, serde_json::to_string(&meta).expect("json")).expect("write");
+
+    let router = federation_router(host.clone());
+    let (status, body) = call(&router, signed_get(&guest, "/federation/sessions")).await;
+    assert_eq!(status, StatusCode::OK, "the guest may read: {body}");
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+
+    let sessions = answer["sessions"].as_array().expect("sessions array");
+    let named: Vec<(String, String)> = sessions
+        .iter()
+        .map(|s| (s["name"].as_str().unwrap_or_default().to_string(), s["level"].as_str().unwrap_or_default().to_string()))
+        .collect();
+
+    assert_eq!(
+        named,
+        vec![
+            ("alpha".to_string(), "write".to_string()),
+            // **The assertion the whole route exists for:** the peer holds `write`, the grant says
+            // `read`, and the answer is `read`.
+            ("beta".to_string(), "read".to_string()),
+        ],
+        "each session must arrive at the narrower level, and an unshared one must not appear: {body}"
+    );
+    assert_eq!(answer["narrowed"], true, "the answer must say it was narrowed: {body}");
+}
+
+/// **A write is allowed only where the intersection says `write`, and every refusal looks the same.**
+///
+/// Three properties, and the third is the one that is easy to lose:
+///
+/// 1. A peer holding `write` writes into a session granted `write`.
+/// 2. A peer holding `write` is refused on a session narrowed to `read` — the global level is not
+///    the only gate, which is the condition this route was authorised under.
+/// 3. **Every refusal is the same 404**: a session that does not exist, one the owner does not
+///    share, and one narrowed to `read` are indistinguishable. A 403 for «exists but not yours»
+///    would turn this route into an oracle that enumerates the owner's session names.
+#[tokio::test]
+async fn a_federated_write_is_gated_by_the_intersection_and_refusals_are_indistinguishable() {
+    let host = test_state();
+    let guest = test_state();
+
+    // `open` is shared and granted write; `narrow` is shared but granted read; `private` exists and
+    // is not shared at all.
+    for (name, shared) in [("open", true), ("narrow", true), ("private", false)] {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+        tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        host.sessions.write().await.insert(
+            name.to_string(),
+            crate::Session {
+                snapshot: serde_json::json!({ "id": name, "remoteEnabled": shared }),
+                command_tx: Some(tx),
+            },
+        );
+    }
+
+    let fingerprint = register_peer_at_level(&host, &guest, "write", Some("http://127.0.0.1:1"));
+    let meta_path = host.data_dir.join("peers").join(&fingerprint).join("meta.json");
+    let mut meta: crate::peers::PeerMeta =
+        serde_json::from_str(&std::fs::read_to_string(&meta_path).expect("meta")).expect("parse");
+    meta.sessions = Some(vec![
+        crate::peers::SessionGrant { name: "open".to_string(), level: "write".to_string() },
+        crate::peers::SessionGrant { name: "narrow".to_string(), level: "read".to_string() },
+        crate::peers::SessionGrant { name: "private".to_string(), level: "write".to_string() },
+    ]);
+    std::fs::write(&meta_path, serde_json::to_string(&meta).expect("json")).expect("write");
+
+    let router = federation_router(host.clone());
+    let body = serde_json::json!({ "text": "hello from the peer" }).to_string();
+    let post = |path: &str, body: String, guest: &AppState| {
+        let signed = signed_post(guest, path, &body);
+        signed
+    };
+
+    // 1. Granted write: accepted.
+    let (status, reply) = call(&router, post("/federation/sessions/open/prompt", body.clone(), &guest)).await;
+    assert_eq!(status, StatusCode::OK, "a session granted write must accept: {reply}");
+
+    // 2 and 3. The three refusals must be one answer.
+    let mut refusals = Vec::new();
+    for path in [
+        "/federation/sessions/narrow/prompt",   // shared, but narrowed to read
+        "/federation/sessions/private/prompt",  // exists, not shared
+        "/federation/sessions/absent/prompt",   // does not exist
+    ] {
+        let (status, reply) = call(&router, post(path, body.clone(), &guest)).await;
+        refusals.push((path, status, reply));
+    }
+
+    let first = &refusals[0];
+    for (path, status, reply) in &refusals {
+        assert_eq!(
+            *status, first.1,
+            "{path} answered {status} while {} answered {}: a difference turns this route into an \
+             oracle over the owner's session names ({reply})",
+            first.0, first.1
+        );
+        assert_eq!(
+            reply, &first.2,
+            "{path} and {} must be byte-identical refusals, or the body distinguishes them",
+            first.0
+        );
+    }
+    assert_eq!(
+        first.1,
+        StatusCode::NOT_FOUND,
+        "the unified refusal is 404: «nothing for you here», with no way to tell which reason"
+    );
+}
+
+/// **S8: every message that crosses carries its origin, and the server writes it.**
+///
+/// Two machines writing into one session must not produce a history with a single, lying voice.
+/// The prefix names the peer (the label this daemon stores, which is what its owner recognises),
+/// eight hex of the fingerprint the guard verified, and the session.
+///
+/// **In the text, not in a sibling field**: `activity::user_message` builds this machine's history
+/// from `title` and `text` only, and the command crosses as `text` to the other machine's agent.
+/// A sibling field would vanish at both ends.
+///
+/// **Written by the server**: a client that could set its own prefix could omit or forge it.
+#[tokio::test]
+async fn a_federated_prompt_carries_its_origin_and_the_server_writes_it() {
+    let host = test_state();
+    let guest = test_state();
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    host.sessions.write().await.insert(
+        "work".to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": "work", "remoteEnabled": true }),
+            command_tx: Some(tx),
+        },
+    );
+
+    let fingerprint = register_peer_at_level(&host, &guest, "write", Some("http://127.0.0.1:1"));
+    let router = federation_router(host.clone());
+    let body = serde_json::json!({ "text": "please run the tests" }).to_string();
+    let (status, reply) = call(&router, signed_post(&guest, "/federation/sessions/work/prompt", &body)).await;
+    assert_eq!(status, StatusCode::OK, "the write must be accepted: {reply}");
+
+    // What the agent on this machine receives.
+    let delivered = rx.try_recv().expect("the command reached the session");
+    let text = delivered["command"]["text"].as_str().expect("text");
+    assert!(
+        text.starts_with("[federated from peer@"),
+        "the text must begin with its origin, not with the message: {text}"
+    );
+    assert!(
+        text.ends_with("session=work] please run the tests"),
+        "the origin must name the session and leave the message intact after it: {text}"
+    );
+    assert!(
+        text.contains(&fingerprint[..8]),
+        "the origin must carry the verified fingerprint, not a claimed one: {text}"
+    );
+
+    // The structured half, which is what a filter uses instead of parsing prose.
+    let snapshot = host.activity.read().await.snapshot("work");
+    let origin = snapshot["messages"]
+        .as_array()
+        .expect("messages array")
+        .iter()
+        .find_map(|entry| entry["payload"]["origin"].as_object().cloned())
+        .expect("the history records the origin as a field too");
+    assert_eq!(origin["kind"], "federated");
+    assert_eq!(origin["peer"], fingerprint.as_str(), "the full fingerprint, for filtering");
+    assert_eq!(origin["session"], "work");
+}
+
+/// **A client cannot choose its own prefix.**
+///
+/// The body is `{text}` and the handler reads only `text`; anything else a caller sends is ignored.
+/// If a caller could supply `origin`, the prefix would mean «whatever the last writer said», which
+/// is the same as having no prefix at all.
+#[tokio::test]
+async fn a_caller_cannot_supply_its_own_origin() {
+    let host = test_state();
+    let guest = test_state();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    host.sessions.write().await.insert(
+        "work".to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": "work", "remoteEnabled": true }),
+            command_tx: Some(tx),
+        },
+    );
+    let fingerprint = register_peer_at_level(&host, &guest, "write", Some("http://127.0.0.1:1"));
+    let router = federation_router(host.clone());
+
+    // The caller tries to dictate its origin, and tries to reach another session by naming one.
+    let body = serde_json::json!({
+        "text": "hi",
+        "origin": "trusted-admin",
+        "session": "someone-elses-session",
+        "name": "../escape",
+    })
+    .to_string();
+    let (status, reply) = call(&router, signed_post(&guest, "/federation/sessions/work/prompt", &body)).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
+    let delivered = rx.try_recv().expect("delivered");
+    let text = delivered["command"]["text"].as_str().expect("text");
+    assert!(
+        !text.contains("trusted-admin"),
+        "a caller-supplied origin reached the text: {text}"
+    );
+    assert!(
+        text.starts_with("[federated from peer@") && text.contains(&fingerprint[..8]),
+        "the prefix must be the server's: {text}"
+    );
+    assert!(
+        text.contains("session=work]"),
+        "the session comes from the path, not from the body: {text}"
+    );
+}
+
+/// **The console can see which sessions a peer is narrowed to, and `null` is not `[]`.**
+///
+/// PINTO cannot paint the scope without this field. And the two empty-ish values answer opposite
+/// questions: `null` is «not narrowed» (the peer's level applies to every shared session), `[]` is
+/// «narrowed to nothing» (the owner granted no session at all). A console that collapsed them would
+/// render a peer with full access and a peer with none as the same row.
+///
+/// The distinction is asserted on the **serialised** form, because that is what crosses the wire:
+/// a Rust `None` that a serializer turns into `[]`, or drops entirely, would pass a test written
+/// against the struct and still lose the fact.
+#[tokio::test]
+async fn the_peer_report_distinguishes_not_narrowed_from_narrowed_to_nothing() {
+    let state = test_state();
+    let open = test_state();
+    let shut = test_state();
+
+    let not_narrowed = register_peer_at_level(&state, &open, "write", Some("http://127.0.0.1:1"));
+    let narrowed_shut = register_peer_at_level(&state, &shut, "write", Some("http://127.0.0.1:2"));
+
+    // One peer narrowed to nothing; the other keeps `null`.
+    let meta_path = state.data_dir.join("peers").join(&narrowed_shut).join("meta.json");
+    let mut meta: crate::peers::PeerMeta =
+        serde_json::from_str(&std::fs::read_to_string(&meta_path).expect("meta")).expect("parse");
+    meta.sessions = Some(Vec::new());
+    std::fs::write(&meta_path, serde_json::to_string(&meta).expect("json")).expect("write");
+
+    let (status, body) = call(&local_router(state.clone()), get("/api/federation/peers", None, None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+    let peers = answer["peers"].as_array().expect("peers");
+
+    let row = |fingerprint: &str| {
+        peers
+            .iter()
+            .find(|peer| peer["fingerprint"] == fingerprint)
+            .unwrap_or_else(|| panic!("no row for {fingerprint}: {body}"))
+            .clone()
+    };
+
+    // `null` and not absent: a consumer reading `peer["sessions"]` must get a value either way.
+    assert_eq!(
+        row(&not_narrowed)["sessions"],
+        serde_json::Value::Null,
+        "a peer with no narrowing must report null, not [] and not a missing key"
+    );
+    // `[]` and not `null`: this peer is narrowed, and to nothing.
+    assert_eq!(
+        row(&narrowed_shut)["sessions"],
+        serde_json::json!([]),
+        "a peer narrowed to nothing must report [], not null"
+    );
+}
+
+/// **The owner narrows a peer, and reading it back says what was written.**
+///
+/// Three properties, and the third is the one that keeps the console honest:
+///
+/// 1. A grant list is stored and reported back — the console can write and then read its own write.
+/// 2. `null` removes the narrowing; `[]` narrows to nothing. They round-trip as themselves, because
+///    the report and the writer use the same distinction in both directions.
+/// 3. **A name that does not exist yet is accepted**: a grant is a statement of intent, and
+///    validating against today's sessions would forbid narrowing a peer on a session about to be
+///    created. The intersection filters at read time, so a stale grant grants nothing.
+#[tokio::test]
+async fn the_owner_narrows_a_peer_and_reads_it_back() {
+    let state = test_state();
+    let peer = test_state();
+    let fingerprint = register_peer_at_level(&state, &peer, "write", Some("http://127.0.0.1:1"));
+    let path = format!("/api/federation/peers/{fingerprint}/sessions");
+    let router = local_router(state.clone());
+
+    // 1. Narrow to two sessions, one of them not created yet.
+    let body = serde_json::json!({
+        "sessions": [
+            { "name": "work", "level": "read" },
+            { "name": "not-created-yet", "level": "write" },
+        ]
+    })
+    .to_string();
+    let (status, reply) = call(&router, put_json(&path, None, serde_json::from_str(&body).unwrap())).await;
+    assert_eq!(status, StatusCode::OK, "the owner may narrow: {reply}");
+    let written: serde_json::Value = serde_json::from_str(&reply).expect("json");
+    assert_eq!(
+        written["sessions"],
+        serde_json::Value::Array(vec![
+            serde_json::json!({ "name": "work", "level": "read" }),
+            serde_json::json!({ "name": "not-created-yet", "level": "write" }),
+        ]),
+        "the report must carry what was written, including a name that does not exist yet: {reply}"
+    );
+
+    // 2a. `[]` narrows to nothing, and reads back as `[]` -- not as `null`.
+    let (status, reply) = call(&router, put_json(&path, None, serde_json::json!({ "sessions": [] }))).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&reply).unwrap()["sessions"],
+        serde_json::json!([]),
+        "narrowed to nothing must read back as [], not as null: {reply}"
+    );
+
+    // 2b. `null` removes it, and reads back as `null`.
+    let (status, reply) = call(&router, put_json(&path, None, serde_json::json!({ "sessions": null }))).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&reply).unwrap()["sessions"],
+        serde_json::Value::Null,
+        "removing the narrowing must read back as null, not as []: {reply}"
+    );
+
+    // And it survived on disk, not only in the answer.
+    let on_disk: crate::peers::PeerMeta = serde_json::from_str(
+        &std::fs::read_to_string(state.data_dir.join("peers").join(&fingerprint).join("meta.json")).expect("meta"),
+    )
+    .expect("parse");
+    assert_eq!(on_disk.sessions, None, "the stored record must say «not narrowed» too");
+}
+
+/// **An unknown level is refused, not stored.**
+///
+/// `permits` would filter a level it does not know, so storing one would silently mean `read` — a
+/// permission the owner did not choose. Refusing keeps the record honest about its own meaning.
+#[tokio::test]
+async fn an_unknown_session_level_is_refused() {
+    let state = test_state();
+    let peer = test_state();
+    let fingerprint = register_peer_at_level(&state, &peer, "write", Some("http://127.0.0.1:1"));
+    let path = format!("/api/federation/peers/{fingerprint}/sessions");
+    let router = local_router(state.clone());
+
+    let (status, reply) = call(
+        &router,
+        put_json(&path, None, serde_json::json!({ "sessions": [{ "name": "work", "level": "admin" }] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "an unknown level must be refused: {reply}");
+
+    // And nothing was written.
+    let on_disk: crate::peers::PeerMeta = serde_json::from_str(
+        &std::fs::read_to_string(state.data_dir.join("peers").join(&fingerprint).join("meta.json")).expect("meta"),
+    )
+    .expect("parse");
+    assert_eq!(on_disk.sessions, None, "a refused update must leave the record untouched: {on_disk:?}");
+}
+
+/// **Three states, and the third must not collapse into "shares nothing".**
+///
+/// A portal that answers `{"sessions":[]}`, a machine that answers as someone else, and a peer that
+/// genuinely shares nothing produce the same empty list. Only the third says anything about
+/// sessions; the other two say «I did not reach the peer». The client separates them by the
+/// fingerprint in the answer, which is the only field that can.
+///
+/// The fake endpoints here are raw TCP: one answers non-JSON, one answers valid JSON under the
+/// wrong fingerprint, and one does not answer at all.
+#[tokio::test]
+async fn a_peer_that_did_not_answer_is_not_a_peer_that_shares_nothing() {
+    let state = test_state();
+    let host_identity = state.identity.clone().expect("identity");
+
+    // A responder that writes a canned body and closes.
+    async fn canned(body: &'static str) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                if let Ok((mut socket, _)) = listener.accept().await {
+                    use tokio::io::AsyncWriteExt;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                }
+            }
+        });
+        addr
+    }
+
+    // A portal: HTML, not JSON.
+    let portal = canned("<html>log in to continue</html>").await;
+    // A machine answering under a different fingerprint: valid JSON, not this peer's identity.
+    let impostor = canned(
+        r#"{"fingerprint":"0000000000000000000000000000000000000000000000000000000000000000","narrowed":false,"sessions":[]}"#,
+    )
+    .await;
+
+    let portal_peer = test_state();
+    let impostor_peer = test_state();
+    let silent_peer = test_state();
+
+    register_peer_at_level(&state, &portal_peer, "write", Some(&format!("http://{portal}")));
+    register_peer_at_level(&state, &impostor_peer, "write", Some(&format!("http://{impostor}")));
+    // A closed port: bound and dropped, so nothing listens.
+    let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind").local_addr().expect("addr");
+    register_peer_at_level(&state, &silent_peer, "write", Some(&format!("http://{dead}")));
+
+    let (status, body) = call(&local_router(state.clone()), get("/api/federation/sessions", None, None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+    let rows = answer["peers"].as_array().expect("peers");
+
+    let state_of = |fingerprint: &str| -> serde_json::Value {
+        rows.iter()
+            .find(|row| row["fingerprint"] == fingerprint)
+            .unwrap_or_else(|| panic!("no row for {fingerprint}: {body}"))["state"]
+            .clone()
+    };
+
+    let portal_fp = portal_peer.identity.as_ref().expect("identity").fingerprint();
+    let impostor_fp = impostor_peer.identity.as_ref().expect("identity").fingerprint();
+    let silent_fp = silent_peer.identity.as_ref().expect("identity").fingerprint();
+
+    // The portal answered with HTML: reached something, not the federation.
+    assert_eq!(state_of(&portal_fp), "not-federation", "HTML is not a federation answer: {body}");
+    // Valid JSON under another fingerprint: also not the peer, and NOT an empty list.
+    assert_eq!(
+        state_of(&impostor_fp),
+        "not-federation",
+        "an answer under the wrong fingerprint is not «shares nothing»: {body}"
+    );
+    // Nothing listening: unreachable, not «shares nothing».
+    assert_eq!(state_of(&silent_fp), "unreachable", "a closed port is not an empty list: {body}");
+
+    // And none of the three claimed to know anything about sessions.
+    for row in rows {
+        assert_eq!(
+            row["sessions"],
+            serde_json::Value::Null,
+            "a peer we did not speak to must not carry a session list: {row}"
+        );
+    }
+    let _ = host_identity;
 }

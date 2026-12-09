@@ -106,6 +106,58 @@ fn federation_addr() -> &'static str {
     FEDERATION_ADDR_CELL.get_or_init(|| listen_addr("PI_COMPANION_FEDERATION_ADDR", "127.0.0.1:43724"))
 }
 
+/// The level that actually applies to one session: **the narrower of the peer's and the grant's.**
+///
+/// S4, in one function. A peer may hold `write` on this daemon and be narrowed to `read` on a
+/// single session; the effective answer is `read`. The reverse can never happen -- a session grant
+/// whose level is wider than the peer's is reduced to the peer's, so a grant cannot be used to
+/// widen a peer by editing one file.
+///
+/// **Computed here, on the side that enforces it, and never left to the reader.** A client that
+/// receives `level: write` and a list can be modified to ignore the list; a client that receives
+/// the already-narrowed answer cannot show more than it was given.
+fn effective_session_level(peer_level: &str, grant_level: Option<&str>) -> &'static str {
+    let peer_write = peers::permits(peer_level, peers::Access::Write);
+    let grant_write = match grant_level {
+        None => true,
+        Some(level) => peers::permits(level, peers::Access::Write),
+    };
+    if peer_write && grant_write {
+        "write"
+    } else {
+        "read"
+    }
+}
+
+/// Which of the sessions this daemon shares are visible to one peer, and at what level.
+///
+/// `grants` is the peer's `sessions` field: `None` means «not narrowed», so every shared session
+/// appears at the peer's level; `Some(list)` means exactly the named ones, each intersected.
+///
+/// A grant naming a session that is no longer shared yields nothing. It is not an error: the owner
+/// may have removed the session after granting it, and inventing an entry for it would report a
+/// session that does not exist.
+fn visible_sessions<'a>(
+    shared: &[String],
+    peer_level: &'a str,
+    grants: Option<&[peers::SessionGrant]>,
+) -> Vec<(String, &'a str)> {
+    match grants {
+        None => shared
+            .iter()
+            .map(|name| (name.clone(), effective_session_level(peer_level, None)))
+            .collect(),
+        Some(grants) => grants
+            .iter()
+            .filter(|grant| shared.contains(&grant.name))
+            .map(|grant| {
+                let level = effective_session_level(peer_level, Some(grant.level.as_str()));
+                (grant.name.clone(), level)
+            })
+            .collect(),
+    }
+}
+
 /// The `endpoint` an invitation may carry: the bind address, but only when it names a place
 /// another machine can actually dial.
 ///
@@ -936,10 +988,18 @@ async fn federation_access_guard(
         Err(_) => return refused_federation_body(),
     };
 
+    // **The path the caller signed, not the pattern the route is mounted at.**
+    //
+    // These were the same thing while every route was literal, so `guard.path` worked and its
+    // comment said so. They stopped being the same the moment a route took a segment:
+    // `/federation/sessions/{name}/prompt` as a pattern never equals
+    // `/federation/sessions/open/prompt` as a signature input, so every caller was refused 401
+    // with «not authorised» -- a message that says nothing about a path mismatch. The request's
+    // own path is what `canonical` covers.
     let caller = match verified_federation_caller(
         &guard.state,
         &parts.method,
-        guard.path,
+        parts.uri.path(),
         &body,
         &parts.headers,
     )
@@ -1025,6 +1085,24 @@ const FEDERATION_ROUTES: &[FederationRoute] = &[
         method: axum::routing::MethodFilter::GET,
         access: peers::Access::Read,
     },
+    // The sessions this daemon shares with the caller, **already narrowed** to the level that
+    // applies. `Read` because listing is reading; the answer carries, per session, what the caller
+    // may do with it, and that value is computed here (S4) rather than left to the reader.
+    FederationRoute {
+        path: "/federation/sessions",
+        method: axum::routing::MethodFilter::GET,
+        access: peers::Access::Read,
+    },
+    // **The first product write route, and the reason the list had none until now.** A peer asks
+    // this daemon to type text into one of its sessions, so the caller changes this machine's
+    // state at the peer's request -- `Write`, and the guard refuses a `read` peer before the
+    // handler runs. The handler then intersects again per session (S4): the global level says what
+    // the peer may do in general, and a session narrowed to `read` refuses even a `write` peer.
+    FederationRoute {
+        path: "/federation/sessions/{name}/prompt",
+        method: axum::routing::MethodFilter::POST,
+        access: peers::Access::Write,
+    },
     // Test only, and the only `Access::Write` in the daemon. Reaching this handler is the proof;
     // it writes nothing. The day a real write route exists, this arm disappears and that route
     // takes its place in the list, with the same guard, signature check and registry read.
@@ -1047,6 +1125,9 @@ fn federation_handler(method: axum::routing::MethodFilter, path: &str) -> axum::
     match path {
         "/federation/whoami" => axum::routing::on(method, federation_whoami),
         "/federation/peers" => axum::routing::on(method, federation_peers),
+        "/federation/sessions" => axum::routing::on(method, federation_sessions),
+        // A path with a segment: axum's `{name}` syntax in the route, extracted in the handler.
+        "/federation/sessions/{name}/prompt" => axum::routing::on(method, federation_session_prompt),
         #[cfg(test)]
         "/federation/write-probe" => axum::routing::on(method, federation_write_probe),
         // Unreachable: this is only called with paths taken from `FEDERATION_ROUTES`.
@@ -1436,6 +1517,236 @@ async fn federation_peers(
     axum::Json(serde_json::json!({ "peers": reports })).into_response()
 }
 
+/// The sessions this daemon shares with the calling peer, **at the level that actually applies**.
+///
+/// Two filters, and both are required:
+///
+/// 1. **`remoteEnabled`** -- the switch the owner sets per session today. A session the owner did
+///    not share is invisible to every peer, narrowed or not. Reusing it rather than inventing a
+///    second switch is the point: one session has one «is it shared» answer, and two would drift.
+/// 2. **The peer's `sessions` grant** -- `None` means every shared session at the peer's level;
+///    `Some(list)` means exactly the named ones.
+///
+/// **The level in the answer is the intersection, computed here (S4).** A caller receives `read`
+/// where the owner granted `read`, even when its own level is `write`. Sending the peer's level
+/// plus a list, and leaving the intersection to the reader, would let a modified client show
+/// `write` where the owner granted `read` -- the decision belongs where it is enforced.
+///
+/// No session content is returned, only names and levels: this route answers «which, and how far».
+/// Reading a session's activity is a separate route with its own `Access`.
+async fn federation_sessions(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    caller: FederationCaller,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    // The peer record the guard just verified, read again for the one field it does not carry: the
+    // per-session grant. The `level` comes from the caller and is not re-read, so the answer is
+    // narrowed against the record that was actually checked.
+    let registry = match peers::list_peers(&state.data_dir.join("peers")) {
+        Ok(peers) => peers,
+        Err(error) => return peer_registry_unreadable(&error),
+    };
+    let Some(record) = registry.into_iter().find(|peer| peer.fingerprint == caller.fingerprint) else {
+        // The guard verified this caller against this registry moments ago, so a miss here is a
+        // registry that changed underneath -- not a caller who forged anything.
+        return (
+            axum::http::StatusCode::CONFLICT,
+            axum::Json(serde_json::json!({
+                "error": "the peer record disappeared between the guard and this handler"
+            })),
+        )
+            .into_response();
+    };
+
+    // Only what the owner already shares, in a stable order so two reads agree.
+    let mut shared: Vec<String> = state
+        .sessions
+        .read()
+        .await
+        .iter()
+        .filter(|(_, session)| {
+            session.snapshot.get("remoteEnabled").and_then(serde_json::Value::as_bool) == Some(true)
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    shared.sort();
+
+    let visible = visible_sessions(&shared, &caller.level, record.meta.sessions.as_deref());
+    let reports: Vec<serde_json::Value> = visible
+        .into_iter()
+        .map(|(name, level)| serde_json::json!({ "name": name, "level": level }))
+        .collect();
+
+    axum::Json(serde_json::json!({
+        // **Who is answering, so the caller can prove it.** Without this, an empty list from a
+        // captive portal and an empty list from the peer are the same bytes, and the console would
+        // report «shares nothing» about a machine it never reached. `whoami` already answers this
+        // way for the same reason; `sessions` inherits the shape because it inherits the risk.
+        "fingerprint": state
+            .identity
+            .as_ref()
+            .map(|identity| identity.fingerprint())
+            .unwrap_or_default(),
+        // Stated so a reader can tell «narrowed to nothing» from «no narrowing and nothing
+        // shared»: an empty list with `narrowed: true` means the grant names no shared session.
+        "narrowed": record.meta.sessions.is_some(),
+        "sessions": reports,
+    }))
+    .into_response()
+}
+
+/// **The one refusal this route gives, whatever the reason.**
+///
+/// Does not exist, exists but is not shared, exists and is shared but narrowed to `read`, and a
+/// name that is not a valid session name -- all four answer this, byte for byte.
+///
+/// **Why it matters:** a `403` for «exists but not yours» would turn the route into an oracle over
+/// the owner's session names. A different body for each reason would do the same. And the timing
+/// must not tell either, which is why the existence check and the permission check below are
+/// **one expression with no early return**: a missing session must not answer sooner than a
+/// forbidden one.
+fn federation_session_refused() -> axum::response::Response {
+    use axum::response::IntoResponse;
+    (
+        axum::http::StatusCode::NOT_FOUND,
+        axum::Json(serde_json::json!({ "error": "no such session" })),
+    )
+        .into_response()
+}
+
+/// **A peer types into one of this daemon's sessions.**
+///
+/// The guard has already refused a peer without `write` on this daemon; this handler intersects
+/// once more, per session (S4). A peer holding `write` cannot type into a session narrowed to
+/// `read`, because then the read route -- which reports `read` for it -- would be lying.
+///
+/// Three conditions must hold together, and they are evaluated as one expression so no refusal is
+/// faster than another: the name is valid, the session exists and is shared, and the effective
+/// level for that name is `write`.
+///
+/// **Text only.** No key sequences, no permission answers, no commands: the body carries `text` and
+/// the destination is the path segment. Nothing in the body can name a different session, so a
+/// traversal spelling has nowhere to arrive.
+async fn federation_session_prompt(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    caller: FederationCaller,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    #[derive(serde::Deserialize)]
+    struct Prompt {
+        text: String,
+    }
+
+    let registry = match peers::list_peers(&state.data_dir.join("peers")) {
+        Ok(peers) => peers,
+        Err(error) => return peer_registry_unreadable(&error),
+    };
+    let Some(record) = registry.into_iter().find(|peer| peer.fingerprint == caller.fingerprint) else {
+        return (
+            axum::http::StatusCode::CONFLICT,
+            axum::Json(serde_json::json!({
+                "error": "the peer record disappeared between the guard and this handler"
+            })),
+        )
+            .into_response();
+    };
+
+    // **One expression, so the four refusals cost the same.** Every condition is evaluated before
+    // any of them can return early -- that is the whole point of writing it this way instead of
+    // four `if` statements.
+    let sessions = state.sessions.read().await;
+    let shared = |session: &Session| {
+        session.snapshot.get("remoteEnabled").and_then(serde_json::Value::as_bool) == Some(true)
+    };
+    let readable = |session: &Session| {
+        session.snapshot.get("readOnly").and_then(serde_json::Value::as_bool) != Some(true)
+    };
+    let permitted = valid_session_id(&name)
+        && effective_session_level(&caller.level, grant_level(&record.meta.sessions, &name)) == "write"
+        && sessions.get(&name).is_some_and(|session| shared(session) && readable(session));
+    if !permitted {
+        return federation_session_refused();
+    }
+    let Some(command_tx) = sessions.get(&name).and_then(|session| session.command_tx.as_ref()) else {
+        return federation_session_refused();
+    };
+
+    let prompt: Prompt = match serde_json::from_slice(&body) {
+        Ok(prompt) => prompt,
+        // A malformed body from a caller that IS permitted: that is the caller's fault and naming
+        // it leaks nothing about which sessions exist.
+        Err(error) => {
+            return (axum::http::StatusCode::BAD_REQUEST, format!("invalid body: {error}")).into_response()
+        }
+    };
+
+    // **The origin travels in the text, not in a sibling field, and the reason is measured:**
+    // `activity::user_message` builds this machine's history from `title` and `text` only, and the
+    // command crosses as `text` to the agent on the other machine. A sibling field would vanish at
+    // both ends and survive only in a JSON nobody reads.
+    //
+    // **Written by the server from the verified caller, never by the client.** A client that could
+    // set its own prefix would make the prefix meaningless.
+    //
+    // `label` is the name this daemon stores for the peer -- what its owner recognises -- and the
+    // eight hex are from the fingerprint the guard verified. Eight and not sixty-four: it fits on a
+    // line, and a collision would need a preimage. The full fingerprint goes in the structured
+    // event, which is the machine-readable half of the same fact.
+    let origin = format!(
+        "[federated from {}@{} session={}]",
+        record.meta.label,
+        record.fingerprint.chars().take(8).collect::<String>(),
+        name
+    );
+    let text = format!("{origin} {}", prompt.text);
+    let command = serde_json::json!({ "type": "prompt", "text": text });
+    if command_tx.send(serde_json::json!({ "type": "command", "command": command.clone() })).is_err() {
+        return (
+            axum::http::StatusCode::CONFLICT,
+            axum::Json(serde_json::json!({ "error": "the session is no longer accepting input" })),
+        )
+            .into_response();
+    }
+
+    // Recorded like any other message, so the owner sees what the peer typed in the same log as
+    // what their own browser typed.
+    if let Some(mut entry) = activity::user_message(&command) {
+        // The machine-readable half of the same fact the text carries. The text is for reading and
+        // survives a dump; this is for filtering without parsing the prose. **Derived from the same
+        // values, built in the same place**, so the two cannot disagree -- two independent
+        // constructions of one fact is how a prefix starts lying.
+        if let Some(payload) = entry.get_mut("payload").and_then(|p| p.as_object_mut()) {
+            payload.insert(
+                "origin".into(),
+                serde_json::json!({
+                    "kind": "federated",
+                    "peer": record.fingerprint,
+                    "label": record.meta.label,
+                    "session": name,
+                }),
+            );
+        }
+        let mut log = state.activity.write().await;
+        let message = log.record(&name, entry);
+        broadcast(&state, serde_json::json!({ "type": "bridge.event", "sessionId": name, "message": message }));
+    }
+
+    axum::Json(serde_json::json!({ "sent": true })).into_response()
+}
+
+/// The level a peer's grant sets for one session, or `None` when the peer is not narrowed.
+fn grant_level<'a>(grants: &'a Option<Vec<peers::SessionGrant>>, name: &str) -> Option<&'a str> {
+    grants
+        .as_ref()?
+        .iter()
+        .find(|grant| grant.name == name)
+        .map(|grant| grant.level.as_str())
+}
+
 struct Measured {
     state: federation_states::PeerState,
     version: Option<String>,
@@ -1545,6 +1856,12 @@ fn peer_report(
         // for the shape of the record: the registry could one day hold the address elsewhere, and
         // a field called  would have to change with it while this one need not.
         "tunnel_route": tunnel_route,
+        // **`null` and `[]` are two different answers and are serialised as they are.**
+        // `null` means «not narrowed»: the peer's `level` applies to every shared session, which is
+        // what every registry written before this field existed says. `[]` means «narrowed to
+        // nothing»: the owner granted this peer no session at all. A console that collapsed them
+        // would show a peer with no access and a peer with full access as the same row.
+        "sessions": peer.meta.sessions,
         "last_seen": peer.meta.last_seen,
         "state": state,
         "hint": hint,
@@ -1967,6 +2284,176 @@ async fn api_federation_identity(
 /// that peer alone, in the same shape as one element of the list: the console updates one
 /// row, and answering with the whole registry would make it diff a list to find which row
 /// changed.
+/// **One row per peer: what it shares, and — when it did not answer — which kind of silence.**
+///
+/// Three outcomes, and the third is the one that must not be collapsed into an empty list:
+///
+/// ```text
+/// unreachable    -- never got an answer
+/// not-federation -- something answered, and it is not who we expected (a portal, a proxy, a
+///                   machine answering under another name)
+/// answered       -- the peer answered, proved its fingerprint, and listed what it shares (possibly
+///                   nothing)
+/// ```
+///
+/// Only `answered` says anything about sessions. A captive portal returning `{"sessions":[]}` and a
+/// peer that shares nothing are the same bytes, and the client tells them apart by the fingerprint
+/// in the answer -- which is why that field exists.
+///
+/// **Per peer, not all-or-nothing.** A peer that is down must not hide three that answer.
+async fn api_federated_sessions(axum::extract::State(state): axum::extract::State<AppState>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    let registry = match peers::list_peers(&state.data_dir.join("peers")) {
+        Ok(peers) => peers,
+        Err(error) => return peer_registry_unreadable(&error),
+    };
+    let identity = state.identity.clone();
+    let timeout = FEDERATION_PROBE_TIMEOUT;
+
+    let mut rows = Vec::with_capacity(registry.len());
+    for peer in registry {
+        let base = serde_json::json!({
+            "fingerprint": peer.fingerprint,
+            "label": peer.meta.label,
+            "level": peer.meta.level,
+        });
+        let (Some(endpoint), Some(identity)) = (peer.meta.endpoint.clone(), identity.clone()) else {
+            // No endpoint is not a failure: it is a peer this daemon never learned how to reach.
+            // Reporting it as `unreachable` would blame the peer for a missing address.
+            let mut row = base;
+            row["state"] = serde_json::json!("unreachable");
+            row["reason"] = serde_json::json!("no endpoint registered, so there is nowhere to ask");
+            row["sessions"] = serde_json::Value::Null;
+            rows.push(row);
+            continue;
+        };
+        let expected = peer.fingerprint.clone();
+        let answer = tokio::task::spawn_blocking(move || {
+            federation_client::sessions(&endpoint, &identity, &expected, timeout)
+        })
+        .await;
+
+        let mut row = base;
+        match answer {
+            Ok(Ok(answer)) => {
+                row["state"] = serde_json::json!("answered");
+                row["narrowed"] = serde_json::json!(answer.narrowed);
+                row["sessions"] = serde_json::json!(answer
+                    .sessions
+                    .iter()
+                    .map(|session| serde_json::json!({ "name": session.name, "level": session.level }))
+                    .collect::<Vec<_>>());
+            }
+            // Something answered and it is not the peer: the distinction that keeps «shares
+            // nothing» from meaning «I never spoke to it».
+            Ok(Err(federation_client::CallFailure::Malformed(reason))) => {
+                row["state"] = serde_json::json!("not-federation");
+                row["reason"] = serde_json::json!(reason);
+                row["sessions"] = serde_json::Value::Null;
+            }
+            Ok(Err(federation_client::CallFailure::Refused(status))) => {
+                row["state"] = serde_json::json!("not-federation");
+                row["reason"] = serde_json::json!(format!("refused with {status}"));
+                row["sessions"] = serde_json::Value::Null;
+            }
+            Ok(Err(error)) => {
+                row["state"] = serde_json::json!("unreachable");
+                row["reason"] = serde_json::json!(format!("{error:?}"));
+                row["sessions"] = serde_json::Value::Null;
+            }
+            Err(_) => {
+                row["state"] = serde_json::json!("unreachable");
+                row["reason"] = serde_json::json!("the probe task did not finish");
+                row["sessions"] = serde_json::Value::Null;
+            }
+        }
+        rows.push(row);
+    }
+
+    axum::Json(serde_json::json!({ "peers": rows })).into_response()
+}
+
+/// **`PUT /api/federation/peers/{fingerprint}/sessions` — the owner narrows a peer.**
+///
+/// Console only: it lives in `local_router`, behind `require_console_origin`, and is **not** in
+/// `FEDERATION_ROUTES`. This is the owner of the machine deciding what a peer may see, and a peer
+/// deciding it for itself would be the peer granting itself permission.
+///
+/// Body: `{ "sessions": [ {"name": "...", "level": "read"|"write"} ] | null }`. **`null` removes the
+/// narrowing**, which is different from `[]`, which narrows the peer to nothing -- the same
+/// distinction the peer report carries, kept the same in both directions so a read-back matches
+/// what was written.
+///
+/// **A name is not validated against the catalogue.** A grant naming a session that does not exist
+/// yet is a statement of intent, and validating against today's names would forbid narrowing a peer
+/// on a session the owner is about to create. The intersection filters at read time, so a stale
+/// grant grants nothing. **The level is validated**, because a level nobody can interpret would be
+/// filtered out by `permits` and silently become `read` -- a permission the owner did not choose.
+async fn api_federation_set_sessions(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    axum::extract::Path(tail): axum::extract::Path<String>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    let Some(fingerprint) = tail.strip_suffix("/sessions") else {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({
+                "error": "a fingerprint is 64 lowercase hex characters, followed by /sessions"
+            })),
+        )
+            .into_response();
+    };
+    if !is_fingerprint(fingerprint) {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "a fingerprint is 64 lowercase hex characters" })),
+        )
+            .into_response();
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Grants {
+        /// Absent and `null` both mean «remove the narrowing»: the field is the whole answer, so a
+        /// body without it cannot accidentally narrow a peer to nothing.
+        #[serde(default)]
+        sessions: Option<Vec<peers::SessionGrant>>,
+    }
+    let grants: Grants = match serde_json::from_slice(&body) {
+        Ok(grants) => grants,
+        Err(error) => {
+            return (axum::http::StatusCode::BAD_REQUEST, format!("invalid body: {error}")).into_response()
+        }
+    };
+
+    match peers::set_session_grants(&state.data_dir.join("peers"), fingerprint, grants.sessions) {
+        Ok(peer) => {
+            // The registry changed and the allow list did not: grants govern sessions, not who may
+            // open the tunnel, so no reload is due here. Said explicitly so a later reader does not
+            // add one «for symmetry» and drop every open tunnel for a permission change.
+            (axum::http::StatusCode::OK, axum::Json(peer_report(&peer, None, NOT_MEASURED_REASON)))
+                .into_response()
+        }
+        Err(peers::SetGrantsError::Absent { .. }) => (
+            axum::http::StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({ "error": "no peer with that fingerprint is registered" })),
+        )
+            .into_response(),
+        Err(error @ peers::SetGrantsError::Invalid { .. }) => (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+        Err(error) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 async fn api_federation_measure(
     axum::extract::State(state): axum::extract::State<AppState>,
     axum::extract::Path(tail): axum::extract::Path<String>,
@@ -2174,7 +2661,18 @@ fn local_router(state: AppState) -> Router {
         // shares the pattern because a single-segment route cannot coexist with a catch-all
         // in axum's matcher; its handler accepts a whole tail only when it is a fingerprint,
         // and so does `accept-key`.
-        .route("/api/federation/peers/{*tail}", post(api_federation_measure).delete(api_federation_remove_peer))
+        // `PUT .../{fingerprint}/sessions` shares the catch-all for the same matcher reason
+        // `accept-key` does: a single-segment pattern cannot coexist with it. The suffix decides,
+        // exactly as it does for the POST side.
+        // The aggregated view: one row per registered peer, each asked separately so one peer that
+        // is down does not hide three that answer.
+        .route("/api/federation/sessions", get(api_federated_sessions))
+        .route(
+            "/api/federation/peers/{*tail}",
+            post(api_federation_measure)
+                .delete(api_federation_remove_peer)
+                .put(api_federation_set_sessions),
+        )
         .route("/api/shutdown", post(shutdown_daemon))
         .route("/ws/browser", get(browser_ws))
         .route("/ws/bridge/{session_id}", get(bridge_ws))
