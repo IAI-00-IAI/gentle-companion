@@ -134,6 +134,7 @@ $effect(() => { $langStore; });
               id={entry.id}
               level={entry.level}
               localName={isLocalAlias(null, aliases, entry.fingerprint, entry.id)}
+              fingerprint={entry.fingerprint}
             />
           </li>
         {/each}
@@ -161,6 +162,7 @@ $effect(() => { $langStore; });
               id={entry.id}
               level={entry.level}
               localName={isLocalAlias(null, aliases, entry.fingerprint, entry.id)}
+              fingerprint={entry.fingerprint}
             />
           </li>
         {/each}

@@ -19,6 +19,7 @@
   import Icon from './Icon.svelte';
   import { t, langStore } from './i18n.svelte.ts';
   import { sessionLevelKey } from '#lib/federation-sessions.ts';
+  import FederatedFeed from './FederatedFeed.svelte';
 
   let {
     /** The node this session lives on, already resolved to a readable label. */
@@ -30,8 +31,12 @@
     /** The level the peer's daemon computed. */
     level,
     /** Whether `name` was invented on this console, so the id is shown beside it. */
-    localName = false
-  }: { peer: string; name: string; id: string; level: string; localName?: boolean } = $props();
+    localName = false,
+    /** The peer's fingerprint, which is what the console route takes. */
+    fingerprint
+  }: { peer: string; name: string; id: string; level: string; localName?: boolean; fingerprint: string } = $props();
+
+  let open = $state(false);
 
   $effect(() => {
     $langStore;
@@ -61,13 +66,21 @@
     </dl>
 
     <div class="row-foot">
-      <!-- Where the action will live. Until the route exists this says why, which is a state and
-           not a dead button. -->
-      <p class="pending" role="note">
-        <Icon name="alert" size={15} />
-        <span>{t('sessions.federated.pending')}</span>
-      </p>
+      <!-- The action the route makes possible. It opens the feed in place rather than navigating:
+           the session belongs to another machine, and a URL for it would imply it lives here. -->
+      <button
+        type="button"
+        class="btn btn-ghost btn-sm"
+        aria-expanded={open}
+        onclick={() => (open = !open)}
+      >
+        {open ? t('sessions.federated.close') : t('sessions.federated.open')}
+      </button>
     </div>
+
+    {#if open}
+      <FederatedFeed {fingerprint} sessionId={id} {name} {peer} />
+    {/if}
   </div>
 </article>
 
@@ -100,12 +113,7 @@
     font-size: 0.75rem;
   }
 
-  .pending {
-    display: flex;
-    align-items: flex-start;
-    gap: 6px;
-    margin: 0;
-    font-size: 0.8125rem;
-    color: var(--text-2);
+  .row-foot {
+    margin-top: 8px;
   }
 </style>
