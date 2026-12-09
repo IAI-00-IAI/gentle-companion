@@ -145,34 +145,45 @@
     mode = row.sessions === null ? 'every' : row.sessions.length === 0 ? 'none' : 'only';
   });
 
-  function toggle(name: string, level: 'read' | 'write'): void {
+  function toggle(id: string, level: 'read' | 'write'): void {
     if (draft === null) draft = [];
-    const existing = draft.find((session) => session.name === name);
+    const existing = draft.find((session) => session.id === id);
     if (existing) {
-      draft = draft.map((session) => (session.name === name ? { ...session, level } : session));
+      draft = draft.map((session) => (session.id === id ? { ...session, level } : session));
       return;
     }
-    draft = [...draft, { name, level }];
+    draft = [...draft, { id, level }];
   }
 
-  function pick(name: string): void {
+  function pick(id: string): void {
     if (draft === null) draft = [];
-    if (draft.some((session) => session.name === name)) {
-      draft = draft.filter((session) => session.name !== name);
+    if (draft.some((session) => session.id === id)) {
+      draft = draft.filter((session) => session.id !== id);
       return;
     }
     // A newly picked session starts at `read`: the narrower grant, because widening is a decision
     // the owner makes explicitly and narrowing one they do not have to undo.
-    draft = [...draft, { name, level: 'read' }];
+    draft = [...draft, { id, level: 'read' }];
+  }
+
+  /** Enough of a uuid to recognise it beside the label, not enough to hide which one it is. */
+  function shortId(id: string): string {
+    return id.length > 16 ? id.slice(0, 8) + '…' : id;
   }
 
   let newName = $state('');
 
+  /**
+   * Adds a session by the identifier a grant carries.
+   *
+   * Left as free text on purpose: the owner may name a session that does not exist yet, and the
+   * daemon accepts it as a declaration. It grants nothing until a shared session has that id.
+   */
   function addByName(): void {
-    const name = newName.trim();
-    if (name === '') return;
+    const id = newName.trim();
+    if (id === '') return;
     if (draft === null) draft = [];
-    if (!draft.some((session) => session.name === name)) draft = [...draft, { name, level: 'read' }];
+    if (!draft.some((session) => session.id === id)) draft = [...draft, { id, level: 'read' }];
     newName = '';
   }
 
@@ -240,9 +251,11 @@
               <p class="subtle">{t('federation.sessions.list.none.complete')}</p>
             {:else}
               <ul class="session-grants">
-                {#each sessionsOf(row) ?? [] as session (session.name)}
+                {#each sessionsOf(row) ?? [] as session (session.id)}
                   <li>
-                    <span class="mono session-name">{session.name}</span>
+                    <!-- The id an operator can match against `remoteEnabled` sessions; the
+                         daemon has no readable name for a foreign session. -->
+                    <span class="mono session-name">{session.id}</span>
                     <!-- The level says which machine executes. Not "Write". -->
                     <span class="badge level" class:write={session.level === 'write'} title={t(sessionLevelKey(session.level) + '.hint')}>
                       {t(sessionLevelKey(session.level), { peer: nameOf(row.fingerprint) })}
@@ -306,9 +319,9 @@
                   <div class="picks">
                     {#each [...new Set([
                       ...candidates.map((c) => c.id),
-                      ...(row.sessions ?? []).map((s) => s.name)
+                      ...(row.sessions ?? []).map((s) => s.id)
                     ])] as id (id)}
-                      {@const chosen = (draft ?? []).find((session) => session.name === id)}
+                      {@const chosen = (draft ?? []).find((session) => session.id === id)}
                       {@const shown = candidates.find((c) => c.id === id)?.name ?? id}
                       <label class="option" class:on={Boolean(chosen)}>
                         <input type="checkbox" checked={Boolean(chosen)} onchange={() => pick(id)} />
@@ -360,9 +373,9 @@
               </div>
             {:else if row.sessions !== null && row.sessions.length > 0}
               <ul class="session-grants">
-                {#each row.sessions as session (session.name)}
+                {#each row.sessions as session (session.id)}
                   <li>
-                    <span class="mono session-name">{session.name}</span>
+                    <span class="mono session-name">{shortId(session.id)}</span>
                     <span class="badge level" class:write={session.level === 'write'}>{t(sessionLevelKey(session.level), { peer: nameOf(row.fingerprint) })}</span>
                   </li>
                 {/each}
