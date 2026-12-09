@@ -63,6 +63,20 @@ export interface FederatedPeerRow {
 export interface PeerSession {
   id: string;
   level: string;
+  /**
+   * How many questions are waiting for an answer on that session, or `undefined` when the peer did
+   * not say.
+   *
+   * Three states, and the third is the one a careless screen loses:
+   *
+   *   0          none open right now, which is a fact
+   *   n > 0      n open right now
+   *   undefined  this console does not know -- NOT zero
+   *
+   * The route omits the field rather than sending `0` when it cannot tell, so a screen that
+   * defaulted it would say «nothing pending» about a session it knows nothing about.
+   */
+  pendingAsks?: number;
 }
 
 /** One peer row from `GET /api/federation/peers`, reduced to what this screen needs. */
@@ -159,7 +173,10 @@ export function readSessions(value: unknown): PeerSession[] {
       const id = record.id;
       const level = record.level;
       if (typeof id !== 'string' || id === '' || typeof level !== 'string') return null;
-      return { id, level };
+      // Read by presence, never by truthiness: `0` is a fact and an absent field is not.
+      const pending = record.pendingAsks;
+      const pendingAsks = typeof pending === 'number' && Number.isFinite(pending) && pending >= 0 ? pending : undefined;
+      return pendingAsks === undefined ? { id, level } : { id, level, pendingAsks };
     })
     .filter((entry): entry is PeerSession => entry !== null);
 }

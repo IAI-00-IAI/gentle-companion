@@ -33,8 +33,17 @@
     /** Whether `name` was invented on this console, so the id is shown beside it. */
     localName = false,
     /** The peer's fingerprint, which is what the console route takes. */
-    fingerprint
-  }: { peer: string; name: string; id: string; level: string; localName?: boolean; fingerprint: string } = $props();
+    fingerprint,
+    /**
+     * How many questions are waiting, or `undefined` when the peer did not say.
+     *
+     * Not defaulted to `0`: «nothing pending» and «this console cannot tell» would then look the
+     * same, and only one of them is about the session.
+     */
+    pendingAsks
+  }: {
+    peer: string; name: string; id: string; level: string; localName?: boolean; fingerprint: string; pendingAsks?: number;
+  } = $props();
 
   let open = $state(false);
 
@@ -87,6 +96,16 @@
            different claim from «it was not sent». -->
       <div class="limited"><dt>{t('session.detail.info')}</dt><dd>{t('sessions.federated.info.limited')}</dd></div>
     </dl>
+
+    {#if pendingAsks !== undefined && pendingAsks > 0}
+      <!-- The same badge an own session uses, and only when there is something to say. A zero is
+           not drawn here: it is a fact, but it is not news, and the own rows do not draw it either. -->
+      <p class="questions">
+        <Icon name="question" size={15} />
+        <span class="badge count">{pendingAsks}</span>
+        <strong>{pendingAsks === 1 ? t('session.questions.1') : t('session.questions.plural')}</strong>
+      </p>
+    {/if}
 
     <div class="row-foot">
       <!-- The action the route makes possible. It opens the feed in place rather than navigating:
@@ -142,5 +161,12 @@
 
   .row-foot {
     margin-top: 8px;
+  }
+
+  .questions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 8px 0 0;
   }
 </style>
