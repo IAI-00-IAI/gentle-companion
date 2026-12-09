@@ -32,9 +32,17 @@ export interface FederatedPeerRow {
   narrowed: boolean | null;
 }
 
-/** One session a peer shares, at the level its own daemon computed. Never recomputed here (S4). */
+/**
+ * One session a peer shares, at the level its own daemon computed. Never recomputed here (S4).
+ *
+ * The identifier is `id`, which is the key of that daemon's `sessions` map -- a UUID for Pi -- and
+ * **not the readable name**. Measured 2026-12-09: `GET /api/sessions/<id>/activity` resolves and
+ * `/api/sessions/<name>/activity` answers 404. The field was called `name` in the first contract
+ * and read as «the readable name» to everyone who touched it, which is the `nodeKey` shape again:
+ * a field that reads as one thing and is another.
+ */
 export interface PeerSession {
-  name: string;
+  id: string;
   level: string;
 }
 
@@ -116,6 +124,9 @@ export function readPeerGrant(entry: unknown): PeerGrantRow | null {
  * peer actually holds `Write` understates what it may do on its own machine, and understating
  * someone else's permission is the dangerous direction -- it makes the reader act on a machine
  * they would have left alone.
+ *
+ * An entry keyed by `name` is dropped: that field does not exist any more, and accepting it would
+ * keep alive the contract this was renamed to kill.
  */
 export function readSessions(value: unknown): PeerSession[] {
   if (!Array.isArray(value)) return [];
@@ -123,10 +134,10 @@ export function readSessions(value: unknown): PeerSession[] {
     .map((entry) => {
       if (typeof entry !== 'object' || entry === null) return null;
       const record = entry as Record<string, unknown>;
-      const name = record.name;
+      const id = record.id;
       const level = record.level;
-      if (typeof name !== 'string' || name === '' || typeof level !== 'string') return null;
-      return { name, level };
+      if (typeof id !== 'string' || id === '' || typeof level !== 'string') return null;
+      return { id, level };
     })
     .filter((entry): entry is PeerSession => entry !== null);
 }

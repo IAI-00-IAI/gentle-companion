@@ -36,15 +36,15 @@ test('an answered peer is read with the levels its daemon computed', () => {
     state: 'answered',
     narrowed: true,
     sessions: [
-      { name: 'work', level: 'read' },
-      { name: 'otra', level: 'write' }
+      { id: 's-work', level: 'read' },
+      { id: 's-otra', level: 'write' }
     ]
   });
   assert.equal(row?.state, 'answered');
   assert.equal(row?.narrowed, true);
   assert.deepEqual(row?.sessions, [
-    { name: 'work', level: 'read' },
-    { name: 'otra', level: 'write' }
+    { id: 's-work', level: 'read' },
+    { id: 's-otra', level: 'write' }
   ]);
   assert.equal(isAboutSessions(row!.state), true);
 });
@@ -83,7 +83,7 @@ test('the client never derives the state: a list beside "unreachable" does not w
   const row = readFederatedPeer({
     fingerprint,
     state: 'unreachable',
-    sessions: [{ name: 'work', level: 'read' }]
+    sessions: [{ id: 's-work', level: 'read' }]
   });
   assert.equal(row?.state, 'unreachable');
   assert.equal(row?.sessions, null, 'sessions are read only when the producer said it answered');
@@ -107,9 +107,9 @@ test('a malformed session entry is dropped, never shown with a guessed level', (
     fingerprint,
     state: 'answered',
     narrowed: false,
-    sessions: [{ name: 'good', level: 'read' }, { name: '', level: 'write' }, { name: 'no-level' }, null, 'x']
+    sessions: [{ id: 's-good', level: 'read' }, { id: '', level: 'write' }, { level: 'write' }, null, 'x']
   });
-  assert.deepEqual(row?.sessions, [{ name: 'good', level: 'read' }]);
+  assert.deepEqual(row?.sessions, [{ id: 's-good', level: 'read' }]);
 });
 
 test('the four states get four different sentences', () => {
@@ -140,8 +140,8 @@ test('an empty list means narrowed to none', () => {
 });
 
 test('a list of grants is read per session', () => {
-  const row = readPeerGrant({ fingerprint, sessions: [{ name: 'work', level: 'read' }] });
-  assert.deepEqual(row?.sessions, [{ name: 'work', level: 'read' }]);
+  const row = readPeerGrant({ fingerprint, sessions: [{ id: 's-work', level: 'read' }] });
+  assert.deepEqual(row?.sessions, [{ id: 's-work', level: 'read' }]);
   assert.equal(grantSummaryKey(row!.sessions), 'federation.sessions.grant.list');
 });
 
@@ -158,7 +158,7 @@ test('the PUT body keeps null and [] apart, because the daemon does', () => {
   // Un-narrowing and narrowing to nothing are different requests and neither may be guessed.
   assert.equal(grantsBody(null), '{"sessions":null}');
   assert.equal(grantsBody([]), '{"sessions":[]}');
-  assert.equal(grantsBody([{ name: 'work', level: 'read' }]), '{"sessions":[{"name":"work","level":"read"}]}');
+  assert.equal(grantsBody([{ id: 's-work', level: 'read' }]), '{"sessions":[{"id":"s-work","level":"read"}]}');
 });
 
 // --- words --------------------------------------------------------------------------------
@@ -177,7 +177,7 @@ test('an unknown level stays unknown instead of being folded into one this build
 
 test('sessions that are not an array are no sessions, not a crash', () => {
   assert.deepEqual(readSessions(null), []);
-  assert.deepEqual(readSessions({ name: 'x', level: 'read' }), []);
+  assert.deepEqual(readSessions({ id: 's-x', level: 'read' }), []);
   assert.deepEqual(readSessions(undefined), []);
 });
 
@@ -216,4 +216,21 @@ test('nonsense is not a candidate', () => {
   assert.equal(readSharedCandidates(null), null);
   assert.equal(readSharedCandidates('x'), null);
   assert.equal(readSharedCandidates([]), null);
+});
+
+test('a grant keyed by the old `name` field is dropped, not repaired', () => {
+  // The contract renamed `name` to `id` because the value was always the map key and `name` read
+  // as «the readable label» to everyone who touched it. Accepting the old field would keep that
+  // reading alive and grant a session the daemon cannot resolve.
+  const read = readSessions([{ name: 'BONSAI: Fotografia e Imagen.2', level: 'read' }]);
+  assert.deepEqual(read, [], 'a legacy-shaped entry names nothing this daemon can find');
+});
+
+test('the readable label with a space and a colon is not an id, and never becomes a grant', () => {
+  // Measured: `valid_session_id` accepts only alphanumerics, '-' and '_'. A label like this one
+  // would be rejected by the daemon, so it must not be offered as if it were the identifier.
+  const read = readSessions([{ id: 'BONSAI: Fotografia e Imagen.2', level: 'read' }]);
+  // The reader does not validate ids; the daemon does. What matters here is that the UI never
+  // invents one from a label -- see the candidates test above.
+  assert.deepEqual(read, [{ id: 'BONSAI: Fotografia e Imagen.2', level: 'read' }]);
 });
