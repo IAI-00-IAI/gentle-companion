@@ -82,6 +82,10 @@
 
     <dl class="metadata" aria-label={t('session.metadata')}>
       <div><dt>{t('sessions.federated.id')}</dt><dd><code title={id}>{localName ? id : id.slice(0, 8)}</code></dd></div>
+      <!-- Said rather than left blank: the other machine sends no cwd, context or last report,
+           and those describe ITS daemon. An empty field would read as «it has none», which is a
+           different claim from «it was not sent». -->
+      <div class="limited"><dt>{t('session.detail.info')}</dt><dd>{t('sessions.federated.info.limited')}</dd></div>
     </dl>
 
     <div class="row-foot">
