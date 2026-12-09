@@ -674,6 +674,97 @@ pub fn list_peers(peers_dir: &Path) -> Result<Vec<Peer>, String> {
 ///
 /// A registry that cannot be read is an error, never "not found". Reporting a broken registry
 /// as an unregistered peer would tell an operator to pair a peer that is already registered.
+/// **Replace the per-session grants for one peer. `None` removes the narrowing entirely.**
+///
+/// The only writer of this field after enlistment. It follows `add_peer`'s shape -- staging
+/// directory, write, verify, rename -- because `meta.json` is read by the guard on every federation
+/// request, and a half-written file would make the peer unreachable instead of wrong: `list_peers`
+/// fails, and an unreadable registry reads as «the peer vanished».
+///
+/// **A grant naming a session that does not exist is accepted.** It is a statement of intent, not a
+/// mirror of the catalogue: the owner may narrow a peer on a session they are about to create, and
+/// validating against today's names would forbid that. The intersection filters at read time, so a
+/// stale grant grants nothing.
+///
+/// `read` and `write` only. An unknown level is refused rather than stored: a level nobody can
+/// interpret would be filtered out by `permits` and silently mean `read`, which is a permission the
+/// owner did not choose.
+pub fn set_session_grants(
+    peers_dir: &Path,
+    fingerprint: &str,
+    grants: Option<Vec<SessionGrant>>,
+) -> Result<Peer, SetGrantsError> {
+    let peer = get(peers_dir, fingerprint)
+        .map_err(SetGrantsError::Registry)?
+        .ok_or_else(|| SetGrantsError::Absent { fingerprint: fingerprint.to_string() })?;
+
+    if let Some(grants) = &grants {
+        for grant in grants {
+            if !FEDERATION_LEVELS.contains(&grant.level.as_str()) {
+                return Err(SetGrantsError::Invalid {
+                    field: "level",
+                    reason: format!(
+                        "session {:?} has level {:?}; must be one of {FEDERATION_LEVELS:?}",
+                        grant.name, grant.level
+                    ),
+                });
+            }
+            if grant.name.trim().is_empty() {
+                return Err(SetGrantsError::Invalid {
+                    field: "name",
+                    reason: "a grant needs a session name; an unnamed grant names nothing".into(),
+                });
+            }
+        }
+    }
+
+    let mut meta = peer.meta.clone();
+    meta.sessions = grants;
+
+    // Staged next to the real file and renamed over it, so a reader sees either the old record or
+    // the new one. `add_peer` does the same and for the same reason.
+    let staging = peer.dir.join(format!(
+        ".tmp-meta-{}-{}.json",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let meta_json = serde_json::to_vec_pretty(&meta)
+        .map_err(|error| SetGrantsError::Write(format!("cannot serialise peer metadata: {error}")))?;
+    if let Err(error) = write_private_peer_file(&staging, &meta_json) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(SetGrantsError::Write(format!("{error}")));
+    }
+    if let Err(error) = std::fs::rename(&staging, peer.dir.join("meta.json")) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(SetGrantsError::Write(format!(
+            "cannot move the new metadata into {}: {error}",
+            peer.dir.display()
+        )));
+    }
+
+    Ok(Peer { meta, ..peer })
+}
+
+/// Why a grant update was refused. Each variant names what a person needs to act on.
+#[derive(Debug)]
+pub enum SetGrantsError {
+    Invalid { field: &'static str, reason: String },
+    Absent { fingerprint: String },
+    Registry(String),
+    Write(String),
+}
+
+impl std::fmt::Display for SetGrantsError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid { field, reason } => write!(formatter, "{field}: {reason}"),
+            Self::Absent { fingerprint } => write!(formatter, "no peer with fingerprint {fingerprint}"),
+            Self::Registry(error) => write!(formatter, "cannot read the registry: {error}"),
+            Self::Write(error) => write!(formatter, "{error}"),
+        }
+    }
+}
+
 pub fn get(peers_dir: &Path, fingerprint: &str) -> Result<Option<Peer>, String> {
     Ok(list_peers(peers_dir)?
         .into_iter()

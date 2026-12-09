@@ -6025,3 +6025,94 @@ async fn the_peer_report_distinguishes_not_narrowed_from_narrowed_to_nothing() {
         "a peer narrowed to nothing must report [], not null"
     );
 }
+
+/// **The owner narrows a peer, and reading it back says what was written.**
+///
+/// Three properties, and the third is the one that keeps the console honest:
+///
+/// 1. A grant list is stored and reported back — the console can write and then read its own write.
+/// 2. `null` removes the narrowing; `[]` narrows to nothing. They round-trip as themselves, because
+///    the report and the writer use the same distinction in both directions.
+/// 3. **A name that does not exist yet is accepted**: a grant is a statement of intent, and
+///    validating against today's sessions would forbid narrowing a peer on a session about to be
+///    created. The intersection filters at read time, so a stale grant grants nothing.
+#[tokio::test]
+async fn the_owner_narrows_a_peer_and_reads_it_back() {
+    let state = test_state();
+    let peer = test_state();
+    let fingerprint = register_peer_at_level(&state, &peer, "write", Some("http://127.0.0.1:1"));
+    let path = format!("/api/federation/peers/{fingerprint}/sessions");
+    let router = local_router(state.clone());
+
+    // 1. Narrow to two sessions, one of them not created yet.
+    let body = serde_json::json!({
+        "sessions": [
+            { "name": "work", "level": "read" },
+            { "name": "not-created-yet", "level": "write" },
+        ]
+    })
+    .to_string();
+    let (status, reply) = call(&router, put_json(&path, None, serde_json::from_str(&body).unwrap())).await;
+    assert_eq!(status, StatusCode::OK, "the owner may narrow: {reply}");
+    let written: serde_json::Value = serde_json::from_str(&reply).expect("json");
+    assert_eq!(
+        written["sessions"],
+        serde_json::Value::Array(vec![
+            serde_json::json!({ "name": "work", "level": "read" }),
+            serde_json::json!({ "name": "not-created-yet", "level": "write" }),
+        ]),
+        "the report must carry what was written, including a name that does not exist yet: {reply}"
+    );
+
+    // 2a. `[]` narrows to nothing, and reads back as `[]` -- not as `null`.
+    let (status, reply) = call(&router, put_json(&path, None, serde_json::json!({ "sessions": [] }))).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&reply).unwrap()["sessions"],
+        serde_json::json!([]),
+        "narrowed to nothing must read back as [], not as null: {reply}"
+    );
+
+    // 2b. `null` removes it, and reads back as `null`.
+    let (status, reply) = call(&router, put_json(&path, None, serde_json::json!({ "sessions": null }))).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&reply).unwrap()["sessions"],
+        serde_json::Value::Null,
+        "removing the narrowing must read back as null, not as []: {reply}"
+    );
+
+    // And it survived on disk, not only in the answer.
+    let on_disk: crate::peers::PeerMeta = serde_json::from_str(
+        &std::fs::read_to_string(state.data_dir.join("peers").join(&fingerprint).join("meta.json")).expect("meta"),
+    )
+    .expect("parse");
+    assert_eq!(on_disk.sessions, None, "the stored record must say «not narrowed» too");
+}
+
+/// **An unknown level is refused, not stored.**
+///
+/// `permits` would filter a level it does not know, so storing one would silently mean `read` — a
+/// permission the owner did not choose. Refusing keeps the record honest about its own meaning.
+#[tokio::test]
+async fn an_unknown_session_level_is_refused() {
+    let state = test_state();
+    let peer = test_state();
+    let fingerprint = register_peer_at_level(&state, &peer, "write", Some("http://127.0.0.1:1"));
+    let path = format!("/api/federation/peers/{fingerprint}/sessions");
+    let router = local_router(state.clone());
+
+    let (status, reply) = call(
+        &router,
+        put_json(&path, None, serde_json::json!({ "sessions": [{ "name": "work", "level": "admin" }] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "an unknown level must be refused: {reply}");
+
+    // And nothing was written.
+    let on_disk: crate::peers::PeerMeta = serde_json::from_str(
+        &std::fs::read_to_string(state.data_dir.join("peers").join(&fingerprint).join("meta.json")).expect("meta"),
+    )
+    .expect("parse");
+    assert_eq!(on_disk.sessions, None, "a refused update must leave the record untouched: {on_disk:?}");
+}

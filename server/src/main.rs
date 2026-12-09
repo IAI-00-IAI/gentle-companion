@@ -2275,6 +2275,86 @@ async fn api_federation_identity(
 /// that peer alone, in the same shape as one element of the list: the console updates one
 /// row, and answering with the whole registry would make it diff a list to find which row
 /// changed.
+/// **`PUT /api/federation/peers/{fingerprint}/sessions` — the owner narrows a peer.**
+///
+/// Console only: it lives in `local_router`, behind `require_console_origin`, and is **not** in
+/// `FEDERATION_ROUTES`. This is the owner of the machine deciding what a peer may see, and a peer
+/// deciding it for itself would be the peer granting itself permission.
+///
+/// Body: `{ "sessions": [ {"name": "...", "level": "read"|"write"} ] | null }`. **`null` removes the
+/// narrowing**, which is different from `[]`, which narrows the peer to nothing -- the same
+/// distinction the peer report carries, kept the same in both directions so a read-back matches
+/// what was written.
+///
+/// **A name is not validated against the catalogue.** A grant naming a session that does not exist
+/// yet is a statement of intent, and validating against today's names would forbid narrowing a peer
+/// on a session the owner is about to create. The intersection filters at read time, so a stale
+/// grant grants nothing. **The level is validated**, because a level nobody can interpret would be
+/// filtered out by `permits` and silently become `read` -- a permission the owner did not choose.
+async fn api_federation_set_sessions(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    axum::extract::Path(tail): axum::extract::Path<String>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    let Some(fingerprint) = tail.strip_suffix("/sessions") else {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({
+                "error": "a fingerprint is 64 lowercase hex characters, followed by /sessions"
+            })),
+        )
+            .into_response();
+    };
+    if !is_fingerprint(fingerprint) {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "a fingerprint is 64 lowercase hex characters" })),
+        )
+            .into_response();
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Grants {
+        /// Absent and `null` both mean «remove the narrowing»: the field is the whole answer, so a
+        /// body without it cannot accidentally narrow a peer to nothing.
+        #[serde(default)]
+        sessions: Option<Vec<peers::SessionGrant>>,
+    }
+    let grants: Grants = match serde_json::from_slice(&body) {
+        Ok(grants) => grants,
+        Err(error) => {
+            return (axum::http::StatusCode::BAD_REQUEST, format!("invalid body: {error}")).into_response()
+        }
+    };
+
+    match peers::set_session_grants(&state.data_dir.join("peers"), fingerprint, grants.sessions) {
+        Ok(peer) => {
+            // The registry changed and the allow list did not: grants govern sessions, not who may
+            // open the tunnel, so no reload is due here. Said explicitly so a later reader does not
+            // add one «for symmetry» and drop every open tunnel for a permission change.
+            (axum::http::StatusCode::OK, axum::Json(peer_report(&peer, None, NOT_MEASURED_REASON)))
+                .into_response()
+        }
+        Err(peers::SetGrantsError::Absent { .. }) => (
+            axum::http::StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({ "error": "no peer with that fingerprint is registered" })),
+        )
+            .into_response(),
+        Err(error @ peers::SetGrantsError::Invalid { .. }) => (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+        Err(error) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 async fn api_federation_measure(
     axum::extract::State(state): axum::extract::State<AppState>,
     axum::extract::Path(tail): axum::extract::Path<String>,
@@ -2482,7 +2562,15 @@ fn local_router(state: AppState) -> Router {
         // shares the pattern because a single-segment route cannot coexist with a catch-all
         // in axum's matcher; its handler accepts a whole tail only when it is a fingerprint,
         // and so does `accept-key`.
-        .route("/api/federation/peers/{*tail}", post(api_federation_measure).delete(api_federation_remove_peer))
+        // `PUT .../{fingerprint}/sessions` shares the catch-all for the same matcher reason
+        // `accept-key` does: a single-segment pattern cannot coexist with it. The suffix decides,
+        // exactly as it does for the POST side.
+        .route(
+            "/api/federation/peers/{*tail}",
+            post(api_federation_measure)
+                .delete(api_federation_remove_peer)
+                .put(api_federation_set_sessions),
+        )
         .route("/api/shutdown", post(shutdown_daemon))
         .route("/ws/browser", get(browser_ws))
         .route("/ws/bridge/{session_id}", get(bridge_ws))
