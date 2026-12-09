@@ -1560,22 +1560,36 @@ async fn federation_sessions(
     };
 
     // Only what the owner already shares, in a stable order so two reads agree.
-    let mut shared: Vec<String> = state
-        .sessions
-        .read()
-        .await
+    // The ids are the keys and drive the intersection; the labels ride along for display only.
+    let held = state.sessions.read().await;
+    let mut shared: Vec<String> = held
         .iter()
         .filter(|(_, session)| {
             session.snapshot.get("remoteEnabled").and_then(serde_json::Value::as_bool) == Some(true)
         })
-        .map(|(name, _)| name.clone())
+        .map(|(id, _)| id.clone())
         .collect();
     shared.sort();
+    // **The alias is the legible name this daemon shows for the session, and it is presentation
+    // only.** It is emitted beside the id and never accepted in its place: a grant naming the alias
+    // would name a session this daemon cannot find, which is the defect that cost a rename already.
+    // Absent when the session has no name yet, and the caller must cope with that.
+    let aliases: std::collections::HashMap<String, String> = held
+        .iter()
+        .filter_map(|(id, session)| {
+            let alias = session.snapshot.get("name").and_then(serde_json::Value::as_str)?;
+            (!alias.is_empty()).then(|| (id.clone(), alias.to_string()))
+        })
+        .collect();
+    drop(held);
 
     let visible = visible_sessions(&shared, &caller.level, record.meta.sessions.as_deref());
     let reports: Vec<serde_json::Value> = visible
         .into_iter()
-        .map(|(id, level)| serde_json::json!({ "id": id, "level": level }))
+        .map(|(id, level)| {
+            let alias = aliases.get(&id).cloned();
+            serde_json::json!({ "id": id, "alias": alias, "level": level })
+        })
         .collect();
 
     axum::Json(serde_json::json!({
@@ -2342,7 +2356,11 @@ async fn api_federated_sessions(axum::extract::State(state): axum::extract::Stat
                 row["sessions"] = serde_json::json!(answer
                     .sessions
                     .iter()
-                    .map(|session| serde_json::json!({ "id": session.id, "level": session.level }))
+                    .map(|session| serde_json::json!({
+                        "id": session.id,
+                        "alias": session.alias,
+                        "level": session.level
+                    }))
                     .collect::<Vec<_>>());
             }
             // Something answered and it is not the peer: the distinction that keeps «shares

@@ -261,6 +261,12 @@ pub fn whoami(endpoint: &str, identity: &Identity, timeout: Duration) -> Result<
 pub struct RemoteSession {
     /// The session's `id`, not its display name: see `peers::SessionGrant::id`.
     pub id: String,
+    /// The legible name the peer shows for this session, when it has one.
+    ///
+    /// **Presentation only.** It is never a key: a grant or a route naming the alias would name a
+    /// session the peer cannot find. `None` from a peer that does not send it yet, which is not an
+    /// error -- the id alone is enough to act.
+    pub alias: Option<String>,
     /// Already narrowed by the peer: it computed the intersection, so this side never has to.
     pub level: String,
 }
@@ -371,7 +377,8 @@ pub fn sessions(
         if !crate::config::FEDERATION_LEVELS.contains(&level) {
             return Err(CallFailure::Malformed(format!("unknown level {level:?}")));
         }
-        sessions.push(RemoteSession { id: id.to_string(), level: level.to_string() });
+        let alias = entry["alias"].as_str().filter(|alias| !alias.is_empty()).map(str::to_string);
+        sessions.push(RemoteSession { id: id.to_string(), alias, level: level.to_string() });
     }
 
     Ok(SessionsAnswer { fingerprint: answered.to_string(), narrowed, sessions })
