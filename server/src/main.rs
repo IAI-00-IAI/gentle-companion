@@ -1579,6 +1579,15 @@ async fn federation_sessions(
         .collect();
 
     axum::Json(serde_json::json!({
+        // **Who is answering, so the caller can prove it.** Without this, an empty list from a
+        // captive portal and an empty list from the peer are the same bytes, and the console would
+        // report «shares nothing» about a machine it never reached. `whoami` already answers this
+        // way for the same reason; `sessions` inherits the shape because it inherits the risk.
+        "fingerprint": state
+            .identity
+            .as_ref()
+            .map(|identity| identity.fingerprint())
+            .unwrap_or_default(),
         // Stated so a reader can tell «narrowed to nothing» from «no narrowing and nothing
         // shared»: an empty list with `narrowed: true` means the grant names no shared session.
         "narrowed": record.meta.sessions.is_some(),
@@ -2275,6 +2284,96 @@ async fn api_federation_identity(
 /// that peer alone, in the same shape as one element of the list: the console updates one
 /// row, and answering with the whole registry would make it diff a list to find which row
 /// changed.
+/// **One row per peer: what it shares, and — when it did not answer — which kind of silence.**
+///
+/// Three outcomes, and the third is the one that must not be collapsed into an empty list:
+///
+/// ```text
+/// unreachable    -- never got an answer
+/// not-federation -- something answered, and it is not who we expected (a portal, a proxy, a
+///                   machine answering under another name)
+/// answered       -- the peer answered, proved its fingerprint, and listed what it shares (possibly
+///                   nothing)
+/// ```
+///
+/// Only `answered` says anything about sessions. A captive portal returning `{"sessions":[]}` and a
+/// peer that shares nothing are the same bytes, and the client tells them apart by the fingerprint
+/// in the answer -- which is why that field exists.
+///
+/// **Per peer, not all-or-nothing.** A peer that is down must not hide three that answer.
+async fn api_federated_sessions(axum::extract::State(state): axum::extract::State<AppState>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    let registry = match peers::list_peers(&state.data_dir.join("peers")) {
+        Ok(peers) => peers,
+        Err(error) => return peer_registry_unreadable(&error),
+    };
+    let identity = state.identity.clone();
+    let timeout = FEDERATION_PROBE_TIMEOUT;
+
+    let mut rows = Vec::with_capacity(registry.len());
+    for peer in registry {
+        let base = serde_json::json!({
+            "fingerprint": peer.fingerprint,
+            "label": peer.meta.label,
+            "level": peer.meta.level,
+        });
+        let (Some(endpoint), Some(identity)) = (peer.meta.endpoint.clone(), identity.clone()) else {
+            // No endpoint is not a failure: it is a peer this daemon never learned how to reach.
+            // Reporting it as `unreachable` would blame the peer for a missing address.
+            let mut row = base;
+            row["state"] = serde_json::json!("unreachable");
+            row["reason"] = serde_json::json!("no endpoint registered, so there is nowhere to ask");
+            row["sessions"] = serde_json::Value::Null;
+            rows.push(row);
+            continue;
+        };
+        let expected = peer.fingerprint.clone();
+        let answer = tokio::task::spawn_blocking(move || {
+            federation_client::sessions(&endpoint, &identity, &expected, timeout)
+        })
+        .await;
+
+        let mut row = base;
+        match answer {
+            Ok(Ok(answer)) => {
+                row["state"] = serde_json::json!("answered");
+                row["narrowed"] = serde_json::json!(answer.narrowed);
+                row["sessions"] = serde_json::json!(answer
+                    .sessions
+                    .iter()
+                    .map(|session| serde_json::json!({ "name": session.name, "level": session.level }))
+                    .collect::<Vec<_>>());
+            }
+            // Something answered and it is not the peer: the distinction that keeps «shares
+            // nothing» from meaning «I never spoke to it».
+            Ok(Err(federation_client::CallFailure::Malformed(reason))) => {
+                row["state"] = serde_json::json!("not-federation");
+                row["reason"] = serde_json::json!(reason);
+                row["sessions"] = serde_json::Value::Null;
+            }
+            Ok(Err(federation_client::CallFailure::Refused(status))) => {
+                row["state"] = serde_json::json!("not-federation");
+                row["reason"] = serde_json::json!(format!("refused with {status}"));
+                row["sessions"] = serde_json::Value::Null;
+            }
+            Ok(Err(error)) => {
+                row["state"] = serde_json::json!("unreachable");
+                row["reason"] = serde_json::json!(format!("{error:?}"));
+                row["sessions"] = serde_json::Value::Null;
+            }
+            Err(_) => {
+                row["state"] = serde_json::json!("unreachable");
+                row["reason"] = serde_json::json!("the probe task did not finish");
+                row["sessions"] = serde_json::Value::Null;
+            }
+        }
+        rows.push(row);
+    }
+
+    axum::Json(serde_json::json!({ "peers": rows })).into_response()
+}
+
 /// **`PUT /api/federation/peers/{fingerprint}/sessions` — the owner narrows a peer.**
 ///
 /// Console only: it lives in `local_router`, behind `require_console_origin`, and is **not** in
@@ -2565,6 +2664,9 @@ fn local_router(state: AppState) -> Router {
         // `PUT .../{fingerprint}/sessions` shares the catch-all for the same matcher reason
         // `accept-key` does: a single-segment pattern cannot coexist with it. The suffix decides,
         // exactly as it does for the POST side.
+        // The aggregated view: one row per registered peer, each asked separately so one peer that
+        // is down does not hide three that answer.
+        .route("/api/federation/sessions", get(api_federated_sessions))
         .route(
             "/api/federation/peers/{*tail}",
             post(api_federation_measure)

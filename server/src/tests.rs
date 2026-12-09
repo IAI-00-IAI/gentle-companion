@@ -6116,3 +6116,93 @@ async fn an_unknown_session_level_is_refused() {
     .expect("parse");
     assert_eq!(on_disk.sessions, None, "a refused update must leave the record untouched: {on_disk:?}");
 }
+
+/// **Three states, and the third must not collapse into "shares nothing".**
+///
+/// A portal that answers `{"sessions":[]}`, a machine that answers as someone else, and a peer that
+/// genuinely shares nothing produce the same empty list. Only the third says anything about
+/// sessions; the other two say «I did not reach the peer». The client separates them by the
+/// fingerprint in the answer, which is the only field that can.
+///
+/// The fake endpoints here are raw TCP: one answers non-JSON, one answers valid JSON under the
+/// wrong fingerprint, and one does not answer at all.
+#[tokio::test]
+async fn a_peer_that_did_not_answer_is_not_a_peer_that_shares_nothing() {
+    let state = test_state();
+    let host_identity = state.identity.clone().expect("identity");
+
+    // A responder that writes a canned body and closes.
+    async fn canned(body: &'static str) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                if let Ok((mut socket, _)) = listener.accept().await {
+                    use tokio::io::AsyncWriteExt;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                }
+            }
+        });
+        addr
+    }
+
+    // A portal: HTML, not JSON.
+    let portal = canned("<html>log in to continue</html>").await;
+    // A machine answering under a different fingerprint: valid JSON, not this peer's identity.
+    let impostor = canned(
+        r#"{"fingerprint":"0000000000000000000000000000000000000000000000000000000000000000","narrowed":false,"sessions":[]}"#,
+    )
+    .await;
+
+    let portal_peer = test_state();
+    let impostor_peer = test_state();
+    let silent_peer = test_state();
+
+    register_peer_at_level(&state, &portal_peer, "write", Some(&format!("http://{portal}")));
+    register_peer_at_level(&state, &impostor_peer, "write", Some(&format!("http://{impostor}")));
+    // A closed port: bound and dropped, so nothing listens.
+    let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind").local_addr().expect("addr");
+    register_peer_at_level(&state, &silent_peer, "write", Some(&format!("http://{dead}")));
+
+    let (status, body) = call(&local_router(state.clone()), get("/api/federation/sessions", None, None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+    let rows = answer["peers"].as_array().expect("peers");
+
+    let state_of = |fingerprint: &str| -> serde_json::Value {
+        rows.iter()
+            .find(|row| row["fingerprint"] == fingerprint)
+            .unwrap_or_else(|| panic!("no row for {fingerprint}: {body}"))["state"]
+            .clone()
+    };
+
+    let portal_fp = portal_peer.identity.as_ref().expect("identity").fingerprint();
+    let impostor_fp = impostor_peer.identity.as_ref().expect("identity").fingerprint();
+    let silent_fp = silent_peer.identity.as_ref().expect("identity").fingerprint();
+
+    // The portal answered with HTML: reached something, not the federation.
+    assert_eq!(state_of(&portal_fp), "not-federation", "HTML is not a federation answer: {body}");
+    // Valid JSON under another fingerprint: also not the peer, and NOT an empty list.
+    assert_eq!(
+        state_of(&impostor_fp),
+        "not-federation",
+        "an answer under the wrong fingerprint is not «shares nothing»: {body}"
+    );
+    // Nothing listening: unreachable, not «shares nothing».
+    assert_eq!(state_of(&silent_fp), "unreachable", "a closed port is not an empty list: {body}");
+
+    // And none of the three claimed to know anything about sessions.
+    for row in rows {
+        assert_eq!(
+            row["sessions"],
+            serde_json::Value::Null,
+            "a peer we did not speak to must not carry a session list: {row}"
+        );
+    }
+    let _ = host_identity;
+}
