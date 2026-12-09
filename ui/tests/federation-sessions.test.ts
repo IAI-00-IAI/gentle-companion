@@ -1,0 +1,219 @@
+// Reading the daemon's answer about federated sessions, and about a peer's grants.
+// Run: node --test --experimental-strip-types --no-warnings ui/tests/federation-sessions.test.ts
+//
+// The producer classifies. This file reads what it said and refuses to invent anything: that
+// refusal is the whole point, because two clients that classify will classify differently and
+// neither can then be trusted about the same peer.
+//
+// The shapes are CODY's contract (`6617348`), read from `api_federated_sessions`, `peer_report`
+// and `api_federation_set_sessions` -- not invented here. Field names especially: a guess at
+// `outcome` where the daemon says `state` reads as `undefined` and the screen quietly shows the
+// wrong thing.
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  grantSummaryKey,
+  grantsBody,
+  isAboutSessions,
+  readFederatedPeer,
+  readPeerGrant,
+  readSessions,
+  readSharedCandidates,
+  sessionLevelKey,
+  stateKey
+} from '../src/lib/federation-sessions.ts';
+
+const fingerprint = 'd3b92f19'.repeat(8);
+
+// --- the federated-sessions answer ---------------------------------------------------------
+
+test('an answered peer is read with the levels its daemon computed', () => {
+  const row = readFederatedPeer({
+    fingerprint,
+    label: 'ricardoHP',
+    level: 'write',
+    state: 'answered',
+    narrowed: true,
+    sessions: [
+      { name: 'work', level: 'read' },
+      { name: 'otra', level: 'write' }
+    ]
+  });
+  assert.equal(row?.state, 'answered');
+  assert.equal(row?.narrowed, true);
+  assert.deepEqual(row?.sessions, [
+    { name: 'work', level: 'read' },
+    { name: 'otra', level: 'write' }
+  ]);
+  assert.equal(isAboutSessions(row!.state), true);
+});
+
+test('answered with an empty list is the ONLY "shares nothing" there is', () => {
+  const row = readFederatedPeer({ fingerprint, state: 'answered', narrowed: true, sessions: [] });
+  assert.equal(row?.state, 'answered');
+  assert.deepEqual(row?.sessions, []);
+  assert.equal(isAboutSessions(row!.state), true);
+});
+
+test('not-federation carries no session list, and must never read as "shares nothing"', () => {
+  // A portal, a proxy, another machine. Nobody spoke to the peer, so nothing was learned about
+  // its sessions -- and painting an empty list here says the opposite of what happened.
+  const row = readFederatedPeer({
+    fingerprint,
+    state: 'not-federation',
+    reason: 'answered as X, expected Y',
+    sessions: null
+  });
+  assert.equal(row?.state, 'not-federation');
+  assert.equal(row?.sessions, null, 'null, not []');
+  assert.equal(row?.reason, 'answered as X, expected Y');
+  assert.equal(isAboutSessions(row!.state), false);
+});
+
+test('unreachable carries no session list either', () => {
+  const row = readFederatedPeer({ fingerprint, state: 'unreachable', reason: 'NoConnection', sessions: null });
+  assert.equal(row?.sessions, null);
+  assert.equal(isAboutSessions(row!.state), false);
+});
+
+test('the client never derives the state: a list beside "unreachable" does not win', () => {
+  // The producer said nothing came back. A spare field is not evidence against the field that
+  // decides.
+  const row = readFederatedPeer({
+    fingerprint,
+    state: 'unreachable',
+    sessions: [{ name: 'work', level: 'read' }]
+  });
+  assert.equal(row?.state, 'unreachable');
+  assert.equal(row?.sessions, null, 'sessions are read only when the producer said it answered');
+});
+
+test('a state this build does not know stays unknown, never folded into a known one', () => {
+  const row = readFederatedPeer({ fingerprint, state: 'rate-limited', sessions: [] });
+  assert.equal(row?.state, 'unknown');
+  assert.equal(isAboutSessions(row!.state), false);
+});
+
+test('a row with no fingerprint is dropped: nothing to attribute the answer to', () => {
+  assert.equal(readFederatedPeer({ state: 'answered' }), null);
+  assert.equal(readFederatedPeer({ fingerprint: '', state: 'answered' }), null);
+  assert.equal(readFederatedPeer(null), null);
+  assert.equal(readFederatedPeer('nonsense'), null);
+});
+
+test('a malformed session entry is dropped, never shown with a guessed level', () => {
+  const row = readFederatedPeer({
+    fingerprint,
+    state: 'answered',
+    narrowed: false,
+    sessions: [{ name: 'good', level: 'read' }, { name: '', level: 'write' }, { name: 'no-level' }, null, 'x']
+  });
+  assert.deepEqual(row?.sessions, [{ name: 'good', level: 'read' }]);
+});
+
+test('the four states get four different sentences', () => {
+  const keys = new Set([
+    stateKey('answered'),
+    stateKey('not-federation'),
+    stateKey('unreachable'),
+    stateKey('unknown')
+  ]);
+  assert.equal(keys.size, 4, 'one sentence each, or the reader cannot tell them apart');
+  assert.equal(stateKey('answered'), 'federation.sessions.empty');
+});
+
+// --- the peer row, where null and [] are opposite ------------------------------------------
+
+test('null means not narrowed, and it must survive as null', () => {
+  // The only place in this feature where a null means "everything". Turning it into [] would say
+  // the owner granted no sessions, which is the opposite.
+  const row = readPeerGrant({ fingerprint, label: 'ricardoHP', level: 'write', sessions: null });
+  assert.equal(row?.sessions, null);
+  assert.equal(grantSummaryKey(row!.sessions), 'federation.sessions.grant.unrestricted');
+});
+
+test('an empty list means narrowed to none', () => {
+  const row = readPeerGrant({ fingerprint, sessions: [] });
+  assert.deepEqual(row?.sessions, []);
+  assert.equal(grantSummaryKey(row!.sessions), 'federation.sessions.grant.empty');
+});
+
+test('a list of grants is read per session', () => {
+  const row = readPeerGrant({ fingerprint, sessions: [{ name: 'work', level: 'read' }] });
+  assert.deepEqual(row?.sessions, [{ name: 'work', level: 'read' }]);
+  assert.equal(grantSummaryKey(row!.sessions), 'federation.sessions.grant.list');
+});
+
+test('an absent sessions field is read as null, not as an empty grant', () => {
+  // A daemon that does not have the field yet is a daemon with no narrowing, not one that
+  // granted nothing.
+  const row = readPeerGrant({ fingerprint });
+  assert.equal(row?.sessions, null);
+});
+
+// --- writing ------------------------------------------------------------------------------
+
+test('the PUT body keeps null and [] apart, because the daemon does', () => {
+  // Un-narrowing and narrowing to nothing are different requests and neither may be guessed.
+  assert.equal(grantsBody(null), '{"sessions":null}');
+  assert.equal(grantsBody([]), '{"sessions":[]}');
+  assert.equal(grantsBody([{ name: 'work', level: 'read' }]), '{"sessions":[{"name":"work","level":"read"}]}');
+});
+
+// --- words --------------------------------------------------------------------------------
+
+test('write on another machine gets its own words, not a reused "Write"', () => {
+  assert.equal(sessionLevelKey('write'), 'federation.session.level.write');
+  assert.notEqual(sessionLevelKey('write'), 'federation.level.write');
+  assert.equal(sessionLevelKey('read'), 'federation.session.level.read');
+});
+
+test('an unknown level stays unknown instead of being folded into one this build knows', () => {
+  assert.equal(sessionLevelKey('admin'), 'federation.session.level.unknown');
+  assert.equal(sessionLevelKey(null), 'federation.session.level.none');
+  assert.equal(sessionLevelKey(''), 'federation.session.level.none');
+});
+
+test('sessions that are not an array are no sessions, not a crash', () => {
+  assert.deepEqual(readSessions(null), []);
+  assert.deepEqual(readSessions({ name: 'x', level: 'read' }), []);
+  assert.deepEqual(readSessions(undefined), []);
+});
+
+// --- the candidates the editor offers ------------------------------------------------------
+//
+// The list comes from `GET /api/sessions`, which already answers it, so no route was added: a
+// second answer to one question is one that goes stale.
+//
+// **The identifier is `id`, not `name`, and that was measured.** `valid_session_id` accepts only
+// alphanumerics, `-` and `_`; `GET /api/sessions/<uuid>/activity` answers 200 and
+// `GET /api/sessions/ORQFed/activity` answers 404. A grant carrying the readable name would name
+// a session the daemon cannot find, and the whole narrowing would silently grant nothing.
+
+test('a shared session is a candidate by id, labelled with its name', () => {
+  const candidate = readSharedCandidates({ id: '01a25363-b25e-718a-924e-c06fc93d6e20', name: 'ORQFed', remoteEnabled: true });
+  assert.deepEqual(candidate, { id: '01a25363-b25e-718a-924e-c06fc93d6e20', name: 'ORQFed' });
+});
+
+test('a session that is not shared is not a candidate', () => {
+  assert.equal(readSharedCandidates({ id: 'x', name: 'y', remoteEnabled: false }), null);
+  // Absent is not `true`: a snapshot without the flag is not a shared session.
+  assert.equal(readSharedCandidates({ id: 'x', name: 'y' }), null);
+});
+
+test('a session with no id is not a candidate, however well named', () => {
+  // The name does not resolve, so an entry keyed by it could not be granted.
+  assert.equal(readSharedCandidates({ name: 'ORQFed', remoteEnabled: true }), null);
+  assert.equal(readSharedCandidates({ id: '', name: 'ORQFed', remoteEnabled: true }), null);
+});
+
+test('a session with no readable name is still a candidate, labelled by its id', () => {
+  assert.deepEqual(readSharedCandidates({ id: 'abc-123', remoteEnabled: true }), { id: 'abc-123', name: null });
+});
+
+test('nonsense is not a candidate', () => {
+  assert.equal(readSharedCandidates(null), null);
+  assert.equal(readSharedCandidates('x'), null);
+  assert.equal(readSharedCandidates([]), null);
+});
