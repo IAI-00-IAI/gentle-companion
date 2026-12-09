@@ -273,3 +273,39 @@ test('the aggregate says `fetch`, and an absent field is unknown -- never answer
   const oldField = readFederatedPeer({ fingerprint, state: 'answered', sessions: [] });
   assert.equal(oldField?.fetch, 'unknown', 'the old name is not read: it would hide the rename');
 });
+
+// --- pending questions: three states, and the third is the one that gets lost ----------------
+//
+// `9fd09aa8` added `pendingAsks` to the federated list. The route OMITS the field when it cannot
+// tell, rather than sending `0`, so the three states arrive intact:
+//
+//   0          none open, which is a fact
+//   n > 0      n open
+//   absent     this console does not know -- NOT zero
+//
+// A screen that defaulted the field would say «nothing pending» about a session it knows nothing
+// about, which is the same inversion as `null` vs `[]` and as `unreachable` vs `shares nothing`.
+
+test('a count of zero is a fact and survives as zero', () => {
+  const row = readFederatedPeer({ fingerprint, fetch: 'answered', narrowed: false, sessions: [{ id: 's-1', level: 'read', pendingAsks: 0 }] });
+  assert.equal(row?.sessions?.[0].pendingAsks, 0, 'zero is kept, not dropped');
+});
+
+test('a positive count survives', () => {
+  const row = readFederatedPeer({ fingerprint, fetch: 'answered', narrowed: false, sessions: [{ id: 's-1', level: 'read', pendingAsks: 3 }] });
+  assert.equal(row?.sessions?.[0].pendingAsks, 3);
+});
+
+test('an absent count stays absent, and never becomes zero', () => {
+  // This is the whole point: the peer did not say, and saying "none" would be a claim it did not make.
+  const row = readFederatedPeer({ fingerprint, fetch: 'answered', narrowed: false, sessions: [{ id: 's-1', level: 'read' }] });
+  assert.equal(row?.sessions?.[0].pendingAsks, undefined);
+  assert.notEqual(row?.sessions?.[0].pendingAsks, 0);
+});
+
+test('a nonsensical count is treated as not said, not as a number', () => {
+  for (const bad of ['2', -1, null, Number.NaN, {}]) {
+    const row = readFederatedPeer({ fingerprint, fetch: 'answered', narrowed: false, sessions: [{ id: 's-1', level: 'read', pendingAsks: bad }] });
+    assert.equal(row?.sessions?.[0].pendingAsks, undefined, `pendingAsks: ${JSON.stringify(bad)} is not a count`);
+  }
+});

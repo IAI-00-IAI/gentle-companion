@@ -59,7 +59,8 @@
         peer,
         fingerprint: row.fingerprint,
         id: session.id,
-        level: session.level
+        level: session.level,
+        pendingAsks: session.pendingAsks
       }))
     )
   );
@@ -135,6 +136,7 @@ $effect(() => { $langStore; });
               level={entry.level}
               localName={isLocalAlias(null, aliases, entry.fingerprint, entry.id)}
               fingerprint={entry.fingerprint}
+              pendingAsks={entry.pendingAsks}
             />
           </li>
         {/each}
@@ -163,6 +165,7 @@ $effect(() => { $langStore; });
               level={entry.level}
               localName={isLocalAlias(null, aliases, entry.fingerprint, entry.id)}
               fingerprint={entry.fingerprint}
+              pendingAsks={entry.pendingAsks}
             />
           </li>
         {/each}
