@@ -1598,6 +1598,23 @@ async fn federation_sessions(
             (!alias.is_empty()).then(|| (id.clone(), alias.to_string()))
         })
         .collect();
+    // **How many questions the peer's agent is waiting on, never the questions themselves.**
+    //
+    // `asks` is a snapshot field (`src/bridge.ts:56` writes `asks: []`, and `automation.rs` too), so
+    // the count is already the peer's own answer. **Absent stays absent**: a snapshot with no `asks`
+    // means the peer does not say, which is not the same as `0` open -- the `null` vs `[]`
+    // distinction, in its fourth place.
+    //
+    // The **content** is deliberately not sent: answering needs `ask_answer`, which is a deferred
+    // row, and until then a federated row only needs to show that a question is open. The question
+    // text is session content, and this route has never carried any.
+    let pending_asks: std::collections::HashMap<String, usize> = held
+        .iter()
+        .filter_map(|(id, session)| {
+            let asks = session.snapshot.get("asks")?.as_array()?;
+            Some((id.clone(), asks.len()))
+        })
+        .collect();
     drop(held);
 
     let visible = visible_sessions(&shared, &caller.level, record.meta.sessions.as_deref());
@@ -1605,7 +1622,15 @@ async fn federation_sessions(
         .into_iter()
         .map(|(id, level)| {
             let alias = aliases.get(&id).cloned();
-            serde_json::json!({ "id": id, "alias": alias, "level": level })
+            // Present when the peer said, absent when it did not: `0` is «none open», missing is
+            // «no lo sé», and a screen that showed them the same would say «nada pendiente» about a
+            // session it knows nothing about.
+            let pending = pending_asks.get(&id).map(|count| serde_json::json!(count));
+            let mut row = serde_json::json!({ "id": id, "alias": alias, "level": level });
+            if let Some(pending) = pending {
+                row["pendingAsks"] = pending;
+            }
+            row
         })
         .collect();
 

@@ -6838,3 +6838,74 @@ fn every_bridged_operation_names_a_declared_federated_route() {
     );
     let _ = Access::Write; // the access comparison above is the assertion that matters
 }
+
+/// **A federated row says how many questions are open, and says nothing when the peer does not.**
+///
+/// `asks` is a snapshot field the peer writes (`src/bridge.ts:56`, and `automation.rs` in Rust), so its
+/// length is the peer's own answer. **The three states must stay three:** a number means «this many
+/// open», `0` means «none open», and the field **absent** means «the peer does not say». A screen that
+/// rendered absent as `0` would report «nothing pending» about a session it knows nothing about.
+///
+/// **The content never travels.** Answering needs `ask_answer`, a deferred row, and until then the row
+/// only has to show that a question is open. The question text is session content, and this list has
+/// never carried any.
+#[tokio::test]
+async fn a_federated_row_counts_open_questions_and_omits_them_when_unknown() {
+    let host = test_state();
+    let guest = test_state();
+    let with_asks = "01a25363-ebf5-7028-9a6a-0b3842682f58";
+    let no_asks = "01a25363-ebf5-7028-9a6a-0b3842682f59";
+    let unknown = "01a25363-ebf5-7028-9a6a-0b3842682f5a";
+
+    let session = |id: &str, extra: serde_json::Value| crate::Session {
+        snapshot: {
+            let mut snapshot = serde_json::json!({ "id": id, "remoteEnabled": true });
+            if let (Some(into), Some(from)) = (snapshot.as_object_mut(), extra.as_object()) {
+                for (key, value) in from {
+                    into.insert(key.clone(), value.clone());
+                }
+            }
+            snapshot
+        },
+        command_tx: None,
+    };
+
+    // Two open questions, with text that must not cross.
+    host.sessions.write().await.insert(
+        with_asks.to_string(),
+        session(with_asks, serde_json::json!({ "asks": [
+            { "requestId": "a", "question": "¿SEGURO-QUE-ESTE-TEXTO-NO-CRUZA?" },
+            { "requestId": "b", "question": "y otra" }
+        ] })),
+    );
+    // None open: present and empty.
+    host.sessions.write().await.insert(no_asks.to_string(), session(no_asks, serde_json::json!({ "asks": [] })));
+    // The peer says nothing about asks at all.
+    host.sessions.write().await.insert(unknown.to_string(), session(unknown, serde_json::json!({})));
+
+    register_peer_at_level(&host, &guest, "read", Some("http://127.0.0.1:1"));
+    let router = federation_router(host.clone());
+    let (status, body) = call(&router, signed_get(&guest, "/federation/sessions")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+    let row = |id: &str| -> serde_json::Value {
+        answer["sessions"]
+            .as_array()
+            .expect("sessions")
+            .iter()
+            .find(|row| row["id"] == id)
+            .unwrap_or_else(|| panic!("no row for {id}: {body}"))
+            .clone()
+    };
+
+    assert_eq!(row(with_asks)["pendingAsks"], 2, "two open questions: {body}");
+    assert_eq!(row(no_asks)["pendingAsks"], 0, "none open is 0, not absent: {body}");
+    assert!(
+        row(unknown).get("pendingAsks").is_none(),
+        "a peer that says nothing must not be reported as «none open»: {body}"
+    );
+    assert!(
+        !body.contains("SEGURO-QUE-ESTE-TEXTO-NO-CRUZA"),
+        "the question's text is session content and must not cross: {body}"
+    );
+}
