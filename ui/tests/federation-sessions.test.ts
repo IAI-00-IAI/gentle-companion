@@ -234,3 +234,25 @@ test('the readable label with a space and a colon is not an id, and never become
   // invents one from a label -- see the candidates test above.
   assert.deepEqual(read, [{ id: 'BONSAI: Fotografia e Imagen.2', level: 'read' }]);
 });
+
+test('only an answered peer contributes sessions to the mixed list', () => {
+  // The rule the list must not lose: `not-federation` and `unreachable` say nothing about
+  // sessions. Listing an empty block under «shared» would turn «I never reached it» into «it
+  // shares nothing», which is the inversion the whole feature exists to prevent.
+  const answered = readFederatedPeer({ fingerprint, state: 'answered', narrowed: false, sessions: [{ id: 's-1', level: 'read' }] });
+  const silent = readFederatedPeer({ fingerprint: 'a1b2', state: 'unreachable', sessions: null });
+  const portal = readFederatedPeer({ fingerprint: 'c3d4', state: 'not-federation', sessions: null });
+
+  const contributes = (row: { state: string; sessions: unknown[] | null } | null) =>
+    row !== null && row.state === 'answered' && (row.sessions?.length ?? 0) > 0;
+
+  assert.equal(contributes(answered), true);
+  assert.equal(contributes(silent), false, 'a peer that did not answer contributes nothing');
+  assert.equal(contributes(portal), false, 'a portal contributes nothing');
+});
+
+test('an answered peer that shares nothing contributes no rows either', () => {
+  const empty = readFederatedPeer({ fingerprint, state: 'answered', narrowed: true, sessions: [] });
+  assert.equal(empty?.state, 'answered');
+  assert.equal((empty?.sessions?.length ?? 0) > 0, false);
+});

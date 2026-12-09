@@ -15,6 +15,15 @@
   import { errorMessage } from '#lib/toast.svelte.ts';
   import { t, langStore } from '#lib/i18n.svelte.ts';
   import {
+    aliasKey,
+    displayName,
+    isLocalAlias,
+    readAliases,
+    setAlias,
+    writeAliases,
+    type AliasMap
+  } from '#lib/federation-aliases.ts';
+  import {
     grantSummaryKey,
     grantsBody,
     isAboutSessions,
@@ -53,6 +62,40 @@
    * server intersects it when it reads.
    */
   let candidates = $state<{ id: string; name: string | null }[]>([]);
+
+  /**
+   * The names this person gave to sessions on other machines.
+   *
+   * Local on purpose: the federated route sends `{ id, level }` with no name, and a label I invent
+   * is not a fact about their machine. It is never sent back and never stored in a grant; when the
+   * owner's own alias arrives it wins over this one.
+   */
+  let aliases = $state<AliasMap>({});
+  /** The session whose alias is being edited, `<fingerprint>:<id>`, and the draft. */
+  let renaming = $state<string | null>(null);
+  let renameDraft = $state('');
+
+  $effect(() => {
+    aliases = readAliases(typeof localStorage === 'undefined' ? null : localStorage);
+  });
+
+  /** The name to show for a foreign session: theirs if the route ever sends one, else mine, else the id. */
+  function nameOfSession(fingerprint: string, id: string, resolved: string | null = null): string {
+    return displayName(resolved, aliases, fingerprint, id);
+  }
+
+  function startRename(fingerprint: string, id: string): void {
+    const key = aliasKey(fingerprint, id);
+    renaming = key;
+    renameDraft = aliases[key] ?? '';
+  }
+
+  function commitRename(fingerprint: string, id: string): void {
+    aliases = setAlias(aliases, aliasKey(fingerprint, id), renameDraft);
+    writeAliases(typeof localStorage === 'undefined' ? null : localStorage, aliases);
+    renaming = null;
+    renameDraft = '';
+  }
 
   /** The panel's own narrowing editor, one peer at a time. */
   let editing = $state<string | null>(null);
@@ -253,9 +296,33 @@
               <ul class="session-grants">
                 {#each sessionsOf(row) ?? [] as session (session.id)}
                   <li>
-                    <!-- The id an operator can match against `remoteEnabled` sessions; the
-                         daemon has no readable name for a foreign session. -->
-                    <span class="mono session-name">{session.id}</span>
+                    {#if renaming === aliasKey(row.fingerprint, session.id)}
+                      <input
+                        class="input mono alias-input"
+                        bind:value={renameDraft}
+                        aria-label={t('federation.sessions.alias.label')}
+                        onkeydown={(event) => {
+                          if (event.key === 'Enter') { event.preventDefault(); commitRename(row.fingerprint, session.id); }
+                          if (event.key === 'Escape') { event.preventDefault(); renaming = null; }
+                        }}
+                      />
+                      <button type="button" class="btn btn-ghost btn-sm" onclick={() => commitRename(row.fingerprint, session.id)}>
+                        {t('federation.sessions.alias.save')}
+                      </button>
+                    {:else}
+                      <!-- The name, and the id beside it when the name is one I typed: an alias I
+                           invented is not a fact about their machine, and only the id is. -->
+                      <span class="session-name">{nameOfSession(row.fingerprint, session.id)}</span>
+                      {#if isLocalAlias(null, aliases, row.fingerprint, session.id)}
+                        <span class="subtle mono id-tail" title={session.id}>{session.id.slice(0, 8)}</span>
+                      {/if}
+                      <button
+                        type="button"
+                        class="btn btn-ghost btn-sm"
+                        aria-label={t('federation.sessions.alias.edit')}
+                        onclick={() => startRename(row.fingerprint, session.id)}
+                      >{t('federation.sessions.alias.edit.short')}</button>
+                    {/if}
                     <!-- The level says which machine executes. Not "Write". -->
                     <span class="badge level" class:write={session.level === 'write'} title={t(sessionLevelKey(session.level) + '.hint')}>
                       {t(sessionLevelKey(session.level), { peer: nameOf(row.fingerprint) })}
@@ -267,6 +334,7 @@
           </li>
         {/each}
       </ul>
+      <p class="hint">{t('federation.sessions.alias.hint')}</p>
     {/if}
   </section>
 
@@ -449,6 +517,11 @@
 
   .id-tail {
     font-size: 0.75rem;
+  }
+
+  .alias-input {
+    min-width: 0;
+    max-width: 16rem;
   }
 
   .separate,
