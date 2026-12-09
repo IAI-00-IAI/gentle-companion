@@ -224,3 +224,39 @@ test('a write row still gets the same 404 sentence as a read row', () => {
   assert.equal(refusalKey, 'sessions.federated.error.denied');
   assert.equal(looksOwn('write'), true, 'parity of appearance does not grant access');
 });
+
+// --- writing to a federated session ---------------------------------------------------------
+//
+// The prompt body is `{ text }` and nothing else: the destination is in the path, and a second
+// name in the body would be a second claim about where it goes. The origin prefix is written by
+// the daemon that RECEIVES, so this console neither builds nor sees it.
+//
+// The composer exists only when the session's effective level is `write`. Its absence is not a
+// missing feature: it is the grant saying `read`, and `write` decides whether a prompt can be sent,
+// not what can be read.
+
+/** The body this console sends, read from the component so a change cannot pass unnoticed. */
+const feed = readFileSync(new URL('../src/lib/FederatedFeed.svelte', import.meta.url), 'utf8');
+
+test('the prompt body carries `text` and nothing else', () => {
+  assert.match(feed, /body:\s*JSON\.stringify\(\{\s*text\s*\}\)/, 'the body is { text }');
+  assert.doesNotMatch(feed, /body:\s*JSON\.stringify\(\{[^}]*session/, 'no session name in the body');
+  assert.doesNotMatch(feed, /body:\s*JSON\.stringify\(\{[^}]*fingerprint/, 'nor a fingerprint');
+});
+
+test('the composer exists only when the session can be written to', () => {
+  assert.match(feed, /\{#if canWrite\}/, 'the composer is behind the effective level');
+  assert.match(feed, /canWrite\s*=\s*false/, 'and defaults to no, so a missing prop cannot grant');
+});
+
+test('the write route is the console proxy, never a direct call to the peer', () => {
+  // The browser cannot sign: asking the peer itself would be a request the daemon must make.
+  assert.match(feed, /'\/api\/federation\/peers\/'/, 'goes through the console proxy');
+  assert.doesNotMatch(feed, /fetch\(\s*['"`]http/, 'no direct HTTP to a peer');
+});
+
+test('a refusal while sending keeps the same single 404 sentence', () => {
+  // Same rule as the feed: four causes, one answer, and the screen names none of them.
+  assert.match(feed, /status === 404 \? \{ kind: 'denied'/, '404 maps to the single refusal');
+  assert.doesNotMatch(feed, /status === 403/, 'there is no 403 to map: the peer never sends one');
+});

@@ -98,7 +98,9 @@
     </div>
 
     {#if open}
-      <FederatedFeed {fingerprint} sessionId={id} {name} {peer} />
+      <!-- `canWrite` is the session's effective level: the level decides whether a prompt can be
+           sent, not what can be read, so the feed is the same either way. -->
+      <FederatedFeed {fingerprint} sessionId={id} {name} {peer} canWrite={writes} />
     {/if}
   </div>
 </article>
