@@ -104,8 +104,52 @@ poner uno local. Un alias que miente en una fila que ejecuta en otra máquina es
 **S11** — *«una sesión compartida con permisos de escritura debería verse igual que una propia, y con la
 misma operatividad»*.
 
-**S12** — *«que se puedan comunicar entre ellas (las propias con las compartidas)… como si estuvieran en el
-mismo servidor… es solo hacer un "bridge" entre los túneles con un control de permisos»*.
+
+---
+
+## 2b. Por qué lo decidido no está materializado
+
+**Las once decisiones están tomadas y el código cubre una parte de cada una.** Eso no es un olvido
+puntual: son cuatro causas, y la primera explica sola la mayor parte.
+
+### 1. Se decidió un criterio y se implementaron verbos
+
+**S1, S9 y S11 dicen «como una propia» / «como si estuvieran en el mismo servidor».** Eso es un criterio,
+no un inventario. **Se tradujo a dos rutas —feed y prompt— escritas a mano, una por verbo.** Cada vez que
+falta algo se añade otra ruta, y la sensación de «falta algo» no desaparece porque el criterio pide una
+lista cerrada y lo que hay es una lista abierta.
+
+**Nadie escribió la tabla de equivalencias**: qué hace una sesión propia, y qué tiene que existir para que
+una federada haga lo mismo. **Sin esa tabla, cada sesión nueva se resuelve pidiendo otra cosa.**
+
+### 2. Una decisión entró en ninguna unidad: S5
+
+**S5 pide niveles en dispositivos emparejados, no sólo en peers.** **Nunca se asignó.** El trabajo se
+organizó por rutas federadas, y los dispositivos son otra superficie — `bridge.rs` y el router del
+device — que nadie tocó. **No fue una decisión de descartarla: simplemente no estaba en ninguna lista.**
+
+### 3. El orden lo marcaron los defectos, no las decisiones
+
+**Cada unidad de esta semana la abrió un fallo:** el `endpoint` que publicaba el `bind`, el `name` por
+`id`, el CSP que bloqueaba los relays, el `fetch` que se llamaba `state`, la huella que faltaba en la
+confirmación de escritura. **Se arregló lo que rompía.**
+
+**Lo que faltaba por decisión —S5, intercom, y las operaciones que hacen que una federada sea «como una
+propia»— no rompía nada, así que no generó unidad.** Es la explicación de por qué hay semanas de
+decisiones y una feature que se siente a medias.
+
+### 4. Y la mía: no comparé decisiones contra código
+
+**Las decisiones se guardaron en Engram el mismo día que se tomaron. Ninguna vez se comparó «decisión»
+contra «ruta existente», ni al cerrar una unidad ni al empezar la siguiente.**
+
+**Si esa comparación se hubiera hecho a diario, S5 habría aparecido como «decidida y no implementada» hace
+días**, en vez de descubrirse al escribir este plan. **Guardar la decisión no es seguirla; seguirla es
+tenerla al lado del código que debería cumplirla.**
+
+**Remedio, y es de proceso**: **las decisiones que se toman entran en este documento con su estado —
+`hecha`, `parcial`, `no empezada` — y el estado se actualiza al cerrar cada unidad.** **Una decisión sin
+estado es una intención.**
 
 ---
 
