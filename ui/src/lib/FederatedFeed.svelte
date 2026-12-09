@@ -14,6 +14,7 @@
 -->
 <script lang="ts">
   import Icon from './Icon.svelte';
+  import { tick } from 'svelte';
   import { ApiError, companion } from './companion.svelte.ts';
   import { t, langStore } from './i18n.svelte.ts';
   import {
@@ -43,6 +44,65 @@
   const PAGE = 50;
 
   let lines = $state<FederatedFeedLine[]>([]);
+  /** The scrolling container, for jumping and for measuring the rail marks. */
+  let listEl = $state<HTMLOListElement | null>(null);
+
+  /**
+   * Whether the reader is at the newest line.
+   *
+   * Same rule as the own session's feed: following is a decision, not a position. A feed that
+   * always pinned would fight a reader scrolling up; one that never pinned would leave them
+   * behind on every reload.
+   */
+  let following = $state(true);
+
+  function onScroll(): void {
+    const element = listEl;
+    if (!element) return;
+    following = element.scrollHeight - element.scrollTop - element.clientHeight < 48;
+  }
+
+  function jumpToLatest(): void {
+    const element = listEl;
+    if (!element) return;
+    element.scrollTop = element.scrollHeight;
+    following = true;
+  }
+
+  /** Marks for the person's own messages, drawn on the rail, exactly as the own feed does. */
+  let marks = $state<{ seq: number; top: number; height: number }[]>([]);
+
+  function measureMarks(): void {
+    const element = listEl;
+    if (!element) return;
+    const total = element.scrollHeight;
+    if (total === 0) {
+      marks = [];
+      return;
+    }
+    const base = element.getBoundingClientRect().top - element.scrollTop;
+    const found: { seq: number; top: number; height: number }[] = [];
+    for (const li of element.querySelectorAll<HTMLElement>('li.feed-line.user[data-seq]')) {
+      const rect = li.getBoundingClientRect();
+      // A minimum band so a one-line message stays visible on a long feed.
+      found.push({
+        seq: Number(li.dataset.seq),
+        top: Math.min(100, ((rect.top - base) / total) * 100),
+        height: Math.min(100, (Math.max(rect.height, total * 0.004) / total) * 100)
+      });
+    }
+    marks = found;
+  }
+
+  $effect(() => {
+    // Measured after the nodes exist: a mark computed before layout would point at the previous
+    // feed's heights.
+    if (lines.length === 0) return;
+    void tick().then(() => {
+      measureMarks();
+      if (following) jumpToLatest();
+    });
+  });
   let loading = $state(false);
   /** The page as it arrived, kept so an empty feed can say *why* it is empty. */
   let lastPage = $state<FederatedFeedPage | null>(null);
@@ -200,9 +260,26 @@
     <!-- Said once, for the whole feed, and not per row: the projection carries no tool result, and
          an empty row that looked like one would claim the tool returned nothing. -->
     <p class="projection-note">{t('sessions.federated.projection')}</p>
-    <ol class="feed-lines">
+    {#if marks.length}
+      <!-- The rail, same idea as the own feed: where in the log your own messages are, not how
+           many of them there are. -->
+      <div class="rail" aria-hidden="true">
+        {#each marks as mark (mark.seq)}
+          <span class="rail-mark" style="top: {mark.top}%; height: {mark.height}%"></span>
+        {/each}
+      </div>
+    {/if}
+    <div class="list-wrap">
+    <ol class="feed-lines" bind:this={listEl} onscroll={onScroll}>
       {#each lines as line (line.seq)}
-        <li class="feed-line" class:user={line.kind === 'user'} class:tool={line.kind === 'tool'} class:error={line.kind === 'error'} class:other={line.kind === 'other'}>
+        <li
+          class="feed-line"
+          class:user={line.kind === 'user'}
+          class:tool={line.kind === 'tool'}
+          class:error={line.kind === 'error'}
+          class:other={line.kind === 'other'}
+          data-seq={line.seq}
+        >
           <time class="mono" datetime={line.at === null ? undefined : new Date(line.at).toISOString()}>{time(line.at)}</time>
           <span class="glyph" aria-hidden="true">{line.kind === 'user' ? '$' : line.kind === 'tool' ? '→' : line.kind === 'error' ? '!' : '#'}</span>
           <span class="line-body">
@@ -218,6 +295,10 @@
         </li>
       {/each}
     </ol>
+    </div>
+    {#if !following}
+      <button type="button" class="btn btn-sm jump" onclick={jumpToLatest}>{t('session.detail.jump')}</button>
+    {/if}
   {/if}
 
   {#if canWrite}
@@ -297,6 +378,28 @@
     margin: 0;
     font-size: 0.8125rem;
     color: var(--text-2);
+  }
+
+  .list-wrap {
+    position: relative;
+  }
+
+  .rail {
+    position: absolute;
+    top: 0;
+    right: 2px;
+    bottom: 0;
+    width: 3px;
+    pointer-events: none;
+  }
+
+  .rail-mark {
+    position: absolute;
+    left: 0;
+    width: 3px;
+    border-radius: 2px;
+    background: var(--accent);
+    opacity: 0.55;
   }
 
   .feed-lines {

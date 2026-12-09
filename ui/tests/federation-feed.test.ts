@@ -260,3 +260,31 @@ test('a refusal while sending keeps the same single 404 sentence', () => {
   assert.match(feed, /status === 404 \? \{ kind: 'denied'/, '404 maps to the single refusal');
   assert.doesNotMatch(feed, /status === 403/, 'there is no 403 to map: the peer never sends one');
 });
+
+// --- parity with an own session's feed: jump and marks --------------------------------------
+//
+// Two of the eleven operations an own session has, and the two that need nothing but the feed's
+// own data: jumping to the newest line, and marking where the person's own messages are on the
+// rail.
+//
+// Both are read from the component, so a mutation cannot pass unnoticed. The mark rule is the one
+// from the own feed: positions come from real layout, never from the index, so a long message
+// occupies a proportional band.
+
+test('the federated feed marks only the person\'s own messages', () => {
+  assert.match(feed, /li\.feed-line\.user\[data-seq\]/, 'the selector is the user lines, not all of them');
+  assert.match(feed, /data-seq=\{line\.seq\}/, 'each line carries its seq for the measurement');
+});
+
+test('following is a decision, not a position', () => {
+  // Same rule as the own feed: a feed that always pinned would fight a reader scrolling up.
+  assert.match(feed, /following = element\.scrollHeight - element\.scrollTop - element\.clientHeight < 48/);
+  assert.match(feed, /function jumpToLatest\(\)/, 'there is a way back to the newest line');
+  assert.match(feed, /\{#if !following\}/, 'and it is offered only when the reader is behind');
+});
+
+test('marks are measured after layout, never from the index', () => {
+  assert.match(feed, /getBoundingClientRect\(\)/, 'positions come from the real layout');
+  assert.match(feed, /tick\(\)\.then/, 'measured after the nodes exist');
+  assert.doesNotMatch(feed, /top: line\.seq/, 'a mark is not the seq');
+});
