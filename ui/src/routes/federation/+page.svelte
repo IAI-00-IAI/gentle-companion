@@ -7,6 +7,7 @@
   import FederationInvite from '#lib/FederationInvite.svelte';
   import FederationAuthorize from '#lib/FederationAuthorize.svelte';
   import { classifyRegistryFailure, type RegistryOutcome } from '#lib/federation-invite.ts';
+  import FederatedSessions from '#lib/FederatedSessions.svelte';
   import clayIcon from '../../assets/clay/chat-bubble.webp';
   import { ApiError, companion } from '#lib/companion.svelte.ts';
   import { relativeTime } from '#lib/format.ts';
@@ -923,6 +924,11 @@
         </ul>
       {/if}
     </section>
+
+    <!-- The federated side, below the peers it is about. Own sessions are the ones this daemon
+         holds; these are another machine's, and S6 keeps the two labelled by origin rather than
+         merged into one list where a reader cannot tell which machine executes. -->
+    <FederatedSessions labelFor={(fingerprint) => peers.find((peer) => peer.fingerprint === fingerprint)?.label} onchanged={() => void load().catch(() => {})} />
   {/if}
 </div>
 
