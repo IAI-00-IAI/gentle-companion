@@ -1817,7 +1817,18 @@ async fn federation_session_prompt(
         broadcast(&state, serde_json::json!({ "type": "bridge.event", "sessionId": name, "message": message }));
     }
 
-    axum::Json(serde_json::json!({ "sent": true })).into_response()
+    axum::Json(serde_json::json!({
+        // **Who confirmed the write.** Without it, a captive portal answering `{"sent":true}`
+        // asserts a write that never happened -- worse than the read case, because the caller would
+        // believe the other machine received something it did not.
+        "fingerprint": state
+            .identity
+            .as_ref()
+            .map(|identity| identity.fingerprint())
+            .unwrap_or_default(),
+        "sent": true,
+    }))
+    .into_response()
 }
 
 /// **The feed of a session this peer may read, projected to what may cross the wire.**
@@ -2658,6 +2669,14 @@ async fn api_federation_measure(
         return api_federation_accept_key(state, fingerprint, body).await;
     }
 
+    // `{fingerprint}/sessions/{id}/prompt` — the console's write proxy. Dispatched here for the same
+    // matcher reason as `accept-key`: one catch-all, the suffix decides.
+    if let Some(rest) = tail.strip_suffix("/prompt")
+        && let Some((fingerprint, session)) = rest.split_once("/sessions/")
+    {
+        return api_federated_peer_prompt(state, fingerprint, session, body).await;
+    }
+
     let Some(fingerprint) = measured_fingerprint(&tail) else {
         // Before any lookup: a 404 would tell a caller the request was well formed and the
         // peer is missing, and it would make the registry answer a question about a path
@@ -3295,6 +3314,112 @@ async fn api_federated_peer_activity(
         .into_response(),
         // **The peer's own status, unchanged.** A 404 here means one of four things and this route
         // knows no more than the browser would.
+        Ok(Err(federation_client::CallFailure::Refused(status))) => (
+            axum::http::StatusCode::from_u16(status).unwrap_or(axum::http::StatusCode::BAD_GATEWAY),
+            axum::Json(serde_json::json!({ "error": "the peer refused the request" })),
+        )
+            .into_response(),
+        Ok(Err(federation_client::CallFailure::Malformed(reason))) => (
+            axum::http::StatusCode::BAD_GATEWAY,
+            axum::Json(serde_json::json!({
+                "error": "the peer did not answer as a federation surface",
+                "reason": reason
+            })),
+        )
+            .into_response(),
+        Ok(Err(error)) => (
+            axum::http::StatusCode::BAD_GATEWAY,
+            axum::Json(serde_json::json!({ "error": format!("{error:?}") })),
+        )
+            .into_response(),
+        Err(_) => (
+            axum::http::StatusCode::BAD_GATEWAY,
+            axum::Json(serde_json::json!({ "error": "the probe task did not finish" })),
+        )
+            .into_response(),
+    }
+}
+
+/// **`POST /api/federation/peers/{fp}/sessions/{id}/prompt` — the console's write proxy.**
+///
+/// The mirror of [`api_federated_peer_activity`], and for the same reason: the federated prompt route
+/// requires an Ed25519 signature this daemon holds and a browser must not. **The daemon signs as
+/// itself; the prefix of origin is still written by the peer that receives the text**, so nothing the
+/// browser sends can claim an origin.
+///
+/// **The body is forwarded as it arrived** -- `{ "text": ... }` -- after being parsed once to prove it
+/// is that shape. Repacking it here would give the two surfaces two ideas of the body.
+///
+/// **A `404` from the peer is passed through unchanged.** A `write` peer can be refused for the same
+/// four conditions a `read` peer can, including a session that was removed on the other side, and
+/// this side cannot tell which. Naming a cause would rebuild the oracle one door over.
+async fn api_federated_peer_prompt(
+    state: AppState,
+    fingerprint: &str,
+    session: &str,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    if !is_fingerprint(fingerprint) || !valid_session_id(session) {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "a fingerprint is 64 lowercase hex; a session id is alphanumeric" })),
+        )
+            .into_response();
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Prompt {
+        text: String,
+    }
+    // Parsed here so a malformed body is the console's error and not something the peer has to
+    // refuse. Repacked from the same field, so the bytes forwarded are the bytes understood.
+    let prompt: Prompt = match serde_json::from_slice(&body) {
+        Ok(prompt) => prompt,
+        Err(error) => {
+            return (axum::http::StatusCode::BAD_REQUEST, format!("invalid body: {error}")).into_response()
+        }
+    };
+
+    let registry = match peers::list_peers(&state.data_dir.join("peers")) {
+        Ok(peers) => peers,
+        Err(error) => return peer_registry_unreadable(&error),
+    };
+    let Some(peer) = registry.into_iter().find(|peer| peer.fingerprint == fingerprint) else {
+        return (
+            axum::http::StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({ "error": "no peer with that fingerprint is registered" })),
+        )
+            .into_response();
+    };
+    let (Some(endpoint), Some(identity)) = (peer.meta.endpoint.clone(), state.identity.clone()) else {
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(serde_json::json!({
+                "error": "no endpoint for this peer, so there is nowhere to send it"
+            })),
+        )
+            .into_response();
+    };
+
+    let expected = peer.fingerprint.clone();
+    let session_owned = session.to_string();
+    let answer = tokio::task::spawn_blocking(move || {
+        federation_client::sessions_prompt(
+            &endpoint,
+            &identity,
+            &expected,
+            &session_owned,
+            &prompt.text,
+            FEDERATION_PROBE_TIMEOUT,
+        )
+    })
+    .await;
+
+    match answer {
+        Ok(Ok(())) => axum::Json(serde_json::json!({ "sent": true })).into_response(),
+        // The peer's own status, unchanged -- including its 404.
         Ok(Err(federation_client::CallFailure::Refused(status))) => (
             axum::http::StatusCode::from_u16(status).unwrap_or(axum::http::StatusCode::BAD_GATEWAY),
             axum::Json(serde_json::json!({ "error": "the peer refused the request" })),
