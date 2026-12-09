@@ -581,6 +581,60 @@ pub fn sessions_prompt(
     Ok(())
 }
 
+/// Ask a peer to remove one of its sessions.
+///
+/// **The permission that decides this lives on the peer, not here.** This daemon's registry holds
+/// what *we* allow that peer to do to us -- the opposite direction. So the call is made and the
+/// peer's answer is passed through: it knows whether its own session may be removed, and by whom.
+pub fn sessions_delete(
+    endpoint: &str,
+    identity: &Identity,
+    session: &str,
+    timeout: Duration,
+) -> Result<(), CallFailure> {
+    let authority = authority(endpoint)?;
+    let path = format!("/federation/sessions/{session}");
+    let mut request = SignedRequest {
+        method: "DELETE".into(),
+        path: path.clone(),
+        body_sha256: federation_auth::sha256_hex(&[]),
+        fingerprint: identity.fingerprint(),
+        time: federation_auth::now_secs(),
+        nonce: fresh_nonce(),
+        signature: Vec::new(),
+    };
+    request.signature = identity.sign(request.canonical().as_bytes());
+
+    let mut stream = connect(&authority, timeout)?;
+    let wire = format!(
+        "DELETE {path} HTTP/1.1\r\n\
+         Host: {authority}\r\n\
+         {key}: {fingerprint}\r\n\
+         {time}: {at}\r\n\
+         {nonce}: {nonce_value}\r\n\
+         {signature_header}: {signature}\r\n\
+         Connection: close\r\n\
+         \r\n",
+        key = federation_auth::HEADER_KEY,
+        fingerprint = request.fingerprint,
+        time = federation_auth::HEADER_TIME,
+        at = request.time,
+        nonce = federation_auth::HEADER_NONCE,
+        nonce_value = request.nonce,
+        signature_header = federation_auth::HEADER_SIGNATURE,
+        signature = federation_auth::hex_encode(&request.signature),
+    );
+    stream.write_all(wire.as_bytes()).map_err(|_| CallFailure::NoAnswer)?;
+
+    let (status, _body) = read_response(&mut stream, timeout)?;
+    if status != 200 && status != 204 {
+        // Including 404 (four conditions on the peer, indistinguishable) and 409 (a live session,
+        // which is the peer's own state and not a judgement about the caller).
+        return Err(CallFailure::Refused(status));
+    }
+    Ok(())
+}
+
 /// A peer's answer, owned, so it outlives the parse it came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Answer {
