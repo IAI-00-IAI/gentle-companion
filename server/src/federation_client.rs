@@ -491,6 +491,96 @@ pub fn sessions_activity(
     Ok(ActivityAnswer { session: answered.to_string(), messages, last_seq })
 }
 
+/// Type text into one of a peer's sessions, on that peer's behalf -- which is really on its own:
+/// the prompt route there accepts a `write` peer, and the prefix of origin is written by the daemon
+/// that receives it, never by the caller.
+///
+/// **The body is `{ "text": ... }` and nothing else.** The destination is the path, so no field can
+/// name another session, and there is nowhere for a traversal spelling to arrive.
+pub fn sessions_prompt(
+    endpoint: &str,
+    identity: &Identity,
+    expected_fingerprint: &str,
+    session: &str,
+    text: &str,
+    timeout: Duration,
+) -> Result<(), CallFailure> {
+    let authority = authority(endpoint)?;
+    let path = format!("/federation/sessions/{session}/prompt");
+    let body = serde_json::json!({ "text": text }).to_string();
+    let mut request = SignedRequest {
+        method: "POST".into(),
+        path: path.clone(),
+        // The digest covers the exact bytes sent, because the receiving guard reads the body once
+        // and verifies what it received -- anything else would verify different bytes.
+        body_sha256: federation_auth::sha256_hex(body.as_bytes()),
+        fingerprint: identity.fingerprint(),
+        time: federation_auth::now_secs(),
+        nonce: fresh_nonce(),
+        signature: Vec::new(),
+    };
+    request.signature = identity.sign(request.canonical().as_bytes());
+
+    let mut stream = connect(&authority, timeout)?;
+    let wire = format!(
+        "POST {path} HTTP/1.1\r\n\
+         Host: {authority}\r\n\
+         {key}: {fingerprint}\r\n\
+         {time}: {at}\r\n\
+         {nonce}: {nonce_value}\r\n\
+         {signature_header}: {signature}\r\n\
+         content-type: application/json\r\n\
+         content-length: {length}\r\n\
+         Connection: close\r\n\
+         \r\n\
+         {body}",
+        key = federation_auth::HEADER_KEY,
+        fingerprint = request.fingerprint,
+        time = federation_auth::HEADER_TIME,
+        at = request.time,
+        nonce = federation_auth::HEADER_NONCE,
+        nonce_value = request.nonce,
+        signature_header = federation_auth::HEADER_SIGNATURE,
+        signature = federation_auth::hex_encode(&request.signature),
+        length = body.len(),
+    );
+    stream.write_all(wire.as_bytes()).map_err(|_| CallFailure::NoAnswer)?;
+
+    let (status, body) = read_response(&mut stream, timeout)?;
+    if status != 200 {
+        // **Including 404.** A `write` peer can be refused for the same four reasons a `read` peer
+        // can -- the session may have been removed on the other side -- and this side cannot tell
+        // which. Converting it to a cause would recreate the oracle the peer refuses to be.
+        return Err(CallFailure::Refused(status));
+    }
+    let text = String::from_utf8(body).map_err(|_| CallFailure::Malformed("body is not utf-8".into()))?;
+    let parsed: serde_json::Value =
+        serde_json::from_str(&text).map_err(|error| CallFailure::Malformed(error.to_string()))?;
+    // The peer answers `{"sent":true}`. Anything else is not the shape this surface promises, and
+    // reporting success on it would claim a write that may not have happened.
+    // **Who confirmed it, validated like every other answer.** A portal answering `{"sent":true}`
+    // would otherwise report a write that never happened, which is worse than a wrong read: the
+    // caller would believe another machine received something it did not.
+    let answered_by = parsed["fingerprint"]
+        .as_str()
+        .ok_or_else(|| CallFailure::Malformed("no fingerprint in the answer".into()))?;
+    if answered_by.len() != 64
+        || !answered_by.chars().all(|c| c.is_ascii_hexdigit())
+        || answered_by != answered_by.to_ascii_lowercase()
+    {
+        return Err(CallFailure::Malformed(format!("unusable fingerprint {answered_by:?}")));
+    }
+    if answered_by != expected_fingerprint {
+        return Err(CallFailure::Malformed(format!(
+            "answered as {answered_by}, expected {expected_fingerprint}"
+        )));
+    }
+    if parsed["sent"].as_bool() != Some(true) {
+        return Err(CallFailure::Malformed("the peer did not confirm the write".into()));
+    }
+    Ok(())
+}
+
 /// A peer's answer, owned, so it outlives the parse it came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Answer {

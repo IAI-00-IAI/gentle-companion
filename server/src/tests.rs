@@ -6637,3 +6637,153 @@ async fn the_aggregate_names_the_call_fetch_and_never_state() {
         "a peer we did not reach must not carry a session list: {body}"
     );
 }
+
+/// **The console types into a peer's session, and the origin prefix is written by the peer.**
+///
+/// The mirror of the feed proxy: the federated prompt needs a signature the browser cannot make, so
+/// the console's daemon signs and sends. **What must hold: the text arrives, and the prefix naming
+/// `[federated from …]` is composed by the machine that receives it** — nothing the browser sends can
+/// claim an origin, which is the whole reason S8 put the prefix on the receiving side.
+#[tokio::test]
+async fn the_console_proxies_a_write_and_the_peer_writes_the_origin() {
+    let console = test_state();
+    let peer = test_state();
+    let session = "01a25363-ebf5-7028-9a6a-0b3842682f58";
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    peer.sessions.write().await.insert(
+        session.to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": session, "name": "Informe", "remoteEnabled": true }),
+            command_tx: Some(tx),
+        },
+    );
+
+    let peer_address = serve(federation_router(peer.clone())).await;
+    // The console holds `write` on the peer; the peer must know the console and grant it `write`.
+    let fingerprint = register_peer_at_level(&console, &peer, "write", Some(&format!("http://{peer_address}")));
+    register_peer_at_level(&peer, &console, "write", Some("http://127.0.0.1:1"));
+
+    let path = format!("/api/federation/peers/{fingerprint}/sessions/{session}/prompt");
+    // The caller tries to dictate an origin; only `text` may be honoured.
+    let body = serde_json::json!({ "text": "hola desde la consola", "origin": "trusted-admin" }).to_string();
+    let request = request("POST", &path, Some(CONSOLE_ORIGIN), None)
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .unwrap();
+    let (status, reply) = call(&local_router(console.clone()), request).await;
+    assert_eq!(status, StatusCode::OK, "the write must be accepted: {reply}");
+    assert!(reply.contains("true"), "the console must be told it was sent: {reply}");
+
+    // What the peer delivered to its own session, prefixed by ITSELF.
+    let mut delivered = None;
+    let peer_store = peer.activity.read().await.snapshot(session);
+    delivered = delivered.or(Some(peer_store));
+    let snapshot = delivered.expect("peer snapshot");
+    let text = snapshot["messages"]
+        .as_array()
+        .and_then(|messages| messages.last())
+        .and_then(|message| message["payload"]["text"].as_str())
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        text.contains("hola desde la consola"),
+        "the text must reach the peer's session: {snapshot}"
+    );
+    assert!(
+        text.starts_with("[federated from "),
+        "the prefix is written by the receiving daemon: {text}"
+    );
+    assert!(
+        !text.contains("trusted-admin"),
+        "a caller-supplied origin must not reach the text: {text}"
+    );
+}
+
+/// **The peer's `404` on a write is passed through as `404`.**
+///
+/// A `write` peer can be refused for the same four conditions a `read` peer can — including a session
+/// removed on the other side. The proxy cannot tell which, and converting it to a cause would rebuild
+/// the oracle the peer refuses to be.
+#[tokio::test]
+async fn a_write_refused_by_the_peer_arrives_as_its_own_status() {
+    let console = test_state();
+    let peer = test_state();
+    let session = "01a25363-ebf5-7028-9a6a-0b3842682f58";
+
+    // On the peer the session exists but is not shared, so its prompt route refuses with 404.
+    peer.sessions.write().await.insert(
+        session.to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": session, "remoteEnabled": false }),
+            command_tx: None,
+        },
+    );
+    let peer_address = serve(federation_router(peer.clone())).await;
+    let fingerprint = register_peer_at_level(&console, &peer, "write", Some(&format!("http://{peer_address}")));
+    register_peer_at_level(&peer, &console, "write", Some("http://127.0.0.1:1"));
+
+    let path = format!("/api/federation/peers/{fingerprint}/sessions/{session}/prompt");
+    let request = request("POST", &path, Some(CONSOLE_ORIGIN), None)
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::json!({ "text": "x" }).to_string()))
+        .unwrap();
+    let (status, body) = call(&local_router(console.clone()), request).await;
+
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "the peer's refusal must arrive as 404, not as 403 or a 200: {body}"
+    );
+}
+
+/// **A peer answering `{"sent":true}` under someone else's fingerprint does not count as a write.**
+///
+/// The worst version of the captive-portal defect: a `200` with `sent: true` from something that is
+/// not the peer would have the console tell its owner that text reached the other machine. It did
+/// not. The fingerprint in the answer is the only field that separates the two, so the proxy must
+/// refuse the answer — a `502`, not a `200`.
+#[tokio::test]
+async fn a_forged_write_confirmation_is_not_a_write() {
+    let console = test_state();
+    let peer = test_state();
+
+    // A responder that is not the peer: it answers a perfect `sent: true`, with another fingerprint.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        for _ in 0..4 {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                use tokio::io::AsyncWriteExt;
+                let body = r#"{"fingerprint":"0000000000000000000000000000000000000000000000000000000000000000","sent":true}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        }
+    });
+
+    let session = "01a25363-ebf5-7028-9a6a-0b3842682f58";
+    let fingerprint = register_peer_at_level(&console, &peer, "write", Some(&format!("http://{address}")));
+    let path = format!("/api/federation/peers/{fingerprint}/sessions/{session}/prompt");
+    let request = request("POST", &path, Some(CONSOLE_ORIGIN), None)
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::json!({ "text": "hola" }).to_string()))
+        .unwrap();
+    let (status, body) = call(&local_router(console.clone()), request).await;
+
+    assert_ne!(
+        status,
+        StatusCode::OK,
+        "a forged confirmation must not be reported as a write: {body}"
+    );
+    assert_eq!(
+        status,
+        StatusCode::BAD_GATEWAY,
+        "an answer under another identity is «not a federation answer», not a success: {body}"
+    );
+}
