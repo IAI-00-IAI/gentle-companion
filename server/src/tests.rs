@@ -6262,7 +6262,67 @@ async fn a_grant_by_display_name_grants_nothing() {
     let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
     assert_eq!(
         answer["sessions"],
-        serde_json::json!([{ "id": id, "level": "write" }]),
-        "the id is what resolves: {body}"
+        serde_json::json!([{ "id": id, "alias": label, "level": "write" }]),
+        "the id is what resolves, and the alias travels beside it as presentation only: {body}"
+    );
+}
+
+/// **The federated answer carries the legible alias beside the id, and never instead of it.**
+///
+/// A peer sharing a session can show its own label for it, so the caller does not have to render a
+/// UUID. But the alias is **presentation only**: the id remains the key, because
+/// `GET /api/sessions/{name}/activity` answers 404 while `{id}` answers 200 -- a grant or a route
+/// naming the alias would name a session the peer cannot find.
+///
+/// Two things are asserted, and the second is the one that keeps the distinction alive: the alias
+/// arrives, and a session with no name arrives with `alias: null` rather than being dropped or
+/// falling back to the id as its own label.
+#[tokio::test]
+async fn the_federated_answer_carries_the_alias_beside_the_id() {
+    let host = test_state();
+    let guest = test_state();
+    let named = "01a25363-ebf5-7028-9a6a-0b3842682f58";
+    let unnamed = "01a25363-ebf5-7028-9a6a-0b3842682f59";
+
+    for (id, name) in [(named, Some("Informe fiscal")), (unnamed, None)] {
+        let mut snapshot = serde_json::json!({ "id": id, "remoteEnabled": true });
+        if let Some(name) = name {
+            snapshot["name"] = serde_json::json!(name);
+        }
+        host.sessions.write().await.insert(
+            id.to_string(),
+            crate::Session { snapshot, command_tx: None },
+        );
+    }
+    register_peer_at_level(&host, &guest, "write", Some("http://127.0.0.1:1"));
+
+    let router = federation_router(host.clone());
+    let (status, body) = call(&router, signed_get(&guest, "/federation/sessions")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+    let sessions = answer["sessions"].as_array().expect("sessions");
+
+    let row = |id: &str| {
+        sessions
+            .iter()
+            .find(|row| row["id"] == id)
+            .unwrap_or_else(|| panic!("no row for {id}: {body}"))
+            .clone()
+    };
+
+    assert_eq!(
+        row(named)["alias"], "Informe fiscal",
+        "the legible alias must travel beside the id: {body}"
+    );
+    assert_eq!(
+        row(named)["id"], named,
+        "the id is still the key and must not be replaced by the alias: {body}"
+    );
+    // A session with no name: present, with a null alias. Dropping it would hide a shared session,
+    // and echoing the id as its own alias would be a label that names nothing readable.
+    assert_eq!(
+        row(unnamed)["alias"],
+        serde_json::Value::Null,
+        "a session with no name must report a null alias, not the id and not be absent: {body}"
     );
 }
