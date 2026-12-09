@@ -1847,6 +1847,12 @@ fn peer_report(
         // for the shape of the record: the registry could one day hold the address elsewhere, and
         // a field called  would have to change with it while this one need not.
         "tunnel_route": tunnel_route,
+        // **`null` and `[]` are two different answers and are serialised as they are.**
+        // `null` means «not narrowed»: the peer's `level` applies to every shared session, which is
+        // what every registry written before this field existed says. `[]` means «narrowed to
+        // nothing»: the owner granted this peer no session at all. A console that collapsed them
+        // would show a peer with no access and a peer with full access as the same row.
+        "sessions": peer.meta.sessions,
         "last_seen": peer.meta.last_seen,
         "state": state,
         "hint": hint,

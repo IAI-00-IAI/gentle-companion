@@ -5972,3 +5972,56 @@ async fn a_caller_cannot_supply_its_own_origin() {
         "the session comes from the path, not from the body: {text}"
     );
 }
+
+/// **The console can see which sessions a peer is narrowed to, and `null` is not `[]`.**
+///
+/// PINTO cannot paint the scope without this field. And the two empty-ish values answer opposite
+/// questions: `null` is «not narrowed» (the peer's level applies to every shared session), `[]` is
+/// «narrowed to nothing» (the owner granted no session at all). A console that collapsed them would
+/// render a peer with full access and a peer with none as the same row.
+///
+/// The distinction is asserted on the **serialised** form, because that is what crosses the wire:
+/// a Rust `None` that a serializer turns into `[]`, or drops entirely, would pass a test written
+/// against the struct and still lose the fact.
+#[tokio::test]
+async fn the_peer_report_distinguishes_not_narrowed_from_narrowed_to_nothing() {
+    let state = test_state();
+    let open = test_state();
+    let shut = test_state();
+
+    let not_narrowed = register_peer_at_level(&state, &open, "write", Some("http://127.0.0.1:1"));
+    let narrowed_shut = register_peer_at_level(&state, &shut, "write", Some("http://127.0.0.1:2"));
+
+    // One peer narrowed to nothing; the other keeps `null`.
+    let meta_path = state.data_dir.join("peers").join(&narrowed_shut).join("meta.json");
+    let mut meta: crate::peers::PeerMeta =
+        serde_json::from_str(&std::fs::read_to_string(&meta_path).expect("meta")).expect("parse");
+    meta.sessions = Some(Vec::new());
+    std::fs::write(&meta_path, serde_json::to_string(&meta).expect("json")).expect("write");
+
+    let (status, body) = call(&local_router(state.clone()), get("/api/federation/peers", None, None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+    let peers = answer["peers"].as_array().expect("peers");
+
+    let row = |fingerprint: &str| {
+        peers
+            .iter()
+            .find(|peer| peer["fingerprint"] == fingerprint)
+            .unwrap_or_else(|| panic!("no row for {fingerprint}: {body}"))
+            .clone()
+    };
+
+    // `null` and not absent: a consumer reading `peer["sessions"]` must get a value either way.
+    assert_eq!(
+        row(&not_narrowed)["sessions"],
+        serde_json::Value::Null,
+        "a peer with no narrowing must report null, not [] and not a missing key"
+    );
+    // `[]` and not `null`: this peer is narrowed, and to nothing.
+    assert_eq!(
+        row(&narrowed_shut)["sessions"],
+        serde_json::json!([]),
+        "a peer narrowed to nothing must report [], not null"
+    );
+}
