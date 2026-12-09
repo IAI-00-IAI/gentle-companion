@@ -2564,7 +2564,12 @@ fn the_route_list_is_the_only_place_a_route_is_declared() {
 
     assert_eq!(
         reads,
-        vec!["/federation/whoami", "/federation/peers", "/federation/sessions"],
+        vec![
+            "/federation/whoami",
+            "/federation/peers",
+            "/federation/sessions",
+            "/federation/sessions/{name}/activity",
+        ],
         "every product route is a read: none of them may become a write by accident. \
          `/federation/sessions` lists names and the level that applies to each -- it returns no \
          session content, which is why it needs `Read` and not `Write`"
@@ -6324,5 +6329,158 @@ async fn the_federated_answer_carries_the_alias_beside_the_id() {
         row(unnamed)["alias"],
         serde_json::Value::Null,
         "a session with no name must report a null alias, not the id and not be absent: {body}"
+    );
+}
+
+/// **The feed never carries a path, a tool's arguments, or a tool's output.**
+///
+/// **The events are not invented here: they come from `activity::transcript_entries` fed a real Pi
+/// transcript record**, the same function that produces the live feed. A fixture I wrote would
+/// prove that my idea of the shape does not leak, which is a weaker claim than the one that matters.
+///
+/// The assertion is over the **whole serialised body**, not over the fields the test knows about:
+/// `result["seq"]` and `result["text"]` would never see a `cwd` that someone added to the event
+/// tomorrow. It searches for what must be *absent*, which is the one place a `contains` is the right
+/// assertion rather than a trap.
+#[tokio::test]
+async fn the_federated_feed_never_carries_paths_or_tool_arguments() {
+    let host = test_state();
+    let guest = test_state();
+    let id = "01a25363-ebf5-7028-9a6a-0b3842682f58";
+
+    host.sessions.write().await.insert(
+        id.to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": id, "name": "Informe", "remoteEnabled": true }),
+            command_tx: None,
+        },
+    );
+
+    // A real transcript: a tool call whose arguments name a file, and a result carrying its content.
+    let tool_call = serde_json::json!({
+        "type": "message",
+        "timestamp": "2026-12-09T10:00:00Z",
+        "message": { "role": "assistant", "content": [ {
+            "type": "toolCall", "id": "call_1", "name": "read",
+            "arguments": { "path": "/home/ricardo/secreto.txt" }
+        } ] }
+    });
+    let result = serde_json::json!({
+        "type": "message",
+        "timestamp": "2026-12-09T10:00:01Z",
+        "message": { "role": "toolResult", "toolCallId": "call_1", "toolName": "read",
+                     "content": [ { "type": "text", "text": "CONTENIDO-DEL-FICHERO" } ] }
+    });
+    let said = serde_json::json!({
+        "type": "message",
+        "timestamp": "2026-12-09T10:00:02Z",
+        "message": { "role": "user", "content": [ { "type": "text", "text": "hola" } ] }
+    });
+
+    {
+        let mut store = host.activity.write().await;
+        for record in [&tool_call, &result, &said] {
+            for entry in crate::activity::transcript_entries(record) {
+                store.record(id, entry);
+            }
+        }
+    }
+
+    register_peer_at_level(&host, &guest, "read", Some("http://127.0.0.1:1"));
+    let router = federation_router(host.clone());
+    let path = format!("/federation/sessions/{id}/activity");
+    let (status, body) = call(&router, signed_get(&guest, &path)).await;
+    assert_eq!(status, StatusCode::OK, "a read peer may see the feed: {body}");
+
+    // What must have arrived: the conversation, and the tool's NAME without its contents.
+    assert!(body.contains("hola"), "the user's message must travel: {body}");
+    assert!(body.contains("read"), "the tool's name must travel: {body}");
+
+    // What must not, searched over the whole serialised body.
+    for forbidden in [
+        "/home/",           // a path on this machine
+        "secreto.txt",      // a file name
+        "CONTENIDO-DEL-FICHERO", // a tool's output
+        "\"cwd\"",          // the working directory, if a caller ever adds it
+        "\"args\"",
+        "\"arguments\"",
+        "\"input\"",
+        "\"result\"",
+    ] {
+        assert!(
+            !body.contains(forbidden),
+            "the feed leaked {forbidden} — the whitelist in project_federation_event has a hole: {body}"
+        );
+    }
+}
+
+/// **The feed refuses exactly like the prompt route, and the refusals are indistinguishable.**
+///
+/// A 403 for «exists but not yours» would make this the oracle the prompt route is built to avoid,
+/// one door over. Four cases — not shared, narrowed away, does not exist, invalid name — must be one
+/// answer.
+#[tokio::test]
+async fn the_feed_refuses_like_the_prompt_route() {
+    let host = test_state();
+    let guest = test_state();
+    let shared = "01a25363-ebf5-7028-9a6a-0b3842682f58";
+    let unshared = "01a25363-ebf5-7028-9a6a-0b3842682f59";
+
+    for (id, on) in [(shared, true), (unshared, false)] {
+        host.sessions.write().await.insert(
+            id.to_string(),
+            crate::Session {
+                snapshot: serde_json::json!({ "id": id, "name": "x", "remoteEnabled": on }),
+                command_tx: None,
+            },
+        );
+    }
+    let fingerprint = register_peer_at_level(&host, &guest, "read", Some("http://127.0.0.1:1"));
+    // Narrowed to one session, so a shared-but-unnamed session is granted nothing.
+    let meta_path = host.data_dir.join("peers").join(&fingerprint).join("meta.json");
+    let mut meta: crate::peers::PeerMeta =
+        serde_json::from_str(&std::fs::read_to_string(&meta_path).expect("meta")).expect("parse");
+    meta.sessions = Some(vec![crate::peers::SessionGrant { id: shared.to_string(), level: "read".to_string() }]);
+    std::fs::write(&meta_path, serde_json::to_string(&meta).expect("json")).expect("write");
+
+    // A third session that exists and IS shared but is narrowed away: the case the grant creates.
+    let narrowed_away = "01a25363-ebf5-7028-9a6a-0b3842682f5a";
+    host.sessions.write().await.insert(
+        narrowed_away.to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": narrowed_away, "name": "y", "remoteEnabled": true }),
+            command_tx: None,
+        },
+    );
+
+    let router = federation_router(host.clone());
+    let mut seen: Vec<(String, StatusCode, String)> = Vec::new();
+    // Every name here reaches the handler and is refused there: exists-but-unshared,
+    // exists-and-shared-but-narrowed-away, and a well-formed id that names nothing.
+    for name in [unshared, narrowed_away, "01a25363-ebf5-7028-9a6a-0b3842682f5b"] {
+        let path = format!("/federation/sessions/{name}/activity");
+        let (status, body) = call(&router, signed_get(&guest, &path)).await;
+        seen.push((name.to_string(), status, body));
+    }
+
+    let (first_name, first_status, first_body) = seen[0].clone();
+    for (name, status, body) in &seen {
+        assert_eq!(
+            *status, first_status,
+            "{name} answered {status} while {first_name} answered {first_status}: a difference is an oracle"
+        );
+        assert_eq!(body, &first_body, "{name} and {first_name} must be byte-identical refusals");
+    }
+    assert_eq!(first_status, StatusCode::NOT_FOUND, "the unified refusal is 404");
+
+    // **A traversal spelling is a different layer and is asserted separately, not compared.**
+    // `../escape` is normalised by the router before any handler sees it, so it answers an empty
+    // 404 -- asserting it byte-identical to the above would be asserting axum's behaviour, not this
+    // route's. What matters is that it does not succeed and says nothing about which sessions exist.
+    let (status, body) = call(&router, signed_get(&guest, "/federation/sessions/../escape/activity")).await;
+    assert_ne!(status, StatusCode::OK, "a traversal spelling must not answer: {body}");
+    assert!(
+        !body.contains("session"),
+        "the router's refusal must not name a session: {body}"
     );
 }
