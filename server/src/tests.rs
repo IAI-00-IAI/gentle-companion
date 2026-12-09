@@ -6180,10 +6180,12 @@ async fn a_peer_that_did_not_answer_is_not_a_peer_that_shares_nothing() {
     let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
     let rows = answer["peers"].as_array().expect("peers");
 
-    let state_of = |fingerprint: &str| -> serde_json::Value {
+    // The aggregate's field is `fetch`, not `state`: this route reports whether the call worked,
+    // while `/api/federation/peers` reports the probe ladder's verdict. Two measurements, two names.
+    let fetch_of = |fingerprint: &str| -> serde_json::Value {
         rows.iter()
             .find(|row| row["fingerprint"] == fingerprint)
-            .unwrap_or_else(|| panic!("no row for {fingerprint}: {body}"))["state"]
+            .unwrap_or_else(|| panic!("no row for {fingerprint}: {body}"))["fetch"]
             .clone()
     };
 
@@ -6192,15 +6194,15 @@ async fn a_peer_that_did_not_answer_is_not_a_peer_that_shares_nothing() {
     let silent_fp = silent_peer.identity.as_ref().expect("identity").fingerprint();
 
     // The portal answered with HTML: reached something, not the federation.
-    assert_eq!(state_of(&portal_fp), "not-federation", "HTML is not a federation answer: {body}");
+    assert_eq!(fetch_of(&portal_fp), "not-federation", "HTML is not a federation answer: {body}");
     // Valid JSON under another fingerprint: also not the peer, and NOT an empty list.
     assert_eq!(
-        state_of(&impostor_fp),
+        fetch_of(&impostor_fp),
         "not-federation",
         "an answer under the wrong fingerprint is not «shares nothing»: {body}"
     );
     // Nothing listening: unreachable, not «shares nothing».
-    assert_eq!(state_of(&silent_fp), "unreachable", "a closed port is not an empty list: {body}");
+    assert_eq!(fetch_of(&silent_fp), "unreachable", "a closed port is not an empty list: {body}");
 
     // And none of the three claimed to know anything about sessions.
     for row in rows {
@@ -6591,5 +6593,47 @@ async fn the_proxy_passes_the_peers_refusal_through_unchanged() {
     assert!(
         !body.contains("remoteEnabled"),
         "the refusal must not describe the peer's state: {body}"
+    );
+}
+
+/// **The aggregate says `fetch`, never `state`, and the absence is asserted.**
+///
+/// `/api/federation/peers` already has a `state`: the probe ladder's verdict, possibly minutes old.
+/// This route answers a different question — *did my call to its sessions work, just now* — and
+/// naming both `state` invited a screen to compare them. A peer measured `ready` a minute ago whose
+/// call fails now would show `ready` above and `offline` below: not a unified vocabulary, a visible
+/// contradiction.
+///
+/// **The negative assertion is the one that lasts.** Affirming `fetch` exists passes today and keeps
+/// passing if someone adds `state` back «for compatibility» next month; affirming `state` is absent
+/// fails the moment they do. An absence is the only thing a comment cannot protect.
+#[tokio::test]
+async fn the_aggregate_names_the_call_fetch_and_never_state() {
+    let state = test_state();
+    let peer = test_state();
+    // A closed port: the row must still be built, with its own vocabulary and its reason.
+    let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind").local_addr().expect("addr");
+    register_peer_at_level(&state, &peer, "read", Some(&format!("http://{dead}")));
+
+    let (status, body) = call(&local_router(state.clone()), get("/api/federation/sessions", None, None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+    let row = &answer["peers"][0];
+
+    assert_eq!(row["fetch"], "unreachable", "the call's own outcome travels as `fetch`: {body}");
+    assert!(
+        row["reason"].is_string(),
+        "the reason must survive the rename: the word says what, the reason says why: {body}"
+    );
+    assert!(
+        row.get("state").is_none(),
+        "`state` must not exist here — it is /api/federation/peers' field, about a different \
+         measurement, and having both invited a screen to compare them: {body}"
+    );
+    // And the distinction this route exists to keep is untouched by the rename.
+    assert_eq!(
+        row["sessions"],
+        serde_json::Value::Null,
+        "a peer we did not reach must not carry a session list: {body}"
     );
 }

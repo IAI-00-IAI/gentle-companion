@@ -2465,6 +2465,13 @@ async fn api_federation_identity(
 /// changed.
 /// **One row per peer: what it shares, and — when it did not answer — which kind of silence.**
 ///
+/// **The field is `fetch`, not `state`, and that is the whole point of this name.** `/api/federation/peers`
+/// already has a `state`: the result of the probe ladder (`ready`, `offline`, `blocked`, …), possibly
+/// minutes old. This route answers a different question — *did my call to its sessions work, just
+/// now* — and calling both `state` invited a screen to compare them. A peer measured `ready` a minute
+/// ago whose call fails now would have shown `ready` above and `offline` below: not a unified
+/// vocabulary, a visible contradiction. **Two measurements, two names.**
+///
 /// Three outcomes, and the third is the one that must not be collapsed into an empty list:
 ///
 /// ```text
@@ -2501,7 +2508,7 @@ async fn api_federated_sessions(axum::extract::State(state): axum::extract::Stat
             // No endpoint is not a failure: it is a peer this daemon never learned how to reach.
             // Reporting it as `unreachable` would blame the peer for a missing address.
             let mut row = base;
-            row["state"] = serde_json::json!("unreachable");
+            row["fetch"] = serde_json::json!("unreachable");
             row["reason"] = serde_json::json!("no endpoint registered, so there is nowhere to ask");
             row["sessions"] = serde_json::Value::Null;
             rows.push(row);
@@ -2516,7 +2523,7 @@ async fn api_federated_sessions(axum::extract::State(state): axum::extract::Stat
         let mut row = base;
         match answer {
             Ok(Ok(answer)) => {
-                row["state"] = serde_json::json!("answered");
+                row["fetch"] = serde_json::json!("answered");
                 row["narrowed"] = serde_json::json!(answer.narrowed);
                 row["sessions"] = serde_json::json!(answer
                     .sessions
@@ -2531,22 +2538,22 @@ async fn api_federated_sessions(axum::extract::State(state): axum::extract::Stat
             // Something answered and it is not the peer: the distinction that keeps «shares
             // nothing» from meaning «I never spoke to it».
             Ok(Err(federation_client::CallFailure::Malformed(reason))) => {
-                row["state"] = serde_json::json!("not-federation");
+                row["fetch"] = serde_json::json!("not-federation");
                 row["reason"] = serde_json::json!(reason);
                 row["sessions"] = serde_json::Value::Null;
             }
             Ok(Err(federation_client::CallFailure::Refused(status))) => {
-                row["state"] = serde_json::json!("not-federation");
+                row["fetch"] = serde_json::json!("not-federation");
                 row["reason"] = serde_json::json!(format!("refused with {status}"));
                 row["sessions"] = serde_json::Value::Null;
             }
             Ok(Err(error)) => {
-                row["state"] = serde_json::json!("unreachable");
+                row["fetch"] = serde_json::json!("unreachable");
                 row["reason"] = serde_json::json!(format!("{error:?}"));
                 row["sessions"] = serde_json::Value::Null;
             }
             Err(_) => {
-                row["state"] = serde_json::json!("unreachable");
+                row["fetch"] = serde_json::json!("unreachable");
                 row["reason"] = serde_json::json!("the probe task did not finish");
                 row["sessions"] = serde_json::Value::Null;
             }
