@@ -38,23 +38,42 @@
 
   let open = $state(false);
 
+  /**
+   * Ricardo: a session shared with WRITE is seen and operated like an own one.
+   *
+   * So the mark depends on the effective level of THIS session, not on the peer: two rows of the
+   * same peer can land on different sides, because a grant can give `write` to one and `read` to
+   * another. What makes the indistinction safe is S8 -- every message that crosses carries its
+   * origin prefix, written by the server -- so the history still says who wrote each line and the
+   * row does not have to.
+   */
+  const writes = $derived(level === 'write');
+
   $effect(() => {
     $langStore;
   });
 </script>
 
-<article class="session-row federated">
+<!-- `writes` removes the dashed edge and the «shared» mark: with `write`, Ricardo asked for a
+     session seen and operated like an own one, and the origin still travels on every line the
+     server prefixes (S8). The mark depends on this session's effective level, never on the peer. -->
+<article class="session-row" class:federated={!writes}>
   <div class="row-main">
     <header class="row-head">
       <div class="title-copy">
         <!-- No link, no href: this session cannot be opened from here yet, and a title that looks
              clickable is a promise the screen cannot keep. -->
         <h2><span class="federated-title">{name}</span></h2>
-        <p class="node-line">
-          <Icon name="link" size={14} />
-          <span>{t('sessions.federated.from', { peer })}</span>
-          <span class="badge shared">{t('sessions.federated.shared')}</span>
-        </p>
+        {#if writes}
+          <!-- Indistinguishable on purpose. The history carries the origin on each line (S8), so
+               the row does not repeat it: a write session is operated, not annotated. -->
+        {:else}
+          <p class="node-line">
+            <Icon name="link" size={14} />
+            <span>{t('sessions.federated.from', { peer })}</span>
+            <span class="badge shared">{t('sessions.federated.shared')}</span>
+          </p>
+        {/if}
       </div>
       <span class="badge level" class:write={level === 'write'} title={t(sessionLevelKey(level) + '.hint')}>
         {t(sessionLevelKey(level), { peer })}
@@ -86,11 +105,13 @@
 
 <style>
   /* Visibly not an own session: a dashed edge and a muted surface. Looking different is half the
-     message. */
+     message -- and only for `read`, because with `write` Ricardo asked for the opposite: operated
+     like an own one, with the origin carried by each line of the history instead (S8). */
   .session-row.federated {
     border-style: dashed;
     background: transparent;
   }
+
 
   .federated-title {
     font-weight: 600;
