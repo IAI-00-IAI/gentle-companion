@@ -513,11 +513,18 @@ pub fn sessions_prompt(
     expected_fingerprint: &str,
     session: &str,
     text: &str,
+    reply_to: Option<&str>,
     timeout: Duration,
 ) -> Result<(), CallFailure> {
     let authority = authority(endpoint)?;
     let path = format!("/federation/sessions/{session}/prompt");
-    let body = serde_json::json!({ "text": text }).to_string();
+    // `replyTo` travels only when there is one: absent means «I expect no answer», and sending
+    // `null` would be a second spelling of the same absence.
+    let mut payload = serde_json::json!({ "text": text });
+    if let Some(reply_to) = reply_to {
+        payload["replyTo"] = serde_json::json!(reply_to);
+    }
+    let body = payload.to_string();
     let mut request = SignedRequest {
         method: "POST".into(),
         path: path.clone(),
