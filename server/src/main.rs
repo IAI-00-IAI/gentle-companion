@@ -2999,7 +2999,19 @@ fn local_router(state: AppState) -> Router {
         .route("/api/shutdown", post(shutdown_daemon))
         .route("/ws/browser", get(browser_ws))
         .route("/ws/bridge/{session_id}", get(bridge_ws))
-        .fallback(get(assets::serve))
+        // **Same rule as the device surface: `/api/` never falls through to the SPA.** The console had
+        // the same hole, and the test found it on this side first -- which is the point of writing the
+        // assertion for both surfaces instead of only the one that broke.
+        .fallback(|request: axum::extract::Request| async move {
+            if request.uri().path().starts_with("/api/") {
+                return (
+                    axum::http::StatusCode::NOT_FOUND,
+                    axum::Json(serde_json::json!({ "error": "no such route" })),
+                )
+                    .into_response();
+            }
+            assets::serve(request.uri().clone(), request.headers().clone()).await
+        })
         .layer(middleware::from_fn_with_state(state.clone(), require_console_origin))
         .layer(DefaultBodyLimit::max(body_limit()));
     // Bridge proxy routes sit outside the Origin check: sandboxed frames send `Origin: null`
@@ -3045,6 +3057,15 @@ fn remote_router(state: AppState) -> Router {
             axum::routing::post(device_import_invite)
                 .route_layer(middleware::from_fn_with_state(state.clone(), require_device_token)),
         )
+        // **The list the console already used, on the surface where the client runs.** It was
+        // registered on the console router and missing here, so the device asked for it, got the SPA
+        // shell with a `200`, rejected it as «not JSON» -- correctly -- and fell back to the tunnel,
+        // which looked like the network failing. Measured 2026-12-10.
+        .route(
+            "/api/federation/sessions",
+            get(api_federated_sessions)
+                .route_layer(middleware::from_fn_with_state(state.clone(), require_device_token)),
+        )
         .route("/api/pairing/claim", post(claim_pairing))
         .route("/api/sessions", get(list_sessions_remote))
         .route("/api/sessions/{session_id}", delete(delete_session_remote))
@@ -3056,7 +3077,24 @@ fn remote_router(state: AppState) -> Router {
         .route("/api/sessions/{session_id}/bridge/endpoint/revoke", post(bridge::revoke_endpoint_remote))
         .route("/api/sessions/{session_id}/bridge/endpoint/renew", post(bridge::renew_endpoint_remote))
         .route("/ws/browser", get(browser_ws_remote))
-        .fallback(get(assets::serve))
+        // **A path under `/api/` that reached here is a route nobody registered, and it must say so.**
+        // The SPA fallback answered `200 text/html` for every unregistered API path, so a missing
+        // route looked like a successful call that returned the wrong thing -- which is how a missing
+        // `/api/federation/sessions` cost a night of debugging a network that was working.
+        //
+        // `404` in JSON is the honest answer, and it is the difference between «this does not exist»
+        // and «this exists and answered a page». Same reason `assets.rs` exists: the fallback is for
+        // pages, not for the API.
+        .fallback(|request: axum::extract::Request| async move {
+            if request.uri().path().starts_with("/api/") {
+                return (
+                    axum::http::StatusCode::NOT_FOUND,
+                    axum::Json(serde_json::json!({ "error": "no such route" })),
+                )
+                    .into_response();
+            }
+            assets::serve(request.uri().clone(), request.headers().clone()).await
+        })
         .layer(middleware::from_fn_with_state(state.clone(), require_device_origin))
         .layer(DefaultBodyLimit::max(body_limit()));
     Router::new()

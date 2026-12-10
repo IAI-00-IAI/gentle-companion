@@ -5002,10 +5002,22 @@ async fn a_code_is_single_use_and_the_device_cannot_mint_one() {
         .await
         .expect("router call");
     let declared = response.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("<none>").to_string();
+    let status = response.status();
+    // **`!json` was a proxy for «the route is absent», and it stopped being one the day an
+    // unregistered `/api/` path started answering `404` in JSON.** The property is that the device
+    // does not *serve* the minting route: the status says so directly, and the body must not be a
+    // code. Asserting the shape instead of the fact would pass or fail on the content type of an
+    // error, which is exactly the kind of proxy this codebase keeps replacing with the fact.
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "the device must not serve the minting route; it answered {status} with {declared}"
+    );
+    let body = String::from_utf8_lossy(&response.into_body().collect().await.unwrap().to_bytes()).to_string();
     assert!(
-        !declared.starts_with("application/json"),
-        "the device surface answered the minting route with JSON ({declared}): a phone that can mint \
-         its own authorization code has authorized itself"
+        !body.contains("\"code\""),
+        "the device answered the minting route with a code ({body}): a phone that can mint its own \
+         authorization code has authorized itself"
     );
 
     // On the console, one code authorizes exactly one operation. Minted twice here so the
@@ -7048,5 +7060,90 @@ async fn a_reply_target_crosses_the_hop_and_an_invalid_one_is_refused() {
     assert!(
         body.contains("replyTo"),
         "the refusal must name the field: {body}"
+    );
+}
+
+/// **An unregistered API path says `404` in JSON, on both surfaces, never the SPA shell with a `200`.**
+///
+/// The device router's fallback served the SPA for *every* path, including `/api/…`. So a route that
+/// was never registered answered `200 text/html`, and a client that checked its status saw success.
+/// **That is how a missing `/api/federation/sessions` cost a night:** the client correctly rejected
+/// «not a workspace response» and fell back to the tunnel, and the failure read as the network.
+///
+/// **This test is worth more than the route it was found with.** A `404` in JSON is honest; the next
+/// route somebody forgets will be diagnosed in minutes instead of hours, because the answer will say
+/// «no such route» instead of returning a page.
+#[tokio::test]
+async fn an_unregistered_api_path_is_a_json_404_not_the_spa_shell() {
+    for (router, origin, label) in [
+        (local_router(test_state()), None, "console"),
+        (remote_router(test_state()), Some(DEVICE_ORIGIN), "device"),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(get("/api/no-existe-esto", origin, None))
+            .await
+            .expect("router call");
+        let status = response.status();
+        let content_type = response.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap_or_default()
+            .to_string();
+        let body = String::from_utf8_lossy(&response.into_body().collect().await.unwrap().to_bytes()).to_string();
+
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "{label}: an unregistered API path must be 404, not {status} with {content_type}"
+        );
+        assert!(
+            content_type.starts_with("application/json"),
+            "{label}: the answer must be JSON, not {content_type} -- a page with a 200 is a success \
+             a client cannot question: {body}"
+        );
+        assert!(
+            body.contains("no such route"),
+            "{label}: the answer must say what happened: {body}"
+        );
+    }
+}
+
+/// **And the route that was missing is now on the device surface, behind the token.**
+///
+/// The same route existed on the console and not here, so a paired client asked for it and got the
+/// SPA shell. It must answer JSON -- and it must still demand the device credential, because copying
+/// a console route to the device surface without the token would publish the peer list.
+#[tokio::test]
+async fn the_device_serves_the_federated_session_list_behind_its_token() {
+    let state = test_state();
+    let remote = remote_router(state.clone());
+    let local = local_router(state.clone());
+    let invite = invite_of(&start_pairing_via(&local).await);
+    let (_, claim) = call(&remote, post_json("/api/pairing/claim", Some(DEVICE_ORIGIN), json!({ "invite": invite, "deviceName": "Phone" }))).await;
+    let token = serde_json::from_str::<Value>(&claim).unwrap()["token"].as_str().unwrap().to_string();
+
+    // With the credential: JSON, not the shell.
+    let response = remote
+        .clone()
+        .oneshot(get("/api/federation/sessions", Some(DEVICE_ORIGIN), Some(&token)))
+        .await
+        .expect("router call");
+    assert_eq!(response.status(), StatusCode::OK);
+    let content_type = response.headers()[header::CONTENT_TYPE].to_str().unwrap_or_default().to_string();
+    assert!(
+        content_type.starts_with("application/json"),
+        "the device must answer JSON for this route, not {content_type}"
+    );
+
+    // Without it: refused, not served. The guard is the same one `/api/federation/peers` uses.
+    let response = remote
+        .clone()
+        .oneshot(get("/api/federation/sessions", Some(DEVICE_ORIGIN), None))
+        .await
+        .expect("router call");
+    assert_eq!(
+        response.status(),
+        StatusCode::UNAUTHORIZED,
+        "the device surface must not serve the peer list without a device credential"
     );
 }
