@@ -2635,11 +2635,18 @@ async fn api_federated_sessions(axum::extract::State(state): axum::extract::Stat
                 row["sessions"] = serde_json::json!(answer
                     .sessions
                     .iter()
-                    .map(|session| serde_json::json!({
-                        "id": session.id,
-                        "alias": session.alias,
-                        "level": session.level
-                    }))
+                    .map(|session| {
+                        let mut row = serde_json::json!({
+                            "id": session.id,
+                            "alias": session.alias,
+                            "level": session.level
+                        });
+                        // Only when the peer said. A missing key is «no lo sé», not «none open».
+                        if let Some(pending) = session.pending_asks {
+                            row["pendingAsks"] = serde_json::json!(pending);
+                        }
+                        row
+                    })
                     .collect::<Vec<_>>());
             }
             // Something answered and it is not the peer: the distinction that keeps «shares

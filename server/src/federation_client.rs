@@ -267,6 +267,13 @@ pub struct RemoteSession {
     /// session the peer cannot find. `None` from a peer that does not send it yet, which is not an
     /// error -- the id alone is enough to act.
     pub alias: Option<String>,
+    /// How many questions this peer's agent is waiting on, when the peer says.
+    ///
+    /// **Three states, and `None` is not `Some(0)`:** a number is «this many open», `0` is «none
+    /// open», and `None` is «the peer does not say». The federated route already keeps them apart;
+    /// **this field existed on the wire and was dropped here because nobody taught this struct to
+    /// read it** -- the defect this inventory was done to find.
+    pub pending_asks: Option<usize>,
     /// Already narrowed by the peer: it computed the intersection, so this side never has to.
     pub level: String,
 }
@@ -378,7 +385,10 @@ pub fn sessions(
             return Err(CallFailure::Malformed(format!("unknown level {level:?}")));
         }
         let alias = entry["alias"].as_str().filter(|alias| !alias.is_empty()).map(str::to_string);
-        sessions.push(RemoteSession { id: id.to_string(), alias, level: level.to_string() });
+        // Absent stays absent: `as_u64` yields `None` for a missing key, which is «the peer does not
+        // say», and `Some(0)` only when the peer actually answered zero.
+        let pending_asks = entry["pendingAsks"].as_u64().map(|count| count as usize);
+        sessions.push(RemoteSession { id: id.to_string(), alias, pending_asks, level: level.to_string() });
     }
 
     Ok(SessionsAnswer { fingerprint: answered.to_string(), narrowed, sessions })
