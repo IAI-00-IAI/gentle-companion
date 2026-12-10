@@ -6909,3 +6909,64 @@ async fn a_federated_row_counts_open_questions_and_omits_them_when_unknown() {
         "the question's text is session content and must not cross: {body}"
     );
 }
+
+/// **The console shows the questions a peer is waiting on, because the client now reads them.**
+///
+/// This field existed on the wire and was dropped in transit: the federated route emitted
+/// `pendingAsks` and `RemoteSession` had no field for it, so the console aggregate re-emitted a row
+/// without it. **Emitting a field and not reading it is the same defect as a body field that enters
+/// by one door and not the other** — found with one `curl` and one `grep`, not by a test.
+///
+/// Two real daemons: the peer has two open questions, and the console's aggregate must show the
+/// count. **And a peer that says nothing must stay absent, not become `0`.**
+#[tokio::test]
+async fn the_console_aggregate_carries_the_peers_open_questions() {
+    let console = test_state();
+    let peer = test_state();
+    let asked = "01a25363-ebf5-7028-9a6a-0b3842682f58";
+    let silent = "01a25363-ebf5-7028-9a6a-0b3842682f59";
+
+    peer.sessions.write().await.insert(
+        asked.to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({
+                "id": asked, "remoteEnabled": true,
+                "asks": [ { "requestId": "a", "question": "¿y bien?" },
+                          { "requestId": "b", "question": "y otra" } ]
+            }),
+            command_tx: None,
+        },
+    );
+    // A session whose snapshot says nothing about asks.
+    peer.sessions.write().await.insert(
+        silent.to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": silent, "remoteEnabled": true }),
+            command_tx: None,
+        },
+    );
+
+    let peer_address = serve(federation_router(peer.clone())).await;
+    register_peer_at_level(&console, &peer, "read", Some(&format!("http://{peer_address}")));
+    register_peer_at_level(&peer, &console, "read", Some("http://127.0.0.1:1"));
+
+    let (status, body) = call(&local_router(console.clone()), get("/api/federation/sessions", None, None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+    let rows = answer["peers"][0]["sessions"].as_array().expect("sessions");
+    let row = |id: &str| {
+        rows.iter()
+            .find(|row| row["id"] == id)
+            .unwrap_or_else(|| panic!("no row for {id}: {body}"))
+            .clone()
+    };
+
+    assert_eq!(
+        row(asked)["pendingAsks"], 2,
+        "the count must survive the hop: it was dropped by the client, not by the route: {body}"
+    );
+    assert!(
+        row(silent).get("pendingAsks").is_none(),
+        "a peer that says nothing must stay absent, not become 0: {body}"
+    );
+}
