@@ -148,31 +148,6 @@ $effect(() => { $langStore; });
     <ul class="session-list" aria-label={t('sessions.title')}>
       {#each shown as session (session.id)}<li><SessionCard {session} /></li>{/each}
     </ul>
-  {#if federatedSessions.length}
-    <!-- Foreign sessions in the same screen as the own ones, each marked by origin (S6/S9).
-         They come after the own list and visibly apart, because a mixed list with no mark makes
-         the reader guess which machine a session would run on. -->
-    <section class="federated-block" aria-labelledby="sessions-federated-title">
-      <h2 id="sessions-federated-title" class="federated-heading">{t('sessions.federated.title')}</h2>
-      <p class="federated-intro">{t('sessions.federated.intro')}</p>
-      <ul class="session-list" aria-label={t('sessions.federated.title')}>
-        {#each federatedSessions as entry (entry.key)}
-          <li>
-            <FederatedSessionRow
-              peer={entry.peer}
-              name={displayName(null, aliases, entry.fingerprint, entry.id)}
-              id={entry.id}
-              level={entry.level}
-              localName={isLocalAlias(null, aliases, entry.fingerprint, entry.id)}
-              fingerprint={entry.fingerprint}
-              pendingAsks={entry.pendingAsks}
-            />
-          </li>
-        {/each}
-      </ul>
-    </section>
-  {/if}
-
   {:else if companion.sessions.length}
     <div class="card empty">
       <span class="empty-icon"><Icon name="search" /></span>
