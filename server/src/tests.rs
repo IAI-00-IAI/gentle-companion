@@ -6970,3 +6970,83 @@ async fn the_console_aggregate_carries_the_peers_open_questions() {
         "a peer that says nothing must stay absent, not become 0: {body}"
     );
 }
+
+/// **`replyTo` crosses the hop, all the way into the peer's session.**
+///
+/// **A test that puts the field in a struct and reads it from the same struct proves nothing** -- it is
+/// the phone calling itself, which is how `pendingAsks` passed while the console could not see it.
+/// This one sends through the console's door and asserts the field arrives at the *far* end, in the
+/// command the peer hands its own agent.
+///
+/// And an invalid target is **refused, not dropped**: dropping it would answer nobody while looking
+/// like an answer, which is the silent loss the shared body exists to prevent.
+#[tokio::test]
+async fn a_reply_target_crosses_the_hop_and_an_invalid_one_is_refused() {
+    let console = test_state();
+    let peer = test_state();
+    let session = "01a25363-ebf5-7028-9a6a-0b3842682f58";
+
+    // The channel is NOT drained: the command itself is what proves the field crossed, and a drainer
+    // would throw away the only evidence. (The activity log cannot show it -- it keeps title and text.)
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    peer.sessions.write().await.insert(
+        session.to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": session, "remoteEnabled": true }),
+            command_tx: Some(tx),
+        },
+    );
+    let peer_address = serve(federation_router(peer.clone())).await;
+    let fingerprint = register_peer_at_level(&console, &peer, "write", Some(&format!("http://{peer_address}")));
+    register_peer_at_level(&peer, &console, "write", Some("http://127.0.0.1:1"));
+    let path = format!("/api/federation/peers/{fingerprint}/sessions/{session}/prompt");
+    let post = |body: serde_json::Value| {
+        request("POST", &path, Some(CONSOLE_ORIGIN), None)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+
+    let (status, reply) = call(
+        &local_router(console.clone()),
+        post(serde_json::json!({ "text": "la respuesta", "replyTo": "ask-42" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "the send must be accepted: {reply}");
+
+    // What the PEER's session received: the field crossed two processes and one signed call.
+    let delivered = peer.activity.read().await.snapshot(session);
+    let text = delivered["messages"]
+        .as_array()
+        .and_then(|messages| messages.last())
+        .and_then(|message| message["payload"]["text"].as_str())
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        text.contains("la respuesta"),
+        "the text must arrive at the far end: {delivered}"
+    );
+    // **The assertion this test exists for.** Without it the test passes with the client not sending
+    // `replyTo` at all — which is exactly the mutation it was written to fail on.
+    let command = rx.try_recv().expect("the command reached the peer's session");
+    assert_eq!(
+        command["command"]["replyTo"], "ask-42",
+        "the reply target must cross both processes: {command}"
+    );
+
+    // An invalid target is refused at this door, before any call.
+    let (status, body) = call(
+        &local_router(console.clone()),
+        post(serde_json::json!({ "text": "x", "replyTo": "no vale/../esto" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "an unusable replyTo must be refused with its reason, not dropped: {body}"
+    );
+    assert!(
+        body.contains("replyTo"),
+        "the refusal must name the field: {body}"
+    );
+}

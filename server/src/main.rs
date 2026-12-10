@@ -1751,11 +1751,6 @@ async fn federation_session_prompt(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
 
-    #[derive(serde::Deserialize)]
-    struct Prompt {
-        text: String,
-    }
-
     let registry = match peers::list_peers(&state.data_dir.join("peers")) {
         Ok(peers) => peers,
         Err(error) => return peer_registry_unreadable(&error),
@@ -1790,13 +1785,19 @@ async fn federation_session_prompt(
         return federation_session_refused();
     };
 
-    let prompt: Prompt = match serde_json::from_slice(&body) {
+    let prompt: PromptBody = match serde_json::from_slice(&body) {
         Ok(prompt) => prompt,
         // A malformed body from a caller that IS permitted: that is the caller's fault and naming
         // it leaks nothing about which sessions exist.
         Err(error) => {
             return (axum::http::StatusCode::BAD_REQUEST, format!("invalid body: {error}")).into_response()
         }
+    };
+    // **Refused, not dropped.** A `replyTo` that cannot name a question would answer nobody while
+    // looking like an answer, which is the silent loss this struct exists to prevent.
+    let reply_to = match checked_reply_to(prompt.reply_to.as_deref()) {
+        Ok(reply_to) => reply_to,
+        Err(reason) => return (axum::http::StatusCode::BAD_REQUEST, reason).into_response(),
     };
 
     // **The origin travels in the text, not in a sibling field, and the reason is measured:**
@@ -1818,7 +1819,11 @@ async fn federation_session_prompt(
         name
     );
     let text = format!("{origin} {}", prompt.text);
-    let command = serde_json::json!({ "type": "prompt", "text": text });
+    let mut command = serde_json::json!({ "type": "prompt", "text": text });
+    // Carried with the text, so the agent on this side can see which question it is answering.
+    if let Some(reply_to) = reply_to {
+        command["replyTo"] = serde_json::json!(reply_to);
+    }
     if command_tx.send(serde_json::json!({ "type": "command", "command": command.clone() })).is_err() {
         return (
             axum::http::StatusCode::CONFLICT,
@@ -3541,13 +3546,10 @@ async fn api_federated_peer_prompt(
             .into_response();
     }
 
-    #[derive(serde::Deserialize)]
-    struct Prompt {
-        text: String,
-    }
-    // Parsed here so a malformed body is the console's error and not something the peer has to
-    // refuse. Repacked from the same field, so the bytes forwarded are the bytes understood.
-    let prompt: Prompt = match serde_json::from_slice(&body) {
+    // **The same type the federated route uses**, so a field cannot enter by one door and not the
+    // other. Parsed here so a malformed body is the console's error and not something the peer has to
+    // refuse.
+    let prompt: PromptBody = match serde_json::from_slice(&body) {
         Ok(prompt) => prompt,
         Err(error) => {
             return (axum::http::StatusCode::BAD_REQUEST, format!("invalid body: {error}")).into_response()
@@ -3575,6 +3577,11 @@ async fn api_federated_peer_prompt(
             .into_response();
     };
 
+    // Validated at the same door, with the same alphabet the federated side enforces.
+    let reply_owned = match checked_reply_to(prompt.reply_to.as_deref()) {
+        Ok(reply_to) => reply_to.map(str::to_string),
+        Err(reason) => return (axum::http::StatusCode::BAD_REQUEST, reason).into_response(),
+    };
     let expected = peer.fingerprint.clone();
     let session_owned = session.to_string();
     let answer = tokio::task::spawn_blocking(move || {
@@ -3584,6 +3591,7 @@ async fn api_federated_peer_prompt(
             &expected,
             &session_owned,
             &prompt.text,
+            reply_owned.as_deref(),
             FEDERATION_PROBE_TIMEOUT,
         )
     })
@@ -3634,6 +3642,45 @@ async fn api_federated_peer_prompt(
 /// - **`steer`, `ask_answer`, `ask_cancel`**: `write` covers them, but each is a verb with its own
 ///   semantics (one interrupts, one answers a question with a shape). They get rows when the bridge
 ///   is proven, not before.
+/// **The body of a prompt, and the only one.** Both doors use this type: the console's proxy and the
+/// federated route. **Two identical structs today are a coincidence that has to become a guarantee** --
+/// a field added to one and not the other is dropped in transit, silently, because an ignored field is
+/// not an error.
+///
+/// `reply_to` names the question this text answers. **Absent means «I expect no answer»**, not
+/// «answering nobody». Validated against the same alphabet the session ids use, so a peer cannot send
+/// something that would be addressed differently on each side.
+///
+/// **No `deny_unknown_fields`.** A field this build does not know is a newer client's field, and
+/// rejecting it would break them; ignoring it silently is what this struct exists to make visible for
+/// the fields it does know.
+#[derive(serde::Deserialize)]
+struct PromptBody {
+    text: String,
+    #[serde(default, rename = "replyTo")]
+    reply_to: Option<String>,
+}
+
+/// The alphabet session ids use: 1-64 of `[A-Za-z0-9_-]`.
+///
+/// Shared with `reply_to` on purpose: both sides agree without negotiating, and a value that cannot
+/// be a session id cannot be a reply target either.
+fn valid_reply_target(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 64 && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// `reply_to` as it should travel: absent stays absent, and an invalid one is refused rather than
+/// dropped -- dropping it would answer nobody while looking like an answer.
+fn checked_reply_to(raw: Option<&str>) -> Result<Option<&str>, String> {
+    match raw {
+        None => Ok(None),
+        Some(value) if valid_reply_target(value) => Ok(Some(value)),
+        Some(value) => Err(format!(
+            "replyTo must be 1-64 of [A-Za-z0-9_-], found {value:?}"
+        )),
+    }
+}
+
 struct BridgedOperation {
     /// What follows `.../sessions/{id}` in the console URL. Empty is the session itself.
     suffix: &'static str,
