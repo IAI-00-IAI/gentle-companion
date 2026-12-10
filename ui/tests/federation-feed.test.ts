@@ -288,3 +288,41 @@ test('marks are measured after layout, never from the index', () => {
   assert.match(feed, /tick\(\)\.then/, 'measured after the nodes exist');
   assert.doesNotMatch(feed, /top: line\.seq/, 'a mark is not the seq');
 });
+
+// --- one federated section, and only one ---------------------------------------------------
+//
+// The defect reported on the real console: «en el bloque de sesiones aparecen duplicadas, encima y
+// debajo de las sesiones propias (aparecen dos secciones de "Sesiones en otras máquinas")».
+//
+// The cause was placement, not rendering: a second copy of the section had been inserted INSIDE
+// `{#if shown.length}` and before `{:else if}`, so it rendered in addition to the first one
+// whenever the own list was non-empty. Measured in the DOM: two `.federated-block` sections and
+// two rows for one session.
+//
+// And that is what made the feed look broken: with two identical rows, opening one leaves the
+// other closed, so a reader who clicks the second one sees nothing happen. The feed itself was
+// measured working (four lines for a session with four messages).
+//
+// This test reads the page, so a second copy cannot come back unnoticed.
+const sessionsPage = readFileSync(new URL('../src/routes/sessions/+page.svelte', import.meta.url), 'utf8');
+
+test('the sessions page has exactly one federated section', () => {
+  const sections = sessionsPage.match(/class="federated-block"/g) ?? [];
+  assert.equal(sections.length, 1, 'a second copy renders a duplicate list of the same sessions');
+});
+
+test('and exactly one element owns the section heading id', () => {
+  // Two elements sharing an id is invalid HTML, and `aria-labelledby` then points at whichever
+  // the browser picked.
+  const ids = sessionsPage.match(/id="sessions-federated-title"/g) ?? [];
+  assert.equal(ids.length, 1);
+});
+
+test('the federated section is not nested inside the own-list condition', () => {
+  // The original bug: the second copy lived inside `{#if shown.length}`, so it appeared only when
+  // there were own sessions -- which is why it looked like "the shared ones, twice".
+  const ownList = sessionsPage.indexOf('{#if shown.length}');
+  const federated = sessionsPage.indexOf('class="federated-block"');
+  assert.ok(ownList > 0 && federated > 0, 'both exist');
+  assert.ok(federated < ownList, 'the federated section comes before the own-list condition');
+});
