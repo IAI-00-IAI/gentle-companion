@@ -4875,7 +4875,17 @@ async fn refill_activity_from_transcript(state: &AppState, session_id: &str) {
     let page = read_transcript_page(&path, None, TRANSCRIPT_TAIL_RECORDS).await;
     let messages = page.records.iter().flat_map(activity::transcript_entries).collect::<Vec<_>>();
     let mut store = state.activity.write().await;
-    if !store.has_log(session_id) {
+    // **`has_entries`, the same word as the guard above, and for the same reason.** This was the second
+    // `has_log` in the same function: the guard was fixed and the body was not, so a session that
+    // re-registered after a `/companion` reload created an empty slot here, `!has_log` was false, and
+    // the refill never ran -- while `attempted` was marked anyway, pinning the empty slot for the life
+    // of the process. Measured on the HP: one good answer after the deploy, then empty again after the
+    // page was reopened.
+    //
+    // `has_entries` answers both questions this condition needs: someone wrote while we were reading
+    // (true -> do not overwrite), or the slot exists and holds nothing (false -> fill it). It is better
+    // than a separate race check because it needs no state of its own.
+    if !store.has_entries(session_id) {
         store.refill(session_id, messages);
         // The frontier: the earliest byte this window covers, so a page that begins here holds
         // nothing older. It is set in the same write as the entries, which is what keeps the two

@@ -7252,3 +7252,45 @@ async fn a_session_with_a_slot_and_no_entries_is_refilled() {
     let store = state.activity.read().await;
     assert!(store.has_entries(id), "one entry is enough to stop refilling");
 }
+
+/// **A session whose slot exists and holds nothing is refilled from its transcript.**
+///
+/// The previous test asserted the distinction; this one asserts the **behaviour**, which is what ORQ
+/// asked for and what the HP measured twice: after the first fix the feed answered once, and went
+/// empty again when the page was reopened and the session re-registered with an empty slot.
+///
+/// **The state is built exactly as the defect produced it:** a registered session with a `cwd`, a real
+/// `.jsonl` on disk holding messages, and an empty slot already in the store. The route must come back
+/// with those messages -- not with `{"messages":[]}`.
+#[tokio::test]
+async fn a_session_with_an_empty_slot_is_refilled_from_its_transcript() {
+    // The project's own helpers, so the fixture is the layout the daemon actually reads -- a hand-rolled
+    // one proves the test's idea of the layout, which is the mistake this file already made once.
+    let agent_home = scratch("activity-empty-slot");
+    let state = activity_test_state(&agent_home);
+    let session_id = "33333333-3333-4333-8333-333333333333";
+    write_activity_transcript(&agent_home, "/work/project", session_id, 3);
+    add_activity_test_session(&state, session_id).await;
+
+    // **The trap, built exactly as re-registering produces it:** a slot that exists and holds nothing.
+    state.activity.write().await.refill(session_id, Vec::new());
+    {
+        let store = state.activity.read().await;
+        assert!(store.has_log(session_id), "the slot exists -- what made the old guard skip");
+        assert!(!store.has_entries(session_id), "and it holds nothing");
+    }
+
+    let (status, body) = call(&local_router(state.clone()), get(&format!("/api/sessions/{session_id}/activity?limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let page: Value = serde_json::from_str(&body).expect("json");
+    let messages = page["messages"].as_array().expect("messages");
+    assert!(
+        !messages.is_empty(),
+        "the transcript holds three messages and the slot was empty: the refill must run, not be          skipped by a slot that exists and holds nothing: {body}"
+    );
+    assert_eq!(
+        messages[0]["payload"]["text"], "entry-0",
+        "the refilled entries must be the transcript's: {body}"
+    );
+    cleanup_activity_test(&state, agent_home);
+}
