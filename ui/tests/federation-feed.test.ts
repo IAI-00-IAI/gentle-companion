@@ -326,3 +326,39 @@ test('the federated section is not nested inside the own-list condition', () => 
   assert.ok(ownList > 0 && federated > 0, 'both exist');
   assert.ok(federated < ownList, 'the federated section comes before the own-list condition');
 });
+
+// --- the node band: the whole of the mark inside the view --------------------------------
+//
+// The owner chose this direction for one reason he said plainly: «cuando entramos en la sesión ya
+// no hay posibilidad de confusión con otras, con las indicaciones del encabezado es suficiente».
+// So the band is the mark, and the layout below it stays identical to an own session's.
+//
+// Two measurements decided its shape, and they are in the artboard's own comments: `--accent-line`
+// reaches 2.27:1 and `--surface-3` on `--surface` 1.19:1. A tinted edge or a raised fill marks
+// nothing in this palette, so the visible edge has to be solid `--accent`.
+
+test('the band names the node and the level, and says which machine executes', () => {
+  assert.match(feed, /class="node-band"/, 'the band exists');
+  assert.match(feed, /class="band-node">\{peer\}/, 'it names the node, not a generic word');
+  // The level changes the sentence, because «read only» and «can write» are different promises.
+  assert.match(feed, /t\(writes \? 'sessions\.federated\.band\.write' : 'sessions\.federated\.band\.read'\)/);
+  assert.match(feed, /band\.line\.write' : 'sessions\.federated\.band\.line\.read'/, 'the sentence follows the level');
+});
+
+test('the band borrows the solid accent, because nothing softer is visible here', () => {
+  // Recorded so a later "simplification" to `--accent-line` fails: it measures 2.27:1.
+  assert.match(feed, /border-left: 3px solid var\(--accent\)/);
+  assert.doesNotMatch(feed, /border-left: 3px solid var\(--accent-line\)/);
+});
+
+test('the whole session keeps a dashed edge, quiet enough not to compete with the band', () => {
+  // The owner asked for a second cue on the session's own edge; dashes say "not quite one of
+  // yours" without spending the accent twice.
+  assert.match(feed, /\.federated-feed \{[\s\S]*?border: 1px dashed var\(--border-strong\)/);
+});
+
+test('the band does not replace the honest projection note', () => {
+  // Two different statements: the band says which machine, the note says what the feed cannot
+  // show. Losing the second would make an empty tool row look like a tool that returned nothing.
+  assert.match(feed, /sessions\.federated\.projection/);
+});

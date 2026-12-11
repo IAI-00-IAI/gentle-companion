@@ -219,18 +219,36 @@
     }
   }
 
+  /** The level, as the row passed it: it decides whether a prompt can be sent, not what is read. */
+  const writes = $derived(canWrite);
+
   $effect(() => {
     $langStore;
   });
 </script>
 
 <section class="federated-feed" aria-labelledby="federated-feed-title">
+  <!-- The band, and it is the whole of the mark inside this view: once the reader is here, the
+       header is enough to say which machine this is, so the layout below stays identical to an own
+       session's. Measured for this palette: `--accent-line` reaches 2.27:1 and `--surface-3` on
+       `--surface` 1.19:1, so a tinted edge or a raised fill marks nothing -- the visible edge has
+       to be solid `--accent`. -->
+  <div class="node-band">
+    <div class="band-top">
+      <Icon name="link" size={16} />
+      <span class="band-node">{peer}</span>
+      <span class="badge level" class:write={writes}>{t(writes ? 'sessions.federated.band.write' : 'sessions.federated.band.read')}</span>
+    </div>
+    <p class="band-line">
+      <strong>{t('sessions.federated.band.other-machine')}</strong>
+      {t(writes ? 'sessions.federated.band.line.write' : 'sessions.federated.band.line.read', { peer })}
+    </p>
+  </div>
+
   <header class="feed-head">
     <div class="head-copy">
       <h2 id="federated-feed-title">{name}</h2>
       <p class="node-line">
-        <Icon name="link" size={14} />
-        <span>{t('sessions.federated.from', { peer })}</span>
         <code class="mono id-tail" title={sessionId}>{sessionId.slice(0, 8)}</code>
       </p>
     </div>
@@ -343,8 +361,58 @@
     display: grid;
     gap: 10px;
     padding: 12px;
-    border: 1px dashed var(--border-1);
+    /* Dashed as a second cue, quiet enough not to compete with the band: the owner asked for a
+       difference on the whole session's edge, and dashes say "not quite one of yours" without
+       borrowing the accent a second time. */
+    border: 1px dashed var(--border-strong);
     border-radius: var(--clay-radius);
+  }
+
+  /* The band: a solid accent edge on the left, because nothing softer is visible in this palette,
+     and a surface one step up so the block reads before the feed does. */
+  .node-band {
+    display: grid;
+    gap: 6px;
+    padding: 10px 12px;
+    border: 1px solid var(--border-strong);
+    border-left: 3px solid var(--accent);
+    border-radius: var(--radius-md);
+    background: var(--surface-3);
+  }
+
+  .band-top {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .band-top > :global(svg) {
+    flex: none;
+    color: var(--accent-text);
+  }
+
+  .band-node {
+    font-family: var(--mono);
+    font-size: 0.95rem;
+    font-weight: 700;
+    color: var(--text);
+    letter-spacing: -0.01em;
+  }
+
+  .band-top .badge {
+    margin-left: auto;
+  }
+
+  .band-line {
+    margin: 0;
+    font-size: 0.79rem;
+    color: var(--text-2);
+  }
+
+  .band-line strong {
+    color: var(--text);
+    font-weight: 650;
   }
 
   .feed-head {
