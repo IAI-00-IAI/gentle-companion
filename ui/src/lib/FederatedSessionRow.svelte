@@ -7,19 +7,21 @@
   Two marks, and both are load-bearing: the node says WHICH machine, the word «shared» says this is
   not mine. Without them a mixed list makes the reader guess where a click would run.
 
-  There is no action here yet, and that is deliberate rather than unfinished-looking: reading
-  another machine's session needs a route that does not exist. So instead of a button that cannot
-  work, the row says what is missing. It is the same shape as `no-credential` and the three peer
-  states: a state that tells the truth beats a control that fails.
+  Ricardo: «el feed se debería abrir en un panel aparte, como hacen las nativas, no en el mismo
+  panel de sesiones». So the row no longer expands: it links to
+  `/federation/sessions/{fingerprint}/{id}`, and the feed renders there, in a view of its own.
 
-  And it must not look like an own session: no hover, no link cursor, no title link. Looking
-  different is half the message; the sentence is the other half.
+  That route is NOT `/sessions/{id}`: that one resolves the id against THIS machine's list and would
+  answer «not found» about a session that was never here. The pair (fingerprint, id) is what names a
+  foreign session, because ids are only unique on the daemon they live on.
+
+  The row itself is unchanged: the same block an own session gets, its labels, and the dashed edge.
+  Only the destination is new.
 -->
 <script lang="ts">
   import Icon from './Icon.svelte';
   import { t, langStore } from './i18n.svelte.ts';
   import { sessionLevelKey } from '#lib/federation-sessions.ts';
-  import FederatedFeed from './FederatedFeed.svelte';
 
   let {
     /** The node this session lives on, already resolved to a readable label. */
@@ -45,8 +47,6 @@
     peer: string; name: string; id: string; level: string; localName?: boolean; fingerprint: string; pendingAsks?: number;
   } = $props();
 
-  let open = $state(false);
-
   /**
    * Ricardo: a session shared with WRITE is seen and operated like an own one.
    *
@@ -70,9 +70,9 @@
   <div class="row-main">
     <header class="row-head">
       <div class="title-copy">
-        <!-- No link, no href: this session cannot be opened from here yet, and a title that looks
-             clickable is a promise the screen cannot keep. -->
-        <h2><span class="federated-title">{name}</span></h2>
+        <!-- The whole card is the target, exactly as an own row's is: the link stretches over the
+             row, so a tap anywhere opens this session's own view. -->
+        <h2><a class="title-link federated-title" href="/federation/sessions/{encodeURIComponent(fingerprint)}/{encodeURIComponent(id)}">{name}</a></h2>
         {#if writes}
           <!-- Indistinguishable on purpose. The history carries the origin on each line (S8), so
                the row does not repeat it: a write session is operated, not annotated. -->
@@ -108,23 +108,11 @@
     {/if}
 
     <div class="row-foot">
-      <!-- The action the route makes possible. It opens the feed in place rather than navigating:
-           the session belongs to another machine, and a URL for it would imply it lives here. -->
-      <button
-        type="button"
-        class="btn btn-ghost btn-sm"
-        aria-expanded={open}
-        onclick={() => (open = !open)}
-      >
-        {open ? t('sessions.federated.close') : t('sessions.federated.open')}
-      </button>
+      <!-- The visible action, and it says only what happens: a link opens, it does not close. It is
+           not a second control -- the title link's overlay covers the whole card, so this label is
+           part of the same target, and a second anchor would only add a second tab stop to it. -->
+      <span class="btn btn-ghost btn-sm">{t('sessions.federated.open')}</span>
     </div>
-
-    {#if open}
-      <!-- `canWrite` is the session's effective level: the level decides whether a prompt can be
-           sent, not what can be read, so the feed is the same either way. -->
-      <FederatedFeed {fingerprint} sessionId={id} {name} {peer} canWrite={writes} />
-    {/if}
   </div>
 </article>
 
@@ -139,9 +127,46 @@
     border-style: dashed;
   }
 
+  /* Positioned so the title link's overlay covers the ROW: without this the stretch would reach the
+     nearest positioned ancestor and swallow the page instead of the card. */
+  .session-row {
+    position: relative;
+    cursor: pointer;
+  }
 
   .federated-title {
     font-weight: 600;
+  }
+
+  /* Same shape as an own row's title link: readable, no underline, and a 44px target. */
+  .title-link {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    max-width: 100%;
+    padding: 2px 0;
+    color: var(--text);
+    text-decoration: none;
+    overflow-wrap: anywhere;
+    outline: none;
+  }
+
+  /* The overlay that makes the whole card the target. */
+  .title-link::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    border-radius: inherit;
+  }
+
+  .session-row:hover .title-link {
+    color: var(--accent-text);
+  }
+
+  .session-row:has(.title-link:focus-visible) {
+    outline: 2px solid var(--accent);
+    outline-offset: 3px;
   }
 
   .node-line {
