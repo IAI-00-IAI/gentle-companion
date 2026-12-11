@@ -265,9 +265,20 @@ impl ActivityStore {
 
     /// Install transcript entries only while this session has no in-memory log yet.
     pub fn refill(&mut self, session_id: &str, messages: impl IntoIterator<Item = Value>) {
-        if self.logs.contains_key(session_id) {
+        // **`has_entries`, not `contains_key`, and this is the third site with the same shape.** The
+        // guard in `main.rs` was fixed, then the one in the refill body, and the refill itself still
+        // refused to write because the slot existed -- so a session that re-registered with an empty
+        // slot could never be filled, whatever the callers asked. Three checks, one question, and only
+        // the last one actually writes.
+        //
+        // The property is the same as the other two: entries already there are not overwritten; a slot
+        // that exists and holds nothing is not a reason to skip.
+        if self.has_entries(session_id) {
             return;
         }
+        // A slot with no entries is replaced rather than kept: it carries no information, and keeping it
+        // is what made it permanent.
+        self.logs.remove(session_id);
         let mut log = ActivityLog::default();
         for message in messages {
             log.record(message);
