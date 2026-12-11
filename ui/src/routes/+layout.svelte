@@ -5,6 +5,7 @@
   import { page, updated } from '$app/state';
   import logo from '../assets/gentle-logo.png';
   import AboutSheet from '#lib/AboutSheet.svelte';
+  import { UPDATE_CHECK_INTERVAL_MS, shouldCheckForUpdate, shouldReloadForWorker } from '#lib/sw-refresh.ts';
   import ConnectionNotice from '#lib/ConnectionNotice.svelte';
   import Icon, { type IconName } from '#lib/Icon.svelte';
   import { companion } from '#lib/companion.svelte.ts';
@@ -170,8 +171,37 @@
 
     // The PWA worker only caches the shell and immutable static assets. API/session data
     // stays network-only so an installed Companion never replays stale control state.
+    //
+    // Registering is not enough, and that is the defect this fixes: the browser decides when to
+    // look for a new worker, and a page that is already loaded keeps running the previous build's
+    // chunks after a new one activates. So a deployed fix can stay invisible for hours -- which is
+    // exactly how it looked when a console kept showing a screen it no longer served.
     if ('serviceWorker' in navigator && window.isSecureContext) {
-      void navigator.serviceWorker.register('/service-worker.js', { scope: '/' }).catch(() => {});
+      void navigator.serviceWorker.register('/service-worker.js', { scope: '/' }).then((registration) => {
+        // A page left open on a phone never navigates, and navigating is when the browser checks.
+        let lastCheck = Number.NaN;
+        const check = () => {
+          const now = Date.now();
+          if (!shouldCheckForUpdate(lastCheck, now)) return;
+          lastCheck = now;
+          void registration.update().catch(() => {});
+        };
+        check();
+        setInterval(check, UPDATE_CHECK_INTERVAL_MS);
+      }).catch(() => {});
+    }
+
+    // Reload once when a new worker takes control, so the page runs the build the daemon serves.
+    // The two conditions are `shouldReloadForWorker`'s: no reload on a first visit (the worker
+    // claims the page and fires the same event), and never a second reload (a loop).
+    if ('serviceWorker' in navigator) {
+      const hadController = navigator.serviceWorker.controller !== null;
+      let reloaded = false;
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        if (!shouldReloadForWorker({ hadController, alreadyReloaded: reloaded })) return;
+        reloaded = true;
+        location.reload();
+      });
     }
 
     // A file dropped outside a drop zone would make the browser navigate to file:///…,
