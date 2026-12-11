@@ -20,6 +20,8 @@
   import {
     emptyFeedReason,
     mergeFederatedDeltas,
+    mergeFederatedPages,
+    olderCursor,
     reduceFederatedPage,
     type FederatedFeedLine,
     type FederatedFeedPage
@@ -162,6 +164,55 @@
     }
   }
 
+  /** True while an older page is in flight, so one gesture cannot ask twice. */
+  let loadingOlder = $state(false);
+  /** Whether the peer said there is anything before what is rendered. */
+  let hasOlder = $state(false);
+
+  /**
+   * Ask for the page before what is rendered.
+   *
+   * The same cursor an own session's feed uses: `before=<seq>`, which the proxy forwards to the
+   * peer unchanged. No new cursor is invented -- `lastSeq` in the answer is for going forward, and
+   * `before` is for going back.
+   */
+  async function loadOlder(): Promise<void> {
+    const cursor = olderCursor(lines);
+    if (cursor === null || loadingOlder) {
+      hasOlder = false;
+      return;
+    }
+    loadingOlder = true;
+    try {
+      const page = await companion.request<FederatedFeedPage>(
+        '/api/federation/peers/' + encodeURIComponent(fingerprint) +
+          '/sessions/' + encodeURIComponent(sessionId) +
+          '/activity?before=' + cursor + '&limit=' + PAGE
+      );
+      const older = reduceFederatedPage(page);
+      if (older.length === 0) {
+        // Nothing older: stop asking rather than repeat a request that cannot produce data.
+        hasOlder = false;
+        return;
+      }
+      // Join, then merge deltas again: the boundary line of the older page and the first line of
+      // what was rendered can be two halves of one sentence.
+      lines = mergeFederatedDeltas(mergeFederatedPages(older, lines));
+      hasOlder = olderCursor(lines) !== null;
+    } catch (cause) {
+      const status = cause instanceof ApiError ? cause.status : 0;
+      const text = cause instanceof Error ? cause.message : String(cause);
+      failure =
+        status === 404 ? { kind: 'denied', text }
+        : status === 503 ? { kind: 'no-endpoint', text }
+        : status === 400 ? { kind: 'bad-request', text }
+        : status === 502 ? { kind: 'unreachable', text }
+        : { kind: 'other', text };
+    } finally {
+      loadingOlder = false;
+    }
+  }
+
   async function load(): Promise<void> {
     loading = true;
     failure = null;
@@ -173,6 +224,8 @@
       );
       lastPage = page;
       lines = mergeFederatedDeltas(reduceFederatedPage(page));
+      // The first page tells us whether there is anything before it.
+      hasOlder = olderCursor(lines) !== null;
     } catch (cause) {
       lastPage = null;
       lines = [];
@@ -287,6 +340,13 @@
         {/each}
       </div>
     {/if}
+    {#if hasOlder}
+      <div class="older-row">
+        <button type="button" class="btn btn-ghost btn-sm" disabled={loadingOlder} onclick={() => void loadOlder()}>
+          {loadingOlder ? t('federation.sessions.asking') : t('sessions.federated.older')}
+        </button>
+      </div>
+    {/if}
     <div class="list-wrap">
     <ol class="feed-lines" bind:this={listEl} onscroll={onScroll}>
       {#each lines as line (line.seq)}
@@ -361,6 +421,9 @@
     display: grid;
     gap: 10px;
     padding: 12px;
+    /* The same well an own session's feed sits in (`--code-bg`), so the transcript reads like a
+       transcript. The panel's identity comes from the band, never from the fill. */
+    background: var(--code-bg);
     /* Dashed as a second cue, quiet enough not to compete with the band: the owner asked for a
        difference on the whole session's edge, and dashes say "not quite one of yours" without
        borrowing the accent a second time. */
@@ -446,6 +509,11 @@
     margin: 0;
     font-size: 0.8125rem;
     color: var(--text-2);
+  }
+
+  .older-row {
+    display: flex;
+    justify-content: center;
   }
 
   .list-wrap {

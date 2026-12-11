@@ -66,7 +66,7 @@
 <!-- `writes` removes the dashed edge and the «shared» mark: with `write`, Ricardo asked for a
      session seen and operated like an own one, and the origin still travels on every line the
      server prefixes (S8). The mark depends on this session's effective level, never on the peer. -->
-<article class="session-row" class:federated={!writes}>
+<article class="session-row clay" class:federated={!writes}>
   <div class="row-main">
     <header class="row-head">
       <div class="title-copy">
@@ -133,8 +133,10 @@
      message -- and only for `read`, because with `write` Ricardo asked for the opposite: operated
      like an own one, with the origin carried by each line of the history instead (S8). */
   .session-row.federated {
+    /* Dashed, and that is the whole difference now: the surface and the raised shadow come from
+       `clay`, exactly as an own session's do. A transparent panel was harder to read and said
+       nothing the band does not already say -- the background is not a second label. */
     border-style: dashed;
-    background: transparent;
   }
 
 
