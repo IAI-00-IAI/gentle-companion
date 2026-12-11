@@ -16,6 +16,8 @@ import assert from 'node:assert/strict';
 import {
   emptyFeedReason,
   mergeFederatedDeltas,
+  mergeFederatedPages,
+  olderCursor,
   reduceFederatedPage,
   type FederatedFeedPage
 } from '../src/lib/federation-feed.ts';
@@ -361,4 +363,45 @@ test('the band does not replace the honest projection note', () => {
   // Two different statements: the band says which machine, the note says what the feed cannot
   // show. Losing the second would make an empty tool row look like a tool that returned nothing.
   assert.match(feed, /sessions\.federated\.projection/);
+});
+
+// --- paging the federated feed ------------------------------------------------------------
+//
+// The route takes the same cursors as an own session's activity (`before`, `since`,
+// `before_offset`, `limit`) -- verified in the proxy, which forwards all four. So paging is a
+// client decision and no new cursor is invented.
+//
+// The failure this guards is the one an own feed already had: a page boundary that hands back the
+// record the previous page ended on, rendered twice.
+
+test('an older page joins without duplicating the boundary record', () => {
+  const older = [{ seq: 1, at: null, kind: 'user' as const, title: 'You', body: 'a' }, { seq: 2, at: null, kind: 'user' as const, title: 'You', body: 'b' }];
+  const current = [{ seq: 2, at: null, kind: 'user' as const, title: 'You', body: 'b' }, { seq: 3, at: null, kind: 'user' as const, title: 'You', body: 'c' }];
+  const merged = mergeFederatedPages(older, current);
+  assert.deepEqual(merged.map((line) => line.seq), [1, 2, 3], 'three records, not four');
+});
+
+test('the rendered copy wins on a shared seq, because it is what the reader sees', () => {
+  const older = [{ seq: 2, at: null, kind: 'user' as const, title: 'You', body: 'stale' }];
+  const current = [{ seq: 2, at: null, kind: 'user' as const, title: 'You', body: 'rendered' }];
+  assert.equal(mergeFederatedPages(older, current)[0].body, 'rendered');
+});
+
+test('an older page lands before the current one, ordered by seq', () => {
+  const older = [{ seq: 5, at: null, kind: 'user' as const, title: 'You', body: 'e' }];
+  const current = [{ seq: 9, at: null, kind: 'user' as const, title: 'You', body: 'i' }];
+  assert.deepEqual(mergeFederatedPages(older, current).map((line) => line.seq), [5, 9]);
+});
+
+test('the older cursor is the first seq, and seq 1 is the start', () => {
+  assert.equal(olderCursor([]), null, 'nothing rendered: nothing to ask before');
+  assert.equal(olderCursor([{ seq: 1, at: null, kind: 'user', title: 'You', body: '' }]), null, 'seq 1 is the start');
+  assert.equal(olderCursor([{ seq: 40, at: null, kind: 'user', title: 'You', body: '' }]), 40);
+});
+
+test('the component pages with `before`, and keeps the cursor it was given', () => {
+  // Read from the component: a test that only checked the section exists would pass with no paging.
+  assert.match(feed, /before=/, 'the request carries a before cursor');
+  assert.match(feed, /olderCursor\(/, 'and the cursor comes from the rendered lines');
+  assert.match(feed, /mergeFederatedPages\(/, 'an older page joins instead of replacing');
 });

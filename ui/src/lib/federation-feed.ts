@@ -168,3 +168,32 @@ export function emptyFeedReason(page: FederatedFeedPage | null): 'not-loaded' | 
   if (!Array.isArray(page.messages)) return 'unreadable';
   return 'quiet';
 }
+
+/**
+ * Join an older page onto what is already rendered, without duplicating a line.
+ *
+ * The route takes the same cursors as an own session's activity (`before`, `since`,
+ * `before_offset`, `limit`), so paging is a client decision and no new cursor is invented here.
+ *
+ * Two rules, and each has a visible failure:
+ *
+ *  - dedupe by `seq`, because a page boundary can hand back the record the previous page ended on;
+ *  - order by `seq`, because an older page is older. Inside one page the peer's order is kept as it
+ *    arrives (see `reduceFederatedPage`); across pages, `seq` is what says which came first, and it
+ *    is the daemon's own counter.
+ */
+export function mergeFederatedPages(older: FederatedFeedLine[], current: FederatedFeedLine[]): FederatedFeedLine[] {
+  const bySeq = new Map<number, FederatedFeedLine>();
+  for (const line of older) bySeq.set(line.seq, line);
+  // The rendered copy wins on a shared seq: it is what the reader is looking at.
+  for (const line of current) bySeq.set(line.seq, line);
+  return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+}
+
+/** The cursor for the page before these lines, or `null` when there is nothing older to ask for. */
+export function olderCursor(lines: FederatedFeedLine[]): number | null {
+  if (lines.length === 0) return null;
+  const first = lines[0].seq;
+  // `before=1` would answer nothing, and asking again is a request that cannot produce data.
+  return first > 1 ? first : null;
+}
