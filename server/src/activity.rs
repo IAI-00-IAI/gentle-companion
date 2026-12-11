@@ -297,6 +297,25 @@ impl ActivityStore {
         self.logs.contains_key(session_id)
     }
 
+    /// Whether this session has at least one **entry**, not merely a slot.
+    ///
+    /// **The two questions are different and the store is the only place that knows it.** A session
+    /// acquires a slot the moment anything touches it -- `record` inserts one before writing, and
+    /// `refill` inserts one even when the transcript it read was empty -- so `has_log` is true for a
+    /// session whose feed is empty. Asking `has_log` «does it have content?» answers a different
+    /// question, and answering it that way left a live session's feed empty with a 27-line transcript
+    /// beside it.
+    ///
+    /// **Two scars, one place.** `3b9d256` measured the stretch behind the store as unreachable: the
+    /// archive held records the store never showed. This is the same wound from the other side -- not
+    /// that part of the feed was missing, but that the whole feed came back empty, because the refill
+    /// that would have filled it was skipped by a slot that existed and held nothing.
+    ///
+    /// `seq` is the store's own count of entries, so this is the count and not a second opinion.
+    pub fn has_entries(&self, session_id: &str) -> bool {
+        self.seq(session_id) > 0
+    }
+
     pub fn remove(&mut self, session_id: &str) {
         self.logs.remove(session_id);
     }
