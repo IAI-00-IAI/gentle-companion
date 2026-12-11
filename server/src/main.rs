@@ -3047,9 +3047,21 @@ fn remote_router(state: AppState) -> Router {
                 .post(device_add_peer)
                 .route_layer(middleware::from_fn_with_state(state.clone(), require_device_token)),
         )
+
+        // **The two proxies, on the surface the browser actually talks to.** They lived only in the
+        // console router, so a paired client asked the device, fell through to the `/api/` refusal and
+        // read `no such route` -- while the same call against the console worked. Measured 2026-12-11
+        // with both curls side by side: `no such route` here, `the peer refused` there.
+        //
+        // **The surface where a route is tested is not always the one the browser uses.** That is the
+        // second time this week, and the reason these two carry a device test rather than a console one.
         .route(
-            "/api/federation/peers/{fingerprint}",
-            axum::routing::delete(device_remove_peer)
+            "/api/federation/peers/{*tail}",
+            axum::routing::get(api_federated_peer_activity)
+                .post(device_bridged_prompt)
+                // Removing a peer used to be its own single-segment route, which cannot coexist with
+                // this catch-all. The suffix decides, exactly as it does on the console.
+                .delete(device_bridged_delete)
                 .route_layer(middleware::from_fn_with_state(state.clone(), require_device_token)),
         )
         .route(
@@ -3750,6 +3762,57 @@ const BRIDGED_OPERATIONS: &[BridgedOperation] = &[
         access: peers::Access::Write,
     },
 ];
+
+/// A peer leaving the registry, dispatched from the device's catch-all.
+///
+/// A tail with `/sessions/` is a bridged operation; a bare fingerprint is a peer removal. Same rule as
+/// the console, so the two surfaces read one tail the same way.
+async fn device_bridged_delete(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    axum::extract::Path(tail): axum::extract::Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    if tail.contains("/sessions/") {
+        return (
+            axum::http::StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({ "error": "no such route" })),
+        )
+            .into_response();
+    }
+    device_remove_peer(axum::extract::State(state), axum::extract::Path(tail), headers, body).await
+}
+
+/// **The write proxy, on the device surface.**
+///
+/// A thin dispatcher, for the same matcher reason the console side has one: the catch-all takes the
+/// whole tail and the suffix decides. Everything after that is the same handler the console calls, so
+/// the two surfaces cannot drift into two behaviours over one operation.
+async fn device_bridged_prompt(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    axum::extract::Path(tail): axum::extract::Path<String>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    let Some(rest) = tail.strip_suffix("/prompt") else {
+        return (
+            axum::http::StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({ "error": "no such route" })),
+        )
+            .into_response();
+    };
+    let Some((fingerprint, session)) = rest.split_once("/sessions/") else {
+        return (
+            axum::http::StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({ "error": "no such route" })),
+        )
+            .into_response();
+    };
+    api_federated_peer_prompt(state, fingerprint, session, body).await
+}
 
 /// Reload the tunnel's `--allow` list after the peer registry changed, and say what happened.
 ///

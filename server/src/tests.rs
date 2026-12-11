@@ -7147,3 +7147,73 @@ async fn the_device_serves_the_federated_session_list_behind_its_token() {
         "the device surface must not serve the peer list without a device credential"
     );
 }
+
+/// **The two proxies are reachable from the device, which is the surface the browser uses.**
+///
+/// They lived only in the console router, so a paired client asked the device, fell through to the
+/// `/api/` refusal and read `no such route` -- while the same call against the console answered. **The
+/// surface where a route is tested is not always the one the browser uses**, and this test exists in
+/// the device shape for that reason: asserting these on the console would have passed while the
+/// browser stayed broken.
+///
+/// **`no such route` is the failure, not `404`.** Both are `404`; only the body says which. So the
+/// assertion is on the body, because the status alone cannot tell «unregistered» from «the peer said
+/// no» -- which is the whole reason the fallback names itself.
+#[tokio::test]
+async fn both_proxies_exist_on_the_device_surface() {
+    let state = test_state();
+    let remote = remote_router(state.clone());
+    let local = local_router(state.clone());
+    let invite = invite_of(&start_pairing_via(&local).await);
+    let (_, claim) = call(&remote, post_json("/api/pairing/claim", Some(DEVICE_ORIGIN), json!({ "invite": invite, "deviceName": "Phone" }))).await;
+    let token = serde_json::from_str::<Value>(&claim).unwrap()["token"].as_str().unwrap().to_string();
+
+    let fingerprint = "d3b92f19b5e4d654eeb489efee644f74bbc52d3c105ea27b332f997ca5108cb2";
+    let session = "01a25363-ebf5-7028-9a6a-0b3842682f58";
+
+    // The feed, as the browser asks for it: a GET on the device.
+    let path = format!("/api/federation/peers/{fingerprint}/sessions/{session}/activity");
+    let (status, body) = call(&remote, get(&path, Some(DEVICE_ORIGIN), Some(&token))).await;
+    assert!(
+        !body.contains("no such route"),
+        "the feed proxy must be mounted on the device; it answered {status} with {body}"
+    );
+    // A peer that is not registered is this route's own 404, which is a different body.
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(
+        body.contains("no peer with that fingerprint"),
+        "the route must run and refuse on its own terms: {body}"
+    );
+
+    // The write proxy, same tail with /prompt.
+    let path = format!("/api/federation/peers/{fingerprint}/sessions/{session}/prompt");
+    let prompt_request = request("POST", &path, Some(DEVICE_ORIGIN), Some(&token))
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::json!({ "text": "hola" }).to_string()))
+        .unwrap();
+    let (status, body) = call(&remote, prompt_request).await;
+    assert!(
+        !body.contains("no such route"),
+        "the write proxy must be mounted on the device; it answered {status} with {body}"
+    );
+
+    // And both still demand the device credential: copying a console route here without the token
+    // would publish the peer list to anything that reached the port.
+    for path in [
+        format!("/api/federation/peers/{fingerprint}/sessions/{session}/activity"),
+        format!("/api/federation/peers/{fingerprint}/sessions/{session}/prompt"),
+    ] {
+        let method = if path.ends_with("prompt") { "POST" } else { "GET" };
+        let mut builder = request(method, &path, Some(DEVICE_ORIGIN), None);
+        if method == "POST" {
+            builder = builder.header("content-type", "application/json");
+        }
+        let unauth = builder.body(Body::from(if method == "POST" { "{\"text\":\"x\"}" } else { "" })).unwrap();
+        let (status, _) = call(&remote, unauth).await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "{path} must require the device credential, answered {status}"
+        );
+    }
+}
