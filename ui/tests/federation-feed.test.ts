@@ -405,3 +405,95 @@ test('the component pages with `before`, and keeps the cursor it was given', () 
   assert.match(feed, /olderCursor\(/, 'and the cursor comes from the rendered lines');
   assert.match(feed, /mergeFederatedPages\(/, 'an older page joins instead of replacing');
 });
+
+// --- the feed opens in its own view, as an own session's does -------------------------------
+//
+// Ricardo: «en el panel de sesiones, las sesiones federadas deberían aparecer como un bloque igual
+// que las nativas (con sus etiquetas y el borde discontinuo diferencial), pero el feed se debería
+// abrir en un panel aparte, como hacen las nativas, no en el mismo panel de sesiones».
+//
+// So the row keeps its block treatment and gains a destination: the feed is no longer rendered
+// inside the row, it is reached by navigating. Every assertion below reads the components, so a
+// mutation cannot pass unnoticed.
+//
+// The path is NOT `/sessions/{id}`: that route resolves the id against THIS machine's list and
+// would answer «Session not found … or your computer stopped sharing it» about a session that was
+// never on this computer. A foreign session is named by the pair (fingerprint, id), because ids are
+// only unique on the daemon they live on.
+
+const detail = readFileSync(
+  new URL('../src/routes/federation/sessions/[fingerprint]/[id]/+page.svelte', import.meta.url),
+  'utf8'
+);
+
+test('the row links to the federated detail route, carrying both halves of the pair', () => {
+  assert.match(
+    component,
+    /class="title-link[^"]*"\s+href="\/federation\/sessions\/\{encodeURIComponent\(fingerprint\)\}\/\{encodeURIComponent\(id\)\}"/,
+    'the whole row links to the detail route, with the fingerprint and the id encoded'
+  );
+  assert.match(component, /\.title-link::after \{[\s\S]*?position: absolute;[\s\S]*?inset: 0;/, 'the link stretches over the card, as an own row\'s does');
+});
+
+test('the row no longer renders the feed inline', () => {
+  // The defect this replaces: `{#if open}<FederatedFeed …/>{/if}` inside the row, so the feed and
+  // the list shared one panel and a foreign session had no address of its own.
+  assert.doesNotMatch(component, /FederatedFeed/, 'the feed is not rendered inside the row');
+  assert.doesNotMatch(component, /aria-expanded/, 'nothing expands in place any more');
+  assert.doesNotMatch(component, /let open = \$state/, 'and there is no open/closed state left to toggle');
+});
+
+test('the row\'s visible label opens, and never closes', () => {
+  // A link opens; it does not close. The old label was a toggle, which is why it said «Close the
+  // feed» on the second press.
+  assert.match(component, /t\('sessions\.federated\.open'\)/, 'the visible action says what happens');
+  assert.doesNotMatch(component, /sessions\.federated\.close/, 'no label offers to close what a link cannot close');
+});
+
+test('the destination is not `/sessions/{id}`, which resolves against the local list', () => {
+  // The whole reason this route exists. `/sessions/{id}` would look up a foreign id in this
+  // machine's sessions and answer «not found» about a session that was never here.
+  assert.doesNotMatch(component, /href="\/sessions\//, 'the row never sends a foreign session to the local route');
+  assert.match(detail, /href="\/sessions"/, 'and the way back is the plain list, which does exist here');
+  assert.doesNotMatch(detail, /href="\/sessions\/\{/, 'the detail view does not link to a local session id');
+});
+
+test('the detail page passes the session\'s level through to the composer guard', () => {
+  assert.match(detail, /const canWrite = \$derived\(level === 'write'\)/, 'the level decides, and only an explicit `write` grants a prompt');
+  assert.match(detail, /<FederatedFeed[^>]*\{canWrite\}/, 'and that decision reaches the feed');
+  assert.doesNotMatch(detail, /canWrite=\{true\}/, 'a missing level must not grant writing on someone else\'s machine');
+});
+
+test('the detail page reads the level the same way the row does', () => {
+  // "Reuse that logic rather than re-deriving it": both expressions are evaluated, not compared as
+  // text, so a second, diverging rule on the new page fails here.
+  const pageDecision = detail.match(/const canWrite = \$derived\((.+?)\);/)?.[1] ?? '';
+  assert.notEqual(pageDecision, '', 'the page declares how it reads the level');
+  for (const level of ['write', 'read', '', 'admin']) {
+    assert.equal(
+      Boolean(new Function('level', `return (${pageDecision});`)(level)),
+      looksOwn(level),
+      `level "${level}" must be decided the same way in the row and in the detail view`
+    );
+  }
+});
+
+test('the way back says what it returns to, and a session that left the list is a sentence', () => {
+  // The grant can change while the URL is open, so the pair may no longer be in the list. That is
+  // an ordinary answer and gets an ordinary sentence, not an error page.
+  const backLinks = detail.match(/href="\/sessions"/g) ?? [];
+  assert.ok(backLinks.length >= 2, 'the way back is offered both when the session is shown and when it is not');
+  assert.match(detail, /t\('sessions\.federated\.back'\)/, 'and it says what it returns to');
+  assert.match(detail, /sessions\.federated\.gone\.title/, 'the missing case is stated');
+  assert.match(detail, /sessions\.federated\.gone\.body/);
+  assert.doesNotMatch(detail, /\berror\(/, 'and it is not routed to an error page');
+  // Stated, not merely present: the sentence has to be the unconditional fallback. A branch behind
+  // one more condition would leave the reader with an empty frame when the grant changes.
+  const goneAt = detail.indexOf('sessions.federated.gone.title');
+  const branchAt = detail.slice(0, goneAt).lastIndexOf('{:else');
+  assert.equal(
+    detail.slice(branchAt, branchAt + '{:else}'.length),
+    '{:else}',
+    'the missing case is the fallback branch, not one more condition'
+  );
+});
