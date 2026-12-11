@@ -117,7 +117,7 @@
       <a class="btn btn-ghost btn-sm" href="/sessions"><Icon name="back" size={16} />{t('sessions.federated.back')}</a>
       <h1>{name}</h1>
     </header>
-    <FederatedFeed {fingerprint} sessionId={id} {name} {peer} {canWrite} />
+    <FederatedFeed {fingerprint} sessionId={id} {name} {peer} {canWrite} showHeading={false} />
   {:else if !asked}
     <p class="subtle" role="status">{t('federation.sessions.asking')}</p>
   {:else if !listed || companion.connection !== 'online'}

@@ -497,3 +497,20 @@ test('the way back says what it returns to, and a session that left the list is 
     'the missing case is the fallback branch, not one more condition'
   );
 });
+
+test('the detail page owns the heading, so the feed does not repeat the name', () => {
+  // The page renders `<h1>{name}</h1>`; the feed renders its own `<h2>{name}</h2>`. Two headings
+  // saying the same thing, one after the other, is noise for a reader and a duplicate landmark for
+  // a screen reader -- and it was the one thing the handoff flagged without resolving.
+  const detail = readFileSync(
+    new URL('../src/routes/federation/sessions/[fingerprint]/[id]/+page.svelte', import.meta.url),
+    'utf8'
+  );
+  assert.match(detail, /<h1>\{name\}<\/h1>/, 'the page keeps its heading');
+  assert.match(detail, /showHeading=\{false\}/, 'and tells the feed not to draw a second one');
+  // And the feed must actually honour it. Asserting only that the page passes the prop proves the
+  // page agrees with the test, not that the name stops being drawn twice -- the mirror-test defect.
+  assert.match(feed, /\{#if showHeading\}/, 'the heading is conditional on the prop');
+  // The section must keep an accessible name when the visible heading is gone.
+  assert.match(feed, /aria-label=\{showHeading \? undefined : name\}/);
+});

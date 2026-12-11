@@ -40,8 +40,19 @@
      * either way. So the composer exists only when this is true, and its absence is not a missing
      * feature -- it is the grant saying `read`.
      */
-    canWrite = false
-  }: { fingerprint: string; sessionId: string; name: string; peer: string; canWrite?: boolean } = $props();
+    canWrite = false,
+    /**
+     * Whether this component draws the session's name as its own heading.
+     *
+     * `true` where it is the only heading — inside a row, or standing alone. `false` on the
+     * detail page, which already has an `<h1>` with the same text: two headings saying the same
+     * thing, one after the other, is noise for a reader and a duplicate landmark for a screen
+     * reader. The section keeps its accessible name either way.
+     */
+    showHeading = true
+  }: {
+    fingerprint: string; sessionId: string; name: string; peer: string; canWrite?: boolean; showHeading?: boolean;
+  } = $props();
 
   const PAGE = 50;
 
@@ -280,7 +291,11 @@
   });
 </script>
 
-<section class="federated-feed" aria-labelledby="federated-feed-title">
+<section
+  class="federated-feed"
+  aria-labelledby={showHeading ? 'federated-feed-title' : undefined}
+  aria-label={showHeading ? undefined : name}
+>
   <!-- The band, and it is the whole of the mark inside this view: once the reader is here, the
        header is enough to say which machine this is, so the layout below stays identical to an own
        session's. Measured for this palette: `--accent-line` reaches 2.27:1 and `--surface-3` on
@@ -300,7 +315,9 @@
 
   <header class="feed-head">
     <div class="head-copy">
-      <h2 id="federated-feed-title">{name}</h2>
+      {#if showHeading}
+        <h2 id="federated-feed-title">{name}</h2>
+      {/if}
       <p class="node-line">
         <code class="mono id-tail" title={sessionId}>{sessionId.slice(0, 8)}</code>
       </p>
