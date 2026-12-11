@@ -7217,3 +7217,38 @@ async fn both_proxies_exist_on_the_device_surface() {
         );
     }
 }
+
+/// **A session with a slot and no entries is refilled; one with entries is not.**
+///
+/// `has_log` answers «is there a slot», and a slot exists as soon as anything touches the session.
+/// **A session open since before this process started has a slot with nothing in it**, so asking
+/// `has_log` «is there content?» skipped the refill for exactly the sessions that needed it -- the
+/// feed answered empty while the transcript sat on disk with 27 lines in it.
+///
+/// This is `3b9d256`'s wound from the other side: not part of the feed missing, the whole feed empty.
+#[tokio::test]
+async fn a_session_with_a_slot_and_no_entries_is_refilled() {
+    let state = test_state();
+    let id = "01a25da3-49bd-70af-9fde-e28faa39e5cf";
+
+    // The state the defect produced: a slot, created by a refill that read nothing, with zero entries.
+    state.activity.write().await.refill(id, Vec::new());
+
+    let store = state.activity.read().await;
+    assert!(
+        store.has_log(id),
+        "the slot exists -- that is the whole trap: `has_log` is true here"
+    );
+    assert!(
+        !store.has_entries(id),
+        "and it holds nothing, which is the question the refill must ask"
+    );
+    drop(store);
+
+    // After one real entry, both are true and the refill must leave it alone.
+    state.activity.write().await.record(id, serde_json::json!({
+        "type": "event", "event": "user.message", "payload": { "title": "You", "text": "hola" }
+    }));
+    let store = state.activity.read().await;
+    assert!(store.has_entries(id), "one entry is enough to stop refilling");
+}

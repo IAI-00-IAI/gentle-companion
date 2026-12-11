@@ -4866,7 +4866,11 @@ async fn refill_activity_from_transcript(state: &AppState, session_id: &str) {
     // every later request finds a session that is never refilled. It was caught by asking a
     // session whose transcript has 73 messages and getting an empty page.
     let mut attempted = state.activity_refill_attempted.lock().await;
-    if state.activity.read().await.has_log(session_id) || attempted.contains(session_id) { return; }
+    // **`has_entries`, not `has_log`.** A slot exists as soon as anything touches the session, and a
+    // session that has been open since before this process started has one with nothing in it -- so
+    // asking «is there a log?» skipped the refill for exactly the sessions that needed it, and the
+    // feed answered empty with the transcript on disk. See `ActivityStore::has_entries`.
+    if state.activity.read().await.has_entries(session_id) || attempted.contains(session_id) { return; }
     let Some(path) = transcript_path(state, session_id).await else { return };
     let page = read_transcript_page(&path, None, TRANSCRIPT_TAIL_RECORDS).await;
     let messages = page.records.iter().flat_map(activity::transcript_entries).collect::<Vec<_>>();
