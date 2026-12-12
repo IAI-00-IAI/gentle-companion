@@ -187,6 +187,20 @@
    * peer unchanged. No new cursor is invented -- `lastSeq` in the answer is for going forward, and
    * `before` is for going back.
    */
+  /**
+   * Ask for the older page when the reader reaches the top of the transcript.
+   *
+   * The own feed does the same at `< 160`, and for the same reason: the panel has its own scroll
+   * now, so reaching the top is a gesture, not a position the page happens to be in. The button
+   * stays for the keyboard and for a reader who would rather not scroll.
+   */
+  function onFeedScroll(): void {
+    const element = listEl;
+    if (!element) return;
+    onScroll();
+    if (element.scrollTop < 160 && hasOlder && !loadingOlder) void loadOlder();
+  }
+
   async function loadOlder(): Promise<void> {
     const cursor = olderCursor(lines);
     if (cursor === null || loadingOlder) {
@@ -365,7 +379,7 @@
       </div>
     {/if}
     <div class="list-wrap">
-    <ol class="feed-lines" bind:this={listEl} onscroll={onScroll}>
+    <ol class="feed-lines" bind:this={listEl} onscroll={onFeedScroll}>
       {#each lines as line (line.seq)}
         <li
           class="feed-line"
@@ -556,6 +570,10 @@
   }
 
   .feed-lines {
+    /* The transcript is the scroller, so the panel bounds the page and this bounds the transcript.
+       `overflow-y: auto` is also what makes `onscroll` fire here instead of on the document. */
+    overflow-y: auto;
+    min-height: 0;
     display: grid;
     gap: 6px;
     margin: 0;

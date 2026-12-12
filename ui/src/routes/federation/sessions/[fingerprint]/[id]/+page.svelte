@@ -111,7 +111,7 @@
 
 <svelte:head><title>{found ? name : t('sessions.federated.title')} · Gentle Companion</title></svelte:head>
 
-<div class="page">
+<div class="page federated-detail">
   {#if found}
     <header class="federated-head">
       <a class="btn btn-ghost btn-sm" href="/sessions"><Icon name="back" size={16} />{t('sessions.federated.back')}</a>
@@ -143,6 +143,25 @@
 </div>
 
 <style>
+  /* Bound the column to the viewport so the transcript scrolls inside the panel instead of
+     stretching the document. `min-height: 0` at every level is what allows a flex child to shrink
+     below its content -- without it the feed pushes the page taller and nothing ever scrolls.
+     Same chain the own detail page uses (`.body` → `.term` → `.feed`), scoped here so the shared
+     `.page` frame is untouched. */
+  .federated-detail {
+    height: 100dvh;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .federated-detail :global(.federated-feed) {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+  }
+
   /* The frame is the page frame every list screen uses; the feed keeps its own surface below it.
      Only the head is this route's, and it is the own detail page's head in one row: the way back,
      then the name. */

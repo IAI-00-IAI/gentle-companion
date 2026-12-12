@@ -514,3 +514,38 @@ test('the detail page owns the heading, so the feed does not repeat the name', (
   // The section must keep an accessible name when the visible heading is gone.
   assert.match(feed, /aria-label=\{showHeading \? undefined : name\}/);
 });
+
+// --- the panel bounds the page, and the transcript scrolls inside it ----------------------
+//
+// Ricardo: «el feed parece infinito… deberían aparecer como las nativas, con el feed en un panel
+// que entre en pantalla con barra de desplazamiento».
+//
+// The cause was the frame: `.page` is a grid that grows with its content, so a transcript with no
+// height of its own stretched the document and nothing ever scrolled. The own detail page bounds
+// the chain (`.body` overflow hidden, `.term` flex:1 min-height:0, `.feed` overflow auto); this
+// route does the same in its own scope, and `min-height: 0` at every level is what lets a flex
+// child shrink below its content.
+
+const detailPage = readFileSync(
+  new URL('../src/routes/federation/sessions/[fingerprint]/[id]/+page.svelte', import.meta.url),
+  'utf8'
+);
+
+test('the detail column is bounded to the viewport', () => {
+  assert.match(detailPage, /\.federated-detail \{[\s\S]*?height: 100dvh/, 'the column takes the viewport');
+  assert.match(detailPage, /\.federated-detail \{[\s\S]*?overflow: hidden/, 'and does not grow past it');
+});
+
+test('the feed inside it is the scroller', () => {
+  assert.match(detailPage, /:global\(\.federated-feed\) \{[\s\S]*?flex: 1/, 'it takes the free height');
+  assert.match(detailPage, /:global\(\.federated-feed\) \{[\s\S]*?min-height: 0/, 'and may shrink below its content');
+  assert.match(detailPage, /:global\(\.federated-feed\) \{[\s\S]*?overflow-y: auto/, 'with its own scrollbar');
+});
+
+test('reaching the top asks for the older page, and the button stays', () => {
+  // A scroll gesture and a button are different readers: one scrolls, one tabs. Losing either
+  // makes the paging unreachable for somebody.
+  assert.match(feed, /element\.scrollTop < 160 && hasOlder && !loadingOlder/, 'the gesture pages');
+  assert.match(feed, /onscroll=\{onFeedScroll\}/, 'the list listens, not the document');
+  assert.match(feed, /onclick=\{\(\) => void loadOlder\(\)\}/, 'and the button still works');
+});
