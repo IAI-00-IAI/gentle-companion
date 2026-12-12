@@ -17,8 +17,10 @@ import {
   emptyFeedReason,
   mergeFederatedDeltas,
   mergeFederatedPages,
+  mergeFederatedRefresh,
   olderCursor,
   reduceFederatedPage,
+  shouldRefreshFeed,
   type FederatedFeedPage
 } from '../src/lib/federation-feed.ts';
 
@@ -548,4 +550,103 @@ test('reaching the top asks for the older page, and the button stays', () => {
   assert.match(feed, /element\.scrollTop < 160 && hasOlder && !loadingOlder/, 'the gesture pages');
   assert.match(feed, /onscroll=\{onFeedScroll\}/, 'the list listens, not the document');
   assert.match(feed, /onclick=\{\(\) => void loadOlder\(\)\}/, 'and the button still works');
+});
+
+// --- refreshing without duplicating a message the peer renumbered -------------------------
+//
+// `ActivityLog::merge_delta` writes `last["seq"] = seq` (server/src/activity.rs:103): a delta that
+// folds into the previous message arrives with a NEW seq. Deduping on `seq` alone therefore renders
+// the same sentence twice, once as it was and once as it grew -- on every `assistant.delta`.
+//
+// `at` does not change when a message is merged, so it is the anchor that survives.
+
+test('a grown message replaces the last line instead of appearing twice', () => {
+  const rendered = [{ seq: 41, at: 1_000, kind: 'assistant' as const, title: 'Pi', body: 'Wrote' }];
+  const incoming = [{ seq: 42, at: 1_000, kind: 'assistant' as const, title: 'Pi', body: 'Wrote the report' }];
+  const merged = mergeFederatedRefresh(rendered, incoming);
+  assert.equal(merged.length, 1, 'one message, not two');
+  assert.equal(merged[0].body, 'Wrote the report');
+  assert.equal(merged[0].seq, 42, 'and it keeps the new seq, so `since` walks forward');
+});
+
+test('the same rule holds for thinking', () => {
+  const rendered = [{ seq: 7, at: 500, kind: 'thinking' as const, title: 'Thinking', body: 'hmm' }];
+  const incoming = [{ seq: 8, at: 500, kind: 'thinking' as const, title: 'Thinking', body: 'hmm, more' }];
+  assert.equal(mergeFederatedRefresh(rendered, incoming).length, 1);
+});
+
+test('a genuinely new message is appended', () => {
+  const rendered = [{ seq: 41, at: 1_000, kind: 'assistant' as const, title: 'Pi', body: 'one' }];
+  const incoming = [{ seq: 42, at: 2_000, kind: 'assistant' as const, title: 'Pi', body: 'two' }];
+  assert.equal(mergeFederatedRefresh(rendered, incoming).length, 2, 'different time, different message');
+});
+
+test('a message already present by seq is skipped', () => {
+  const rendered = [{ seq: 41, at: 1_000, kind: 'user' as const, title: 'You', body: 'a' }];
+  const incoming = [{ seq: 41, at: 1_000, kind: 'user' as const, title: 'You', body: 'a' }];
+  assert.equal(mergeFederatedRefresh(rendered, incoming).length, 1);
+});
+
+test('a tool line with the same time is not folded into the previous one', () => {
+  // Only the kinds `merge_delta` can grow are replaced. Two tools in the same millisecond are two
+  // tools, and folding them would lose one.
+  const rendered = [{ seq: 1, at: 900, kind: 'tool' as const, title: 'read', body: '' }];
+  const incoming = [{ seq: 2, at: 900, kind: 'tool' as const, title: 'write', body: '' }];
+  assert.equal(mergeFederatedRefresh(rendered, incoming).length, 2);
+});
+
+test('an empty refresh changes nothing', () => {
+  const rendered = [{ seq: 1, at: 1, kind: 'user' as const, title: 'You', body: 'a' }];
+  assert.deepEqual(mergeFederatedRefresh(rendered, []), rendered);
+});
+
+// --- when NOT to ask again ---------------------------------------------------------------
+//
+// Each refusal is a cost avoided, and each has a visible failure when it is missing: a phone
+// polling in the background, a busy loop against a peer that is down, stacked requests on a slow
+// tunnel, and an empty page asked for again and again.
+
+const poll = (over: Partial<Parameters<typeof shouldRefreshFeed>[0]> = {}) =>
+  shouldRefreshFeed({ visible: true, inError: false, inFlight: false, lastSeq: 10, newestRendered: 5, ...over });
+
+test('a visible feed with newer things asks', () => {
+  assert.equal(poll(), null, 'null means: ask');
+});
+
+test('a background tab does not ask', () => {
+  // Battery and data for a feed nobody is reading.
+  assert.equal(poll({ visible: false }), 'not-visible');
+});
+
+test('a peer in error is not retried in a loop', () => {
+  // A failing request every four seconds is how a small outage becomes a busy loop; the reader
+  // has a button.
+  assert.equal(poll({ inError: true }), 'in-error');
+});
+
+test('one request at a time', () => {
+  assert.equal(poll({ inFlight: true }), 'in-flight');
+});
+
+test('nothing newer means nothing to ask for', () => {
+  assert.equal(poll({ lastSeq: 5, newestRendered: 5 }), 'nothing-newer');
+  assert.equal(poll({ lastSeq: 4, newestRendered: 5 }), 'nothing-newer');
+});
+
+test('an unknown lastSeq does not become a reason to skip', () => {
+  // `null` is "the peer reported no cursor", not "nothing new". Skipping there would freeze the
+  // feed on exactly the peer whose store has no frontier -- the case we spent a day on.
+  assert.equal(poll({ lastSeq: null }), null);
+});
+
+test('an empty feed with no cursor keeps asking; one with lines and no cursor does not', () => {
+  // CODY's distinction, and it is the difference between a feed that fills itself and one that
+  // freezes: a `null` cursor on an EMPTY feed is legitimate (a session with no activity reports
+  // none), while a `null` cursor with lines in front of it is suspicious and re-asking would pull
+  // the whole page every few seconds.
+  assert.match(feed, /lines\.length === 0 \? '' : null/, 'empty asks again, rendered does not');
+  assert.match(feed, /cursor === null\) return/, 'and the suspicious case stops');
+  // `since=` is only built in the branch where the cursor is a number; the ternary is what makes
+  // the empty case ask for the initial page instead of sending `since=null` as text.
+  assert.match(feed, /lastSeq === null \? \(lines\.length === 0 \? '' : null\) : 'since=' \+ lastSeq/);
 });

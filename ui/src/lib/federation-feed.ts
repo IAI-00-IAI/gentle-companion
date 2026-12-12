@@ -197,3 +197,92 @@ export function olderCursor(lines: FederatedFeedLine[]): number | null {
   // `before=1` would answer nothing, and asking again is a request that cannot produce data.
   return first > 1 ? first : null;
 }
+
+// --- refreshing the feed without a channel -------------------------------------------------
+//
+// An own session's feed updates itself: it is fed by the bridge's WebSocket. A federated one has
+// no channel -- the console asks the peer through `GET …/activity`, and the answer is a snapshot.
+// So "synchronised" here can only mean asking again, and the whole design is about asking cheaply
+// and never asking when nobody is looking.
+//
+// `since=<lastSeq>` is already part of the contract (the proxy forwards it unchanged), so this
+// invents no cursor: it asks for what arrived after what is rendered.
+
+/**
+ * How often to ask, in milliseconds.
+ *
+ * Three to five seconds reads as live; ten already feels stale. Below three it is a poll for its
+ * own sake against a peer that may be on the other side of a tunnel.
+ */
+export const FEED_REFRESH_MS = 4000;
+
+/** Why a tick was skipped. Named so a log or a test can say which rule held, not just "no". */
+export type PollSkip = 'not-visible' | 'in-error' | 'in-flight' | 'nothing-newer' | null;
+
+/**
+ * Whether to ask the peer again now.
+ *
+ * Four refusals, and each one is a real cost avoided:
+ *
+ *  - `not-visible`: a phone with the tab in the background asking every four seconds is battery
+ *    and data for a feed nobody is reading;
+ *  - `in-error`: a peer that is down must not be retried in a loop -- the reader has a button, and
+ *    a failing request every four seconds is how a small outage becomes a busy loop;
+ *  - `in-flight`: one request at a time, so a slow tunnel cannot stack them;
+ *  - `nothing-newer`: the last answer already carried the newest `lastSeq`, so asking again would
+ *    return the same empty page.
+ */
+export function shouldRefreshFeed(input: {
+  visible: boolean;
+  inError: boolean;
+  inFlight: boolean;
+  /** The newest seq the last answer reported, or `null` when the peer reported none. */
+  lastSeq: number | null;
+  /** The newest seq already rendered. */
+  newestRendered: number | null;
+}): PollSkip {
+  if (!input.visible) return 'not-visible';
+  if (input.inError) return 'in-error';
+  if (input.inFlight) return 'in-flight';
+  if (input.lastSeq !== null && input.newestRendered !== null && input.lastSeq <= input.newestRendered) {
+    return 'nothing-newer';
+  }
+  return null;
+}
+
+/**
+ * Join a refresh page onto what is rendered, without duplicating a message the peer renumbered.
+ *
+ * **`seq` is not stable across a merge.** `ActivityLog::merge_delta` writes `last["seq"] = seq`
+ * (server/src/activity.rs:103), so an `assistant.delta` that gets folded into the previous message
+ * arrives with a NEW seq. Deduping on `seq` alone would then render the same sentence twice: once
+ * as it was, once as it grew. That is not theoretical -- it happens on every delta.
+ *
+ * The stable anchor is `at`, which does not change when a message is merged. So an incoming line
+ * whose `at` and `kind` match the last rendered one is the SAME message, grown, and it replaces it.
+ * Everything else follows `seq`: a line already present is skipped, and a genuinely new one is
+ * appended.
+ *
+ * Replacement is limited to the last line and to the kinds that can grow, because those are the
+ * only cases `merge_delta` can produce. Anything else is a new message, however equal its `at`.
+ */
+export function mergeFederatedRefresh(rendered: FederatedFeedLine[], incoming: FederatedFeedLine[]): FederatedFeedLine[] {
+  const merged = [...rendered];
+  const seen = new Set(merged.map((line) => line.seq));
+  for (const line of incoming) {
+    const last = merged[merged.length - 1];
+    const grows = line.kind === 'assistant' || line.kind === 'thinking';
+    if (last !== undefined && grows && last.kind === line.kind && last.at !== null && last.at === line.at) {
+      // The same message, longer. `merge_delta` reassigned its seq, so `seen` still holds the old
+      // one; keep the new seq so the next `since` walks forward.
+      merged[merged.length - 1] = line;
+      seen.delete(last.seq);
+      seen.add(line.seq);
+      continue;
+    }
+    if (seen.has(line.seq)) continue;
+    merged.push(line);
+    seen.add(line.seq);
+  }
+  return merged;
+}
