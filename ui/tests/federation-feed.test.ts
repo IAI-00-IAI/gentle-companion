@@ -638,3 +638,15 @@ test('an unknown lastSeq does not become a reason to skip', () => {
   // feed on exactly the peer whose store has no frontier -- the case we spent a day on.
   assert.equal(poll({ lastSeq: null }), null);
 });
+
+test('an empty feed with no cursor keeps asking; one with lines and no cursor does not', () => {
+  // CODY's distinction, and it is the difference between a feed that fills itself and one that
+  // freezes: a `null` cursor on an EMPTY feed is legitimate (a session with no activity reports
+  // none), while a `null` cursor with lines in front of it is suspicious and re-asking would pull
+  // the whole page every few seconds.
+  assert.match(feed, /lines\.length === 0 \? '' : null/, 'empty asks again, rendered does not');
+  assert.match(feed, /cursor === null\) return/, 'and the suspicious case stops');
+  // `since=` is only built in the branch where the cursor is a number; the ternary is what makes
+  // the empty case ask for the initial page instead of sending `since=null` as text.
+  assert.match(feed, /lastSeq === null \? \(lines\.length === 0 \? '' : null\) : 'since=' \+ lastSeq/);
+});

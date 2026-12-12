@@ -197,12 +197,19 @@
       newestRendered: newest
     });
     if (skip !== null) return;
-    if (lastSeq === null) return;
+    // No cursor and nothing rendered: ask for the page again, without `since`.
+    //
+    // This is the case CODY named: a `null` with lines in front of it is suspicious, but a `null`
+    // on an empty feed is legitimate -- a session with no activity yet reports no cursor. Skipping
+    // there would freeze an empty feed that should fill itself, which is worse than re-asking for a
+    // page that is currently empty.
+    const cursor = lastSeq === null ? (lines.length === 0 ? '' : null) : 'since=' + lastSeq;
+    if (cursor === null) return;
     try {
       const page = await companion.request<FederatedFeedPage>(
         '/api/federation/peers/' + encodeURIComponent(fingerprint) +
           '/sessions/' + encodeURIComponent(sessionId) +
-          '/activity?since=' + lastSeq + '&limit=' + PAGE
+          '/activity?' + (cursor === '' ? '' : cursor + '&') + 'limit=' + PAGE
       );
       const fresh = reduceFederatedPage(page);
       if (typeof page.lastSeq === 'number') lastSeq = page.lastSeq;
