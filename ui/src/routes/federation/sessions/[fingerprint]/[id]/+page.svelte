@@ -77,6 +77,7 @@
         peer = row.label || row.fingerprint.slice(0, 8);
         name = displayName(null, readAliases(typeof localStorage === 'undefined' ? null : localStorage), row.fingerprint, session.id);
         level = session.level;
+        watched = row.watched === true;
         found = true;
       } catch {
         // The list could not be read, so this console knows nothing about this session. Reusing the
@@ -104,6 +105,14 @@
    */
   const canWrite = $derived(level === 'write');
 
+  /**
+   * Whether the daemon watches this peer and pushes, so the feed must not poll.
+   *
+   * Defaults to `false`, which means "poll": the safe direction, because a feed that polls when it
+   * did not need to is noise, while one that stops polling when nobody watches goes blank.
+   */
+  let watched = $state(false);
+
   $effect(() => {
     $langStore;
   });
@@ -117,7 +126,7 @@
       <a class="btn btn-ghost btn-sm" href="/sessions"><Icon name="back" size={16} />{t('sessions.federated.back')}</a>
       <h1>{name}</h1>
     </header>
-    <FederatedFeed {fingerprint} sessionId={id} {name} {peer} {canWrite} showHeading={false} />
+    <FederatedFeed {fingerprint} sessionId={id} {name} {peer} {canWrite} showHeading={false} watched={watched} />
   {:else if !asked}
     <p class="subtle" role="status">{t('federation.sessions.asking')}</p>
   {:else if !listed || companion.connection !== 'online'}

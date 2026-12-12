@@ -217,7 +217,7 @@ export function olderCursor(lines: FederatedFeedLine[]): number | null {
 export const FEED_REFRESH_MS = 4000;
 
 /** Why a tick was skipped. Named so a log or a test can say which rule held, not just "no". */
-export type PollSkip = 'not-visible' | 'in-error' | 'in-flight' | 'nothing-newer' | null;
+export type PollSkip = 'watched' | 'not-visible' | 'in-error' | 'in-flight' | 'nothing-newer' | null;
 
 /**
  * Whether to ask the peer again now.
@@ -236,11 +236,14 @@ export function shouldRefreshFeed(input: {
   visible: boolean;
   inError: boolean;
   inFlight: boolean;
+  /** The daemon already watches this peer and pushes; polling would be a second call to it. */
+  watched?: boolean;
   /** The newest seq the last answer reported, or `null` when the peer reported none. */
   lastSeq: number | null;
   /** The newest seq already rendered. */
   newestRendered: number | null;
 }): PollSkip {
+  if (input.watched === true) return 'watched';
   if (!input.visible) return 'not-visible';
   if (input.inError) return 'in-error';
   if (input.inFlight) return 'in-flight';
