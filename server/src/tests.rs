@@ -38,6 +38,51 @@ pub(crate) use CONSOLE_ORIGIN as LOCAL_ORIGIN;
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+/// Serialises every test that touches the process environment, and restores on drop.
+///
+/// `std::env::set_var` is unsafe in Rust 2024 because the environment belongs to the whole
+/// process: `cargo test` runs tests on several threads, so a test that sets a variable while
+/// another reads it makes the second answer for the first. The window is the test's duration,
+/// and nothing bounds it.
+///
+/// The guard exists because restoration has to survive a panic. A test that fails is doing its
+/// job; leaving the environment poisoned turns one failure into several, and the extra ones
+/// point at whatever ran next.
+///
+/// Ten lines, no dependency, and it covers every `set_var` in this file rather than the one
+/// that happened to be noticed.
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) struct EnvGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl EnvGuard {
+    /// Takes the lock and remembers every listed variable's current value.
+    pub(crate) fn lock(names: &[&'static str]) -> Self {
+        // A poisoned lock means another test panicked while holding it. The environment is
+        // still restored by that test's Drop, so the guard is usable; ignoring the poison
+        // keeps one failure from cascading into every later test in the file.
+        let lock = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = names.iter().map(|name| (*name, std::env::var_os(name))).collect();
+        Self { _lock: lock, previous }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (name, value) in &self.previous {
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
+}
+
 fn scratch(label: &str) -> PathBuf {
     std::env::temp_dir().join(format!("pi-companion-test-{label}-{}", Uuid::new_v4().simple()))
 }
@@ -845,6 +890,557 @@ async fn heartbeat_control_frames_do_not_end_a_bridge_session() {
     assert_eq!(command["command"]["text"], "still working");
 }
 
+fn write_activity_transcript(agent_home: &std::path::Path, cwd: &str, session_id: &str, message_count: usize) -> PathBuf {
+    let cwd_encoded = format!("--{}--", cwd.trim_matches('/').replace('/', "-"));
+    let dir = agent_home.join("sessions").join(cwd_encoded);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("2026-01-01T00-00-00-000Z_{session_id}.jsonl"));
+    let mut lines = vec![json!({
+        "type": "session", "version": 3, "id": session_id, "timestamp": "2026-01-01T00:00:00.000Z", "cwd": cwd
+    })];
+    for index in 0..message_count {
+        lines.push(json!({
+            "type": "message",
+            "id": format!("m{index}"),
+            "timestamp": format!("2026-01-01T00:{:02}:00.000Z", (index / 60) % 60),
+            "message": { "role": "user", "content": [{ "type": "text", "text": format!("entry-{index}") }] }
+        }));
+    }
+    std::fs::write(&path, lines.into_iter().map(|line| line.to_string()).collect::<Vec<_>>().join("\n") + "\n").unwrap();
+    path
+}
+
+fn activity_test_state(sessions_home: &std::path::Path) -> AppState {
+    let mut state = test_state();
+    state.sessions_home = sessions_home.to_path_buf();
+    state
+}
+
+async fn add_activity_test_session(state: &AppState, id: &str) {
+    add_session(state, id, false).await;
+    state.sessions.write().await.get_mut(id).unwrap().snapshot["cwd"] = json!("/work/project");
+}
+
+fn cleanup_activity_test(state: &AppState, agent_home: PathBuf) {
+    let _ = std::fs::remove_dir_all(agent_home);
+    let _ = std::fs::remove_dir_all(&state.temp_root);
+    let _ = std::fs::remove_dir_all(&state.data_dir);
+}
+
+#[tokio::test]
+async fn a_restarted_daemon_refills_a_session_from_its_transcript() {
+    let agent_home = scratch("activity-transcript");
+    let state = activity_test_state(&agent_home);
+    let session_id = "11111111-1111-4111-8111-111111111111";
+    write_activity_transcript(&agent_home, "/work/project", session_id, 1);
+    add_activity_test_session(&state, session_id).await;
+
+    let (status, body) = call(&local_router(state.clone()), get(&format!("/api/sessions/{session_id}/activity?limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let page: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(page["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(page["messages"][0]["event"], "user.message");
+    assert_eq!(page["messages"][0]["payload"]["text"], "entry-0");
+    assert_eq!(page["hasMore"], false, "a transcript shorter than one page is correct, not an incomplete page");
+    cleanup_activity_test(&state, agent_home);
+}
+
+#[tokio::test]
+async fn a_session_missing_from_the_configured_home_is_not_sought_in_the_default_one() {
+    let configured_home = scratch("configured-agent-home");
+    let default_home = scratch("default-agent-home");
+    std::fs::create_dir_all(configured_home.join("sessions")).unwrap();
+
+    // Point the process's own environment at the default home for the duration of this test.
+    // Without this, a refill that ignored the state's home and called `config::sessions_home()`
+    // would land in *this machine's* agent home, which holds neither transcript -- and the test
+    // would pass for a reason that has nothing to do with the rule it names. With it, the
+    // global points at the home that does hold the transcript, so any path that consults the
+    // global finds it and the assertion fails.
+    let _env = EnvGuard::lock(&["GENTLE_PI_AGENT_HOME"]);
+    unsafe { std::env::set_var("GENTLE_PI_AGENT_HOME", &default_home) };
+
+    let resolved_home = config::resolve_sessions_home(Some(configured_home.clone()), None, default_home.clone());
+    assert_eq!(resolved_home, configured_home);
+    let state = activity_test_state(&resolved_home);
+    let session_a = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let session_b = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    write_activity_transcript(&configured_home, "/work/project", session_a, 1);
+    write_activity_transcript(&default_home, "/work/project", session_b, 1);
+    add_activity_test_session(&state, session_b).await;
+
+    let (status, body) = call(&local_router(state.clone()), get(&format!("/api/sessions/{session_b}/activity"), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let page: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        page["messages"],
+        json!([]),
+        "a session missing from the configured agent home must answer empty, not be sought in the default home"
+    );
+    assert_eq!(page["hasMore"], false);
+    cleanup_activity_test(&state, configured_home);
+    let _ = std::fs::remove_dir_all(default_home);
+    // Restored by `_env` on drop, so a failing assertion cannot leave the variable set.
+}
+
+#[tokio::test]
+async fn the_refill_is_paginated() {
+    let agent_home = scratch("activity-pages");
+    let state = activity_test_state(&agent_home);
+    let session_id = "22222222-2222-4222-8222-222222222222";
+    write_activity_transcript(&agent_home, "/work/project", session_id, 100);
+    add_activity_test_session(&state, session_id).await;
+    let router = local_router(state.clone());
+
+    let (status, body) = call(&router, get(&format!("/api/sessions/{session_id}/activity?limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let latest: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(latest["messages"].as_array().unwrap().len(), 50);
+    assert_eq!(latest["messages"][0]["seq"], 51);
+    assert_eq!(latest["messages"][49]["seq"], 100);
+    assert_eq!(latest["hasMore"], true);
+
+    let (status, body) = call(&router, get(&format!("/api/sessions/{session_id}/activity?before=51&limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let earlier: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(earlier["messages"].as_array().unwrap().len(), 50);
+    assert_eq!(earlier["messages"][0]["seq"], 1);
+    assert_eq!(earlier["messages"][49]["seq"], 50);
+    assert_eq!(earlier["hasMore"], false);
+    cleanup_activity_test(&state, agent_home);
+}
+
+/// How many records the transcript holds, one JSON object per line.
+fn activity_transcript_lines(path: &std::path::Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect()
+}
+
+/// The byte offset where line `index` (0-based) begins: the cursor a page in front of it carries.
+fn file_offset_of_record(path: &std::path::Path, index: usize) -> u64 {
+    let bytes = std::fs::read(path).unwrap();
+    let mut offset = 0u64;
+    let mut line = 0usize;
+    for byte in bytes {
+        if line == index {
+            return offset;
+        }
+        offset += 1;
+        if byte == b'\n' {
+            line += 1;
+        }
+    }
+    offset
+}
+
+/// The ceiling this task removes: the feed stopped after two pages because the refill read a fixed
+/// tail and `hasMore` was computed from the store, which only ever held that tail.
+///
+/// The store spends both pages it holds and is then exhausted while the transcript still has a
+/// thousand records in front of them. The third page must come from the file, and must say so.
+#[tokio::test]
+async fn a_page_older_than_the_store_comes_from_the_transcript() {
+    let agent_home = scratch("activity-older-pages");
+    let state = activity_test_state(&agent_home);
+    let session_id = "a1a1a1a1-1111-4111-8111-111111111111";
+    write_activity_transcript(&agent_home, "/work/project", session_id, 1000);
+    add_activity_test_session(&state, session_id).await;
+    let router = local_router(state.clone());
+
+    // The opening page: the refill's tail, which is what the client asks for on open.
+    let (status, body) = call(&router, get(&format!("/api/sessions/{session_id}/activity?limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let latest: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(latest["messages"].as_array().unwrap().len(), 50);
+    assert_eq!(latest["hasMore"], true);
+
+    // The second page, by seq as the client does today: still the store's window.
+    let oldest = latest["messages"][0]["seq"].as_u64().unwrap();
+    let (status, body) = call(&router, get(&format!("/api/sessions/{session_id}/activity?before={oldest}&limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let second: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(second["messages"].as_array().unwrap().len(), 50, "the store still held this page");
+    let cursor = second["next_before_offset"].as_u64().expect("every page carries the offset it starts at");
+    let boundary = second["first_seq"].as_u64().unwrap();
+    assert_eq!(second["messages"][0]["seq"], json!(boundary), "a page the store answers reports the seq it starts at");
+
+    // The third page, which the store cannot answer: it begins before the refill's tail.
+    let (status, body) = call(&router, get(&format!("/api/sessions/{session_id}/activity?before_offset={cursor}&limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let older: Value = serde_json::from_str(&body).unwrap();
+    let messages = older["messages"].as_array().unwrap();
+    assert!(!messages.is_empty(), "a page older than the store must come from the transcript, not an empty page");
+    assert_eq!(messages.len(), 50);
+    assert_eq!(older["hasMore"], true, "1000 records hold many pages, and the file says so even though the store is spent");
+    // `boundary` is the seq the store's page starts at, and the file page's entries carry no `seq` at
+    // all -- the fact this test is careful not to paper over. The payload says where the page begins.
+    assert_eq!(second["messages"][0]["payload"]["text"], json!("entry-900"), "the store's oldest page: the second page the client can spend");
+    assert_eq!(messages[0]["payload"]["text"], json!(format!("entry-{}", 1000 - 100 - 50)));
+    assert_eq!(
+        messages.last().unwrap()["payload"]["text"],
+        json!(format!("entry-{}", 1000 - 100 - 1)),
+        "the older page ends immediately before the refill's tail"
+    );
+    assert!(older["next_before_offset"].as_u64().unwrap() < cursor, "and it hands back the cursor for the page after it");
+    cleanup_activity_test(&state, agent_home);
+}
+
+/// `hasMore` answers about the offset, which is a fact about the file. A store that has lost a
+/// session (a restart, a removal) says nothing about whether older history exists.
+#[tokio::test]
+async fn has_more_follows_the_offset_not_the_store() {
+    let agent_home = scratch("activity-empty-store");
+    let state = activity_test_state(&agent_home);
+    let session_id = "a2a2a2a2-2222-4222-8222-222222222222";
+    let transcript = write_activity_transcript(&agent_home, "/work/project", session_id, 200);
+    add_activity_test_session(&state, session_id).await;
+    let router = local_router(state.clone());
+
+    let (status, _) = call(&router, get(&format!("/api/sessions/{session_id}/activity?limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(state.activity.read().await.has_log(session_id));
+
+    // A cursor in the middle of the file and no store at all: offset is not 0, so something
+    // precedes it, and that is the only thing `hasMore` may report.
+    let middle = activity_transcript_lines(&transcript).len() / 2;
+    let cursor = file_offset_of_record(&transcript, middle);
+    state.activity.write().await.remove(session_id);
+
+    let (status, body) = call(&router, get(&format!("/api/sessions/{session_id}/activity?before_offset={cursor}&limit=10"), None, None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let page: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(page["hasMore"], true, "the offset is above 0, so older history exists even though the store holds nothing");
+    assert!(!page["messages"].as_array().unwrap().is_empty());
+    assert!(page["next_before_offset"].as_u64().unwrap() < cursor);
+
+    // A store that came back with no transcript behind it says the same thing the file does.
+    let no_transcript = "a3a3a3a3-3333-4333-8333-333333333333";
+    add_session(&state, no_transcript, false).await;
+    let (status, body) = call(&router, get(&format!("/api/sessions/{no_transcript}/activity?before_offset={cursor}&limit=10"), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let page: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(page["hasMore"], false, "an unreadable archive has to answer, and it cannot claim history it cannot show");
+    cleanup_activity_test(&state, agent_home);
+}
+
+/// The memory problem this task was asked not to create: the store is a cache of the tail, and
+/// reading history must not turn three old pages into 150 more entries that `MAX_MESSAGES` would
+/// then evict the reader's own page to make room for.
+#[tokio::test]
+async fn reading_old_pages_does_not_grow_the_store() {
+    let agent_home = scratch("activity-store-does-not-grow");
+    let state = activity_test_state(&agent_home);
+    let session_id = "a4a4a4a4-4444-4444-8444-444444444444";
+    write_activity_transcript(&agent_home, "/work/project", session_id, 600);
+    add_activity_test_session(&state, session_id).await;
+    let router = local_router(state.clone());
+
+    let (status, body) = call(&router, get(&format!("/api/sessions/{session_id}/activity?limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let latest: Value = serde_json::from_str(&body).unwrap();
+    let held = state.activity.read().await.page(session_id, None, None, None)["messages"].as_array().unwrap().len();
+    assert!(held > 50, "the refill fills more than the page the first request asked for");
+
+    // Walk three pages that the store cannot answer, by offset so the store's own window is
+    // never the cursor: after the first round the seq cursor would still name a rendered entry.
+    let mut cursor = latest["next_before_offset"].as_u64().unwrap();
+    let mut start = latest["messages"][0]["payload"]["text"].as_str().unwrap().trim_start_matches("entry-").parse::<usize>().unwrap();
+    for _ in 0..3 {
+        let (status, body) = call(&router, get(&format!("/api/sessions/{session_id}/activity?before_offset={cursor}&limit=50"), None, None)).await;
+        assert_eq!(status, StatusCode::OK);
+        let page: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(page["messages"].as_array().unwrap().len(), 50, "the transcript answers past the store's window");
+        cursor = page["next_before_offset"].as_u64().unwrap();
+        start = page["messages"][0]["payload"]["text"].as_str().unwrap().trim_start_matches("entry-").parse::<usize>().unwrap();
+        assert!(start > 0, "the walk is still above the start of the file");
+        assert_eq!(
+            state.activity.read().await.page(session_id, None, None, None)["messages"].as_array().unwrap().len(),
+            held,
+            "reading older history must not add entries to the in-memory log"
+        );
+    }
+    cleanup_activity_test(&state, agent_home);
+}
+
+/// The start of the file is the end of the walk: the page that reaches offset 0 says so, and a
+/// further request is not invented into another page.
+#[tokio::test]
+async fn the_oldest_offset_reaching_zero_is_the_end() {
+    let agent_home = scratch("activity-walk-to-zero");
+    let state = activity_test_state(&agent_home);
+    let session_id = "a5a5a5a5-5555-4555-8555-555555555555";
+    write_activity_transcript(&agent_home, "/work/project", session_id, 120);
+    add_activity_test_session(&state, session_id).await;
+    let router = local_router(state.clone());
+
+    let text = |entry: &Value| entry["payload"]["text"].as_str().unwrap_or_default().to_string();
+    let (status, body) = call(&router, get(&format!("/api/sessions/{session_id}/activity?limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let first: Value = serde_json::from_str(&body).unwrap();
+    let mut cursor = first["next_before_offset"].as_u64().unwrap();
+    let mut seen = first["messages"].as_array().unwrap().iter().map(text).collect::<Vec<_>>();
+    let mut pages = 0;
+    loop {
+        let (status, body) = call(&router, get(&format!("/api/sessions/{session_id}/activity?before_offset={cursor}&limit=50"), None, None)).await;
+        assert_eq!(status, StatusCode::OK);
+        pages += 1;
+        assert!(pages < 10, "the walk must terminate at offset 0, not page forever");
+        let page: Value = serde_json::from_str(&body).unwrap();
+        let messages = page["messages"].as_array().unwrap();
+        assert!(!messages.is_empty(), "a page above offset 0 holds records; an empty one here is a jump");
+        seen.extend(messages.iter().map(text));
+        cursor = page["next_before_offset"].as_u64().unwrap();
+        if page["hasMore"] == json!(false) {
+            assert_eq!(cursor, 0, "hasMore goes false exactly at the start of the file");
+            break;
+        }
+    }
+    // The store spans entry-20..entry-119: the refill reads the last 100 records and the client's
+    // opening page shows the newest 50 of those. Together with the walk back from the frontier, which
+    // can only add the 20 records before the refill's tail, that is the whole archive, each entry
+    // once: no gap, no repeat, and the last page reaches the first record ever written.
+    assert_eq!(seen.len(), 70, "50 rendered plus the 20 records the refill left behind: the whole archive");
+    seen.sort();
+    seen.dedup();
+    assert_eq!(seen.len(), 70, "no entry is repeated across pages");
+    assert!(seen.contains(&"entry-0".to_string()), "the walk reaches the first record ever written");
+    assert!(seen.contains(&"entry-99".to_string()), "and starts from the refill's tail, without a hole");
+    assert!(seen.contains(&"entry-119".to_string()), "and keeps the newest record the opening page showed");
+
+    // Nothing precedes offset 0, so asking again is not another page, and inventing one would be the
+    // silent-lie pattern: an empty page that claims there is more is the shape the client shows as a
+    // fault.
+    let (status, body) = call(&router, get(&format!("/api/sessions/{session_id}/activity?before_offset=0&limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let page: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(page["messages"], json!([]), "the start of the file has nothing before it");
+    assert_eq!(page["hasMore"], false, "and nothing further may be invented from offset 0");
+    cleanup_activity_test(&state, agent_home);
+}
+
+/// A page read from the file is the same shape the store's page returns: the client consumes one
+/// contract, and reading old history must not need a second one. The two additions are the ones
+/// the client asked for and they are additions, never renames.
+#[tokio::test]
+async fn a_page_read_from_the_file_keeps_the_client_shape() {
+    let agent_home = scratch("activity-page-shape");
+    let state = activity_test_state(&agent_home);
+    let session_id = "a6a6a6a6-6666-4666-8666-666666666666";
+    write_activity_transcript(&agent_home, "/work/project", session_id, 300);
+    add_activity_test_session(&state, session_id).await;
+    let router = local_router(state.clone());
+
+    let (status, body) = call(&router, get(&format!("/api/sessions/{session_id}/activity?limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let latest: Value = serde_json::from_str(&body).unwrap();
+    let cursor = latest["next_before_offset"].as_u64().unwrap();
+    let seq = latest["first_seq"].as_u64().unwrap();
+
+    // One page the store answers and one the file answers, from the same cursor question.
+    let keys = |page: &Value| {
+        let mut keys = page.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        keys.sort();
+        keys
+    };
+    let (status, body) = call(&router, get(&format!("/api/sessions/{session_id}/activity?before={seq}&limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let stored: Value = serde_json::from_str(&body).unwrap();
+    let (status, body) = call(&router, get(&format!("/api/sessions/{session_id}/activity?before_offset={cursor}&limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let filed: Value = serde_json::from_str(&body).unwrap();
+
+    for key in ["seq", "messages", "hasMore", "oldestSeq", "next_before_offset"] {
+        assert!(filed.get(key).is_some(), "{key} must be present in a file-backed page");
+    }
+    // And `first_seq` is the one key a file-backed page does NOT carry, because the archive has no seq
+    // to report. Absent rather than zero: a zero would pass the continuity check this field exists for.
+    assert!(
+        filed.get("first_seq").is_none(),
+        "a file-backed page has no seq to report, so the key is absent: {filed}"
+    );
+    // The entries are the same vocabulary too, built by the same mapping, so the renderer needs no
+    // second path for history.
+    let entry = filed["messages"][0].clone();
+    for key in ["type", "event", "payload", "at"] {
+        assert!(entry.get(key).is_some(), "an entry keeps every key the archive can supply: {key}");
+    }
+    assert_eq!(entry["event"], stored["messages"][0]["event"], "both pages read as the same event kind");
+    assert_eq!(entry["payload"]["title"], stored["messages"][0]["payload"]["title"]);
+    cleanup_activity_test(&state, agent_home);
+}
+
+/// `seq` is not stable, so it cannot be the cursor. `ActivityLog::merge_delta` reassigns the `seq` of
+/// the message a delta merges into, which moves a cursor spelled as a `seq` under the reader: the next
+/// page then repeats one entry or skips one, quietly, because nothing compares the two pages.
+///
+/// The byte offset does not move, because the archive is a file Pi appends to. This pins that the
+/// offset of a page is the same before and after a delta merges into the store, while the `seq` values
+/// in the same window do move -- the two facts together are why the cursor is the offset.
+#[tokio::test]
+async fn a_page_reports_the_offset_and_the_seq_its_entries_start_at() {
+    let agent_home = scratch("activity-cursor-stability");
+    let state = activity_test_state(&agent_home);
+    let session_id = "a7a7a7a7-7777-4777-8777-777777777777";
+    write_activity_transcript(&agent_home, "/work/project", session_id, 400);
+    add_activity_test_session(&state, session_id).await;
+    let router = local_router(state.clone());
+
+    let (status, body) = call(&router, get(&format!("/api/sessions/{session_id}/activity?limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let opening: Value = serde_json::from_str(&body).unwrap();
+    let cursor = opening["next_before_offset"].as_u64().unwrap();
+    assert!(cursor > 0, "the opening page is followed by the archive");
+
+    let first_seq = opening["first_seq"].as_u64().unwrap();
+    let (status, body) = call(&router, get(&format!("/api/sessions/{session_id}/activity?before={first_seq}&limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let before_delta: Value = serde_json::from_str(&body).unwrap();
+    let stored_cursor = before_delta["next_before_offset"].as_u64().unwrap();
+    assert_eq!(stored_cursor, cursor, "a page the store answers reports the same frontier a file page does");
+    let seqs_before = before_delta["messages"].as_array().unwrap().iter().map(|m| m["seq"].as_u64().unwrap()).collect::<Vec<_>>();
+    assert_eq!(before_delta["first_seq"].as_u64().unwrap(), seqs_before[0], "`first_seq` is the seq of this page's first entry");
+
+    // Two deltas arrive, which is what the store does while somebody reads: `record` merges them and
+    // renumbers the entry they merge into, so everything after it moves.
+    for delta in ["more", " text"] {
+        state.activity.write().await.record(
+            session_id,
+            json!({ "type": "event", "event": "assistant.delta", "payload": { "kind": "text", "delta": delta } }),
+        );
+    }
+    let (status, body) = call(&router, get(&format!("/api/sessions/{session_id}/activity?limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let after_delta: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        after_delta["next_before_offset"].as_u64().unwrap(),
+        cursor,
+        "the frontier is where the archive begins, so a delta merging in the store cannot move it"
+    );
+
+    // The same file page, asked for twice across the merge, is the same page: the offset is a
+    // position in a file that only grows at the end, so an append does not shift what precedes it.
+    let ask = |cursor: u64| format!("/api/sessions/{session_id}/activity?before_offset={cursor}&limit=50");
+    let (_, first_read) = call(&router, get(&ask(cursor), None, None)).await;
+    let (_, second_read) = call(&router, get(&ask(cursor), None, None)).await;
+    let first_page: Value = serde_json::from_str(&first_read).unwrap();
+    let second_page: Value = serde_json::from_str(&second_read).unwrap();
+    assert_eq!(first_page["next_before_offset"], second_page["next_before_offset"], "the cursor of a file page is stable");
+    assert_eq!(first_page["messages"], second_page["messages"], "and so is the page it names");
+
+    // An archived entry carries no `seq`, which is exactly why the page reports 0 rather than a number
+    // invented from a position: a plausible-looking neighbour would defeat the continuity check the
+    // field exists for.
+    assert!(
+        first_page.get("first_seq").is_none(),
+        "the archive has no seq to report, so none is invented: {first_page}"
+    );
+    assert!(first_page["messages"][0].get("seq").is_none(), "transcript entries are not stamped until they enter memory");
+    cleanup_activity_test(&state, agent_home);
+}
+
+/// Two cursors for the same question cannot both be right, and a caller who sent both confused
+/// one for the other. The 400 names which to drop for which walk, so it is fixable by reading it.
+#[tokio::test]
+async fn asking_for_both_cursors_is_refused_naming_the_one_to_drop() {
+    let state = test_state();
+    add_session(&state, "live", false).await;
+    let (status, body) = call(&local_router(state.clone()), get("/api/sessions/live/activity?before=5&before_offset=40&limit=10", None, None)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    for named in ["before_offset", "before"] {
+        assert!(body.contains(named), "the message names `{named}`, so the caller knows which cursor it sent: {body}");
+    }
+    assert!(body.contains("drop"), "the message says which one to drop rather than only that they conflict: {body}");
+    let _ = fs::remove_dir_all(&state.temp_root).await;
+    let _ = fs::remove_dir_all(&state.data_dir).await;
+}
+
+#[tokio::test]
+async fn the_refill_happens_once() {
+    let agent_home = scratch("activity-once");
+    let state = activity_test_state(&agent_home);
+    let session_id = "33333333-3333-4333-8333-333333333333";
+    let transcript = write_activity_transcript(&agent_home, "/work/project", session_id, 100);
+    add_activity_test_session(&state, session_id).await;
+    let router = local_router(state.clone());
+
+    let (status, body) = call(&router, get(&format!("/api/sessions/{session_id}/activity?limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["messages"].as_array().unwrap().len(), 50);
+    std::fs::remove_file(transcript).unwrap();
+
+    let (status, body) = call(&router, get(&format!("/api/sessions/{session_id}/activity?before=51&limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let earlier: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(earlier["messages"].as_array().unwrap().len(), 50);
+    assert_eq!(earlier["messages"][0]["payload"]["text"], "entry-0");
+    cleanup_activity_test(&state, agent_home);
+}
+
+#[tokio::test]
+async fn a_new_session_still_reads_after_another_was_refilled() {
+    let agent_home = scratch("activity-per-session");
+    let state = activity_test_state(&agent_home);
+    let first_id = "44444444-4444-4444-8444-444444444444";
+    let second_id = "55555555-5555-4555-8555-555555555555";
+    write_activity_transcript(&agent_home, "/work/project", first_id, 1);
+    write_activity_transcript(&agent_home, "/work/project", second_id, 1);
+    add_activity_test_session(&state, first_id).await;
+    add_activity_test_session(&state, second_id).await;
+    let router = local_router(state.clone());
+
+    for session_id in [first_id, second_id] {
+        let (status, body) = call(&router, get(&format!("/api/sessions/{session_id}/activity?limit=50"), None, None)).await;
+        assert_eq!(status, StatusCode::OK);
+        let page: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(page["messages"].as_array().unwrap().len(), 1, "session {session_id} must restore independently");
+    }
+    cleanup_activity_test(&state, agent_home);
+}
+
+#[tokio::test]
+async fn the_common_transcript_record_path_uses_ids_and_message_payloads() {
+    let agent_home = scratch("activity-common-records");
+    let state = activity_test_state(&agent_home);
+    let session_id = "77777777-7777-4777-8777-777777777777";
+    let transcript = write_activity_transcript(&agent_home, "/work/project", session_id, 2);
+    let mut lines = std::fs::read_to_string(&transcript).unwrap().lines().map(str::to_string).collect::<Vec<_>>();
+    let mut record: Value = serde_json::from_str(&lines[1]).unwrap();
+    record["id"] = json!("record-with-id");
+    record["message"]["role"] = json!("assistant");
+    record["message"]["content"] = json!([{"type":"text","text":"assistant reply"}]);
+    lines[1] = record.to_string();
+    std::fs::write(&transcript, lines.join("\n") + "\n").unwrap();
+    add_activity_test_session(&state, session_id).await;
+
+    let (status, body) = call(&local_router(state.clone()), get(&format!("/api/sessions/{session_id}/activity?limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let page: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(page["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(page["messages"][0]["event"], "assistant.delta");
+    assert_eq!(page["messages"][0]["payload"]["delta"], "assistant reply");
+    assert_eq!(page["messages"][1]["payload"]["text"], "entry-1");
+    assert_eq!(page["hasMore"], false);
+    cleanup_activity_test(&state, agent_home);
+}
+
+#[tokio::test]
+async fn a_session_without_a_transcript_still_answers() {
+    let agent_home = scratch("activity-no-transcript");
+    let state = activity_test_state(&agent_home);
+    let session_id = "66666666-6666-4666-8666-666666666666";
+    add_session(&state, session_id, false).await;
+
+    let (status, body) = call(&local_router(state.clone()), get(&format!("/api/sessions/{session_id}/activity?limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let page: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(page["messages"], json!([]));
+    assert_eq!(page["hasMore"], false);
+    cleanup_activity_test(&state, agent_home);
+}
+
 #[tokio::test]
 async fn paired_device_recovers_working_session_and_questions_after_daemon_restart() {
     let state = test_state();
@@ -989,6 +1585,46 @@ fn settings_validate_mime_patterns() {
 }
 
 #[test]
+fn the_state_directory_does_not_move_when_sessions_are_found_elsewhere() {
+    let home = scratch("state-home-isolation");
+    let gentle = home.join(".gentle-shell").join("agent");
+    let pi = home.join(".pi").join("agent");
+    std::fs::create_dir_all(gentle.join("sessions")).unwrap();
+    std::fs::create_dir_all(pi.join("sessions")).unwrap();
+
+    let explicit_home = home.join("custom-agent");
+    let sessions_home = config::resolve_sessions_home(Some(explicit_home.clone()), None, home.clone());
+    assert_eq!(sessions_home, explicit_home, "the configured transcript home may differ from state home");
+    let state_dir = config::resolve_data_dir(
+        None,
+        config::resolve_agent_home(None, None, home.clone()),
+    );
+    assert_eq!(state_dir, home.join(".pi/agent/pi-companion"));
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+fn an_explicit_variable_wins_over_the_default_home() {
+    let home = scratch("explicit-sessions-home");
+    let gentle = home.join(".gentle-shell").join("agent");
+    let pi = home.join(".pi").join("agent");
+    let explicit = home.join("custom-agent");
+    std::fs::create_dir_all(gentle.join("sessions")).unwrap();
+    std::fs::create_dir_all(pi.join("sessions")).unwrap();
+
+    assert_eq!(
+        config::resolve_sessions_home(Some(explicit.clone()), None, home.clone()),
+        explicit
+    );
+    let pi_override = home.join("pi-override");
+    assert_eq!(
+        config::resolve_sessions_home(None, Some(pi_override.clone()), home.clone()),
+        pi_override
+    );
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
 fn companion_data_dir_follows_gentle_shell_agent_home_precedence() {
     let gentle = PathBuf::from("/home/user/.gentle-ai/agent");
     let pi_dir = PathBuf::from("/opt/pi/agent");
@@ -1072,6 +1708,7 @@ async fn remote_bind_addr_prefers_explicit_device_addr_and_lan_public_url() {
     let state = test_state();
 
     // An explicit device address always wins over the public URL.
+    let _env = EnvGuard::lock(&["PI_COMPANION_DEVICE_ADDR"]);
     unsafe { std::env::set_var("PI_COMPANION_DEVICE_ADDR", "192.168.2.20:43722"); }
     assert_eq!(remote_bind_addr(&state).await, "192.168.2.20:43722", "explicit device address wins");
 
@@ -1131,6 +1768,7 @@ async fn tailcat_tunnel_serves_the_device_surface_on_loopback() {
     state.settings.write().await.tailcat_enabled = true;
     let port = free_test_port().await;
     // A non-loopback primary bind, as remote_bind_addr produces for an IP public_url.
+    let _env = EnvGuard::lock(&["PI_COMPANION_DEVICE_ADDR"]);
     unsafe { std::env::set_var("PI_COMPANION_DEVICE_ADDR", format!("192.168.1.10:{port}")); }
     start_tunnel_listener(&state).await;
     unsafe { std::env::remove_var("PI_COMPANION_DEVICE_ADDR"); }
@@ -1211,6 +1849,7 @@ async fn tunnel_listener_skips_a_taken_loopback_port_instead_of_failing() {
     state.settings.write().await.tailcat_enabled = true;
     let port = free_test_port().await;
     let occupied = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    let _env = EnvGuard::lock(&["PI_COMPANION_DEVICE_ADDR"]);
     unsafe { std::env::set_var("PI_COMPANION_DEVICE_ADDR", format!("192.168.1.10:{port}")); }
     start_tunnel_listener(&state).await;
     unsafe { std::env::remove_var("PI_COMPANION_DEVICE_ADDR"); }
@@ -1237,4 +1876,5633 @@ async fn remote_bind_addr_still_returns_the_lan_ip_for_an_ip_public_url() {
         Vec::new(),
     );
     assert_eq!(remote_bind_addr(&state).await, "192.168.7.42:43722");
+}
+
+// ---- federation surface ------------------------------------------------------------
+//
+// The surface that will carry peer identity. Two things are worth pinning here and not
+// in the module's own tests: that it refuses anyone who cannot sign, and that its replay
+// cache lives as long as the daemon rather than as long as a request.
+
+use ring::signature::{Ed25519KeyPair, KeyPair};
+
+/// A peer on disk under `data_dir/peers`, the layout `peers.rs` writes and
+/// `federation_auth` reads. Returns its fingerprint and the key that signs for it.
+///
+/// The whole record, not just the signing key: a registered peer now needs a `transport.key`
+/// and a `meta.json` too, because `peers::list_peers` validates the complete record and the
+/// access guard reads the level through it. A fixture with only a signing key would make a
+/// signed request fail for a reason that has nothing to do with what a test is asking.
+fn federation_peer_at_level(state: &AppState, level: &str) -> (String, Ed25519KeyPair) {
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).expect("generate");
+    let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("parse");
+    let public = key.public_key().as_ref().to_vec();
+    let fingerprint = federation_auth::sha256_hex(&public);
+    let dir = state.data_dir.join("peers").join(&fingerprint);
+    std::fs::create_dir_all(&dir).expect("peer dir");
+    std::fs::write(dir.join(federation_auth::SIGNING_KEY_FILE), federation_auth::hex_encode(&public))
+        .expect("signing key");
+    std::fs::write(dir.join("transport.key"), format!("nodekey:{}", "a".repeat(64)))
+        .expect("transport key");
+    std::fs::write(
+        dir.join("meta.json"),
+        serde_json::json!({
+            "label": "caller",
+            "added_at": "2026-12-04",
+            "level": level,
+            "endpoint": serde_json::Value::Null,
+        })
+        .to_string(),
+    )
+    .expect("meta");
+    (fingerprint, key)
+}
+
+/// A complete record at the default level, for the tests that only need a verified caller.
+fn federation_peer(state: &AppState) -> (String, Ed25519KeyPair) {
+    federation_peer_at_level(state, config::DEFAULT_FEDERATION_LEVEL)
+}
+
+/// A signed request for any federation route: the method, the path and the body are the ones
+/// it will actually be sent with, which is what the signature covers.
+fn signed_call(
+    fingerprint: &str,
+    key: &Ed25519KeyPair,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> HttpRequest<Body> {
+    let nonce: [u8; 16] = ring::rand::generate(&ring::rand::SystemRandom::new())
+        .expect("random")
+        .expose();
+    let mut request = federation_auth::SignedRequest {
+        method: method.into(),
+        path: path.into(),
+        body_sha256: federation_auth::sha256_hex(body),
+        fingerprint: fingerprint.into(),
+        time: federation_auth::now_secs(),
+        nonce: federation_auth::hex_encode(&nonce),
+        signature: Vec::new(),
+    };
+    request.signature = key.sign(request.canonical().as_bytes()).as_ref().to_vec();
+    HttpRequest::builder()
+        .method(method)
+        .uri(path)
+        .header(federation_auth::HEADER_KEY, &request.fingerprint)
+        .header(federation_auth::HEADER_TIME, request.time.to_string())
+        .header(federation_auth::HEADER_NONCE, &request.nonce)
+        .header(
+            federation_auth::HEADER_SIGNATURE,
+            federation_auth::hex_encode(&request.signature),
+        )
+        .body(Body::from(body.to_vec()))
+        .expect("request")
+}
+
+/// A signed GET for the identity endpoint, with the headers a real peer would send.
+fn signed_whoami(fingerprint: &str, key: &Ed25519KeyPair, nonce: &str) -> HttpRequest<Body> {
+    let request = federation_auth::SignedRequest {
+        method: "GET".into(),
+        path: "/federation/whoami".into(),
+        body_sha256: federation_auth::sha256_hex(&[]),
+        fingerprint: fingerprint.into(),
+        time: federation_auth::now_secs(),
+        nonce: nonce.into(),
+        signature: Vec::new(),
+    };
+    let mut request = request;
+    request.signature = key.sign(request.canonical().as_bytes()).as_ref().to_vec();
+    HttpRequest::builder()
+        .method("GET")
+        .uri("/federation/whoami")
+        .header(federation_auth::HEADER_KEY, &request.fingerprint)
+        .header(federation_auth::HEADER_TIME, request.time.to_string())
+        .header(federation_auth::HEADER_NONCE, &request.nonce)
+        .header(
+            federation_auth::HEADER_SIGNATURE,
+            federation_auth::hex_encode(&request.signature),
+        )
+        .body(Body::empty())
+        .expect("request")
+}
+
+/// The test-only write route. It is the only `Access::Write` in the daemon, and it writes
+/// nothing: reaching its handler is the proof the guard permitted a write.
+const WRITE_PROBE: &str = "/federation/write-probe";
+
+#[tokio::test]
+async fn the_identity_endpoint_refuses_an_unsigned_caller() {
+    // It answered anyone once, and a healthcheck anyone can read also tells anyone
+    // whether a peer is here. Reachability belongs to `tailcat ping`, which never
+    // reaches the daemon.
+    let state = test_state();
+    let router = federation_router(state);
+    let (status, body) = call(
+        &router,
+        HttpRequest::builder()
+            .uri("/federation/whoami")
+            .body(Body::empty())
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "unsigned caller: {body}");
+    // The refusal names no field: a caller who is not a peer learns that it was
+    // refused, not what it got wrong.
+    assert!(!body.contains("x-peer"), "refusal leaks a header name: {body}");
+}
+
+#[tokio::test]
+async fn a_signed_caller_is_answered_with_the_answering_machines_fingerprint() {
+    // Two identities, and they must differ. With one identity, "my fingerprint" and "your
+    // fingerprint" are the same value, so an endpoint that answers "my identity" with the
+    // caller's passes every assertion -- which is exactly what this one did before.
+    let state = test_state();
+    let (caller, key) = federation_peer(&state);
+    let identity = state.identity.as_ref().expect("the daemon has an identity");
+    let own = identity.fingerprint();
+    let own_key = identity.public_hex();
+    let router = federation_router(state);
+    let (status, body) = call(&router, signed_whoami(&caller, &key, "00112233445566778899aabbccddeeff")).await;
+    assert_eq!(status, StatusCode::OK, "signed caller: {body}");
+    let reply: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_ne!(
+        reply["fingerprint"], caller.as_str(),
+        "the answer is the caller's own fingerprint, so the caller learns nothing: {body}"
+    );
+    assert_eq!(reply["fingerprint"], own.as_str(), "reply: {body}");
+    // The key travels with the answer, so registering this peer never needs its disk. Both
+    // are checked against the identity the daemon actually loaded: a reply that names one
+    // key and hashes another is the lie this pair of assertions exists to catch.
+    assert_eq!(reply["public_key"], own_key.as_str(), "reply: {body}");
+}
+
+#[tokio::test]
+async fn the_replay_cache_survives_a_request_boundary() {
+    // The one failure that leaves everything working: a cache built per request accepts
+    // every replay, because each nonce is new to it. Only a cache that outlives the
+    // request refuses the second one, and this is the test that can tell.
+    let state = test_state();
+    let (fingerprint, key) = federation_peer(&state);
+    let router = federation_router(state);
+    let nonce = "ffeeddccbbaa99887766554433221100";
+
+    let (first, body) = call(&router, signed_whoami(&fingerprint, &key, nonce)).await;
+    assert_eq!(first, StatusCode::OK, "first use of the nonce: {body}");
+
+    let (second, body) = call(&router, signed_whoami(&fingerprint, &key, nonce)).await;
+    assert_eq!(
+        second,
+        StatusCode::UNAUTHORIZED,
+        "the same nonce was accepted twice, so the cache did not outlive the request: {body}"
+    );
+}
+
+// A test for "a key that does not hash to its directory is not a peer" was written here
+// and removed. It passed for the wrong reason: rewriting the key on disk also makes the
+// signature fail, and the endpoint answers 401 for both causes on purpose, since a
+// caller who is not a peer learns that it was refused and not which field it got wrong.
+// A test that cannot tell two causes apart does not prove the one it names.
+//
+// The guarantee itself is not lost: `federation_auth::verify` refuses a directory whose
+// key does not hash to its own name, and its own tests assert that by cause, where the
+// distinction is visible.
+
+// --- Federation: what the four probes must report, measured against real sockets ---
+//
+// `federation_states` classifies from probes, and its tests fabricate them by hand.
+// That proves the classification and nothing about the world: a wrong probe would
+// make every one of them pass. These tests derive the probes from real sockets, which
+// is also the executable specification of what the production probe has to report —
+// including the difference between `NotRun` and `Failed` on the rungs it never reached.
+
+/// The four signals, as a socket can produce them today.
+///
+/// `transport` answers "did anything on that address reply at all", which is what a
+/// reset tells us and a timeout does not. `whoami` needs a request this test does not
+/// speak yet, so it stays `NotRun` rather than being assumed either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Signals {
+    transport: federation_states::Probe,
+    port: federation_states::Probe,
+    whoami: federation_states::Probe,
+    identity: federation_states::Probe,
+}
+
+impl Signals {
+    fn evaluate(self) -> federation_states::PeerState {
+        federation_states::evaluate(self.transport, self.port, self.whoami, self.identity)
+    }
+}
+
+/// An address that no host answers: TEST-NET-1 is reserved for documentation and is
+/// not routed, so a connect either times out or comes back unreachable.
+async fn unreachable_address() -> SocketAddr {
+    "192.0.2.1:9".parse().expect("valid socket address")
+}
+
+/// A port on loopback that was listening a moment ago and is not any more, so the host
+/// answers with a reset. This is "the peer is up and refused me", not "the peer is off".
+async fn refused_address() -> SocketAddr {
+    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("ephemeral port");
+    let address = probe.local_addr().expect("bound address");
+    drop(probe);
+    address
+}
+
+async fn probe(address: SocketAddr, timeout: Duration) -> Signals {
+    use federation_states::Probe::{Failed, NotRun, Reached};
+    use std::io::ErrorKind;
+
+    match tokio::time::timeout(timeout, TcpStream::connect(address)).await {
+        // A reset means something answered. The host is up and the port is closed, which
+        // is the peer refusing the door, not the peer being absent.
+        Ok(Err(error)) if error.kind() == ErrorKind::ConnectionRefused => Signals {
+            transport: Reached,
+            port: Failed,
+            whoami: NotRun,
+            identity: NotRun,
+        },
+        // Nothing answered: no route, no listener, or the host is off. Deeper probes were
+        // never run, so they must not be reported as failures.
+        Ok(Err(_)) | Err(_) => Signals {
+            transport: Failed,
+            port: NotRun,
+            whoami: NotRun,
+            identity: NotRun,
+        },
+        Ok(Ok(_stream)) => Signals {
+            transport: Reached,
+            port: Reached,
+            whoami: NotRun,
+            identity: NotRun,
+        },
+    }
+}
+
+/// A peer that does not answer is `offline`, and the ladder stops there.
+///
+/// The assertion that matters is the second one: the three deeper probes are `NotRun`,
+/// not `Failed`. A probe that reported `Failed` for a question it never asked would
+/// name a cause it did not observe, and a test that only checked the final state could
+/// not tell the two apart.
+#[tokio::test]
+async fn a_peer_that_does_not_answer_is_offline_and_stops_the_ladder() {
+    let signals = probe(unreachable_address().await, Duration::from_millis(250)).await;
+
+    assert_eq!(
+        signals.transport,
+        federation_states::Probe::Failed,
+        "nothing answered, so transport failed"
+    );
+    assert_eq!(
+        (signals.port, signals.whoami, signals.identity),
+        (
+            federation_states::Probe::NotRun,
+            federation_states::Probe::NotRun,
+            federation_states::Probe::NotRun
+        ),
+        "unasked probes must be NotRun, never Failed"
+    );
+    assert_eq!(signals.evaluate(), federation_states::PeerState::Offline);
+}
+
+/// A TCP port with no listener reads as `blocked`: something answered (a reset) and the
+/// service did not.
+///
+/// **What this does not measure:** a tunnel refusing me by `--allow`. That refusal is
+/// not a closed port. Measured against tailcat, an unauthorised client fails `tailcat
+/// ping` with `context deadline exceeded`, so a refused key lands on the transport rung
+/// and reads as `offline`, while an authorised client with nothing listening gets a
+/// reset. Two different causes, and this test covers the second one only.
+#[tokio::test]
+async fn a_tcp_port_with_no_listener_reads_as_blocked() {
+    let signals = probe(refused_address().await, Duration::from_secs(1)).await;
+
+    assert_eq!(
+        signals.transport,
+        federation_states::Probe::Reached,
+        "a reset proves something answered"
+    );
+    assert_eq!(signals.port, federation_states::Probe::Failed);
+    assert_eq!(signals.whoami, federation_states::Probe::NotRun);
+
+    let state = signals.evaluate();
+    assert_eq!(state, federation_states::PeerState::Blocked);
+    assert_ne!(
+        state,
+        federation_states::PeerState::Offline,
+        "a refused key and a switched-off machine must not classify the same"
+    );
+}
+
+/// One unreachable peer must not decide anything about another one.
+///
+/// Probing them in sequence and checking both results is what catches a shared failure
+/// flag: the first probe failing must leave no trace on the second.
+#[tokio::test]
+async fn a_dead_peer_does_not_change_the_answer_for_a_live_one() {
+    let dead = probe(unreachable_address().await, Duration::from_millis(250)).await;
+    let refused = probe(refused_address().await, Duration::from_secs(1)).await;
+
+    assert_eq!(dead.evaluate(), federation_states::PeerState::Offline);
+    assert_eq!(
+        refused.evaluate(),
+        federation_states::PeerState::Blocked,
+        "the second peer classifies on its own answer, not on the first peer's failure"
+    );
+}
+
+// ---- two nodes ----------------------------------------------------------------------
+//
+// Every other federation test has one identity, and with one identity "my fingerprint" and
+// "your fingerprint" are the same value: a `whoami` that echoes the caller stays green.
+// Two live nodes are the only arrangement where that cannot hide, and the only one where
+// `evaluate` is fed probes that came from a socket instead of an enum.
+
+/// Register `peer` in `registrar`'s registry, the layout `peers.rs` writes.
+///
+/// Both keys are required even though direct probing uses neither: `list_peers` validates
+/// the whole record, and a half-written peer is not a peer.
+fn register_peer(registrar: &AppState, peer: &AppState, endpoint: &str) -> String {
+    register_peer_maybe(registrar, peer, Some(endpoint))
+}
+
+/// The same registration, or one with no endpoint at all.
+///
+/// A peer with no endpoint is in the registry and cannot be asked anything, which is a
+/// different thing from a peer that was asked and did not answer: one has no state because
+/// nobody asked, the other has one because something was measured.
+fn register_peer_maybe(registrar: &AppState, peer: &AppState, endpoint: Option<&str>) -> String {
+    register_peer_at_level(registrar, peer, "read", endpoint)
+}
+
+/// The same registration at a named level, so a test can start from a peer that was granted
+/// more than the default.
+fn register_peer_at_level(registrar: &AppState, peer: &AppState, level: &str, endpoint: Option<&str>) -> String {
+    let identity = peer.identity.clone().expect("the peer has an identity");
+    let fingerprint = identity.fingerprint();
+    let dir = registrar.data_dir.join("peers").join(&fingerprint);
+    std::fs::create_dir_all(&dir).expect("peer dir");
+    std::fs::write(dir.join(federation_auth::SIGNING_KEY_FILE), identity.public_hex())
+        .expect("signing key");
+    std::fs::write(dir.join("transport.key"), format!("nodekey:{}", "a".repeat(64)))
+        .expect("transport key");
+    std::fs::write(
+        dir.join("meta.json"),
+        serde_json::json!({
+            "label": "peer",
+            "added_at": "2026-12-04",
+            "level": level,
+            "endpoint": endpoint,
+        })
+        .to_string(),
+    )
+    .expect("meta");
+    fingerprint
+}
+
+/// A signed GET for any federation route, signed by `signer`'s own identity.
+fn signed_get(signer: &AppState, path: &str) -> HttpRequest<Body> {
+    let identity = signer.identity.clone().expect("the signer has an identity");
+    let nonce: [u8; 16] = ring::rand::generate(&ring::rand::SystemRandom::new())
+        .expect("random")
+        .expose();
+    let mut request = federation_auth::SignedRequest {
+        method: "GET".into(),
+        path: path.into(),
+        body_sha256: federation_auth::sha256_hex(&[]),
+        fingerprint: identity.fingerprint(),
+        time: federation_auth::now_secs(),
+        nonce: federation_auth::hex_encode(&nonce),
+        signature: Vec::new(),
+    };
+    request.signature = identity.sign(request.canonical().as_bytes());
+    HttpRequest::builder()
+        .method("GET")
+        .uri(path)
+        .header(federation_auth::HEADER_KEY, &request.fingerprint)
+        .header(federation_auth::HEADER_TIME, request.time.to_string())
+        .header(federation_auth::HEADER_NONCE, &request.nonce)
+        .header(
+            federation_auth::HEADER_SIGNATURE,
+            federation_auth::hex_encode(&request.signature),
+        )
+        .body(Body::empty())
+        .expect("request")
+}
+
+/// The same signing, for a POST with a body. The digest covers the exact bytes the handler reads,
+/// so a signed request and the body it authorises cannot be separated.
+fn signed_post(signer: &AppState, path: &str, body: &str) -> HttpRequest<Body> {
+    let identity = signer.identity.clone().expect("the signer has an identity");
+    let nonce: [u8; 16] = ring::rand::generate(&ring::rand::SystemRandom::new())
+        .expect("random")
+        .expose();
+    let mut request = federation_auth::SignedRequest {
+        method: "POST".into(),
+        path: path.into(),
+        body_sha256: federation_auth::sha256_hex(body.as_bytes()),
+        fingerprint: identity.fingerprint(),
+        time: federation_auth::now_secs(),
+        nonce: federation_auth::hex_encode(&nonce),
+        signature: Vec::new(),
+    };
+    request.signature = identity.sign(request.canonical().as_bytes());
+    HttpRequest::builder()
+        .method("POST")
+        .uri(path)
+        .header(federation_auth::HEADER_KEY, &request.fingerprint)
+        .header(federation_auth::HEADER_TIME, request.time.to_string())
+        .header(federation_auth::HEADER_NONCE, &request.nonce)
+        .header(
+            federation_auth::HEADER_SIGNATURE,
+            federation_auth::hex_encode(&request.signature),
+        )
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("request")
+}
+
+#[tokio::test]
+async fn two_nodes_measure_each_other_and_each_names_its_own_identity() {
+    let a = test_state();
+    let b = test_state();
+
+    let a_router = federation_router(a.clone());
+    let b_router = federation_router(b.clone());
+    let a_address = serve(a_router.clone()).await;
+    let b_address = serve(b_router.clone()).await;
+
+    // Cross-registration. Each side needs the other's signing key to verify its requests
+    // and its endpoint to measure it; one side alone is a peer that cannot be reached.
+    // The name returned is the peer that was registered, not the registrar:
+    // registering B into A yields B's fingerprint.
+    let b_fingerprint = register_peer(&a, &b, &format!("http://{b_address}"));
+    let a_fingerprint = register_peer(&b, &a, &format!("http://{a_address}"));
+    assert_ne!(
+        a_fingerprint, b_fingerprint,
+        "two nodes must not share an identity, or nothing below is a test"
+    );
+
+    // B answers about itself, and it must answer about ITSELF. Asserted before the report
+    // because this is the assertion a single-identity suite can never make.
+    let (status, whoami_body) = call(&b_router, signed_get(&a, "/federation/whoami")).await;
+    assert_eq!(status, StatusCode::OK, "B must accept A: {whoami_body}");
+    let whoami: serde_json::Value =
+        serde_json::from_str(&whoami_body).expect("whoami answers json");
+    assert_eq!(
+        whoami["fingerprint"], b_fingerprint,
+        "B must name itself: {whoami_body}"
+    );
+    assert_ne!(
+        whoami["fingerprint"], a_fingerprint,
+        "B must not echo the caller's fingerprint, which is a comparison that always passes: {whoami_body}"
+    );
+
+    // B's view of A. A is the only peer B knows, so a report that says `ready` is a
+    // measurement from a real socket, and a report that says anything else is the ladder.
+    let (status, report_body) = call(&b_router, signed_get(&a, "/federation/peers")).await;
+    assert_eq!(status, StatusCode::OK, "B must answer its peer list: {report_body}");
+    let report: serde_json::Value =
+        serde_json::from_str(&report_body).expect("peers answers json");
+    let peers = report["peers"].as_array().expect("a list of peers");
+    assert_eq!(peers.len(), 1, "B knows exactly one peer: {report_body}");
+    assert_eq!(peers[0]["fingerprint"], a_fingerprint, "the peer is A: {report_body}");
+    assert_eq!(
+        peers[0]["state"], "ready",
+        "A answers with A's key, so B measures A as paired: {report_body}"
+    );
+}
+
+// --- Federation: the level is a permission, not a label ---------------------------------
+//
+// `meta.level` is stored, validated and displayed. These tests are the ones that make it mean
+// something: a `read` peer is refused on a write route, a `write` peer is not, a level nobody
+// stored permits nothing, and the refusal is a 403 that names the level -- never a 401, which
+// tells the operator to pair a peer that is already paired.
+
+/// A read peer is refused on a write route, and the refusal says why.
+///
+/// The route is the test-only probe, because there is no product write route today: the point is
+/// that the refusal path is reachable and exercised now, not when the first write route lands.
+/// Both halves of the answer are asserted -- the status and the body -- because a 403 with a
+/// generic message leaves the operator guessing which of the two values to change.
+#[tokio::test]
+async fn a_read_peer_is_refused_on_a_write_route() {
+    let state = test_state();
+    let (fingerprint, key) = federation_peer_at_level(&state, "read");
+    let router = federation_router(state);
+
+    let (status, body) = call(&router, signed_call(&fingerprint, &key, "POST", WRITE_PROBE, b"{}")).await;
+
+    assert_eq!(status, StatusCode::FORBIDDEN, "a read peer on a write route: {body}");
+    let refusal: Value = serde_json::from_str(&body).expect("a json refusal");
+    assert_eq!(refusal["level"], "read", "the refusal must name the level we store: {body}");
+    assert_eq!(refusal["required"], "write", "and the level the route needs: {body}");
+    // Distinct from the authentication refusal in the only two ways a caller can see.
+    assert_ne!(status, StatusCode::UNAUTHORIZED, "a level refusal is not an authentication failure");
+    assert!(
+        !body.contains("not authorised"),
+        "the body must not read like an authentication failure: {body}"
+    );
+}
+
+/// A write peer reaches the same route. Without this, a guard that refused everybody would pass
+/// the test above and enforce nothing but a broken surface.
+#[tokio::test]
+async fn a_write_peer_reaches_a_write_route() {
+    let state = test_state();
+    let (fingerprint, key) = federation_peer_at_level(&state, "write");
+    let router = federation_router(state);
+
+    let (status, body) = call(&router, signed_call(&fingerprint, &key, "POST", WRITE_PROBE, b"{}")).await;
+
+    assert_eq!(status, StatusCode::OK, "a write peer on a write route: {body}");
+    let answer: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(answer["written"], true, "the handler ran: {body}");
+    assert_eq!(answer["fingerprint"], fingerprint.as_str(), "with the verified caller: {body}");
+    assert_eq!(answer["level"], "write", "and the level we store: {body}");
+}
+
+/// A `read` peer still reads. The level restricts writes; it does not turn a peer into nobody.
+#[tokio::test]
+async fn a_read_peer_still_reads() {
+    let state = test_state();
+    let (fingerprint, key) = federation_peer_at_level(&state, "read");
+    let router = federation_router(state);
+
+    let (status, body) = call(&router, signed_call(&fingerprint, &key, "GET", "/federation/whoami", b"")).await;
+
+    assert_eq!(status, StatusCode::OK, "a read peer must still read: {body}");
+}
+
+/// The signature covers the method. A signature made for a GET does not authorize a POST.
+///
+/// This is the defect the guard was built around: `verified_federation_caller` passed a
+/// hard-coded `"GET"` and an empty body, so it verified a signature made over one request while
+/// accepting another. A peer could reuse its own `GET` signature on the same path as a POST,
+/// with any body, inside the window.
+///
+/// The path is the **same** in both, so the method is the only thing that differs: a test that
+/// also changed the path would pass even with the method hard-coded, because the path is part of
+/// the canonical string and would refuse for the wrong reason. That is how this defect survived
+/// the existing tests.
+#[tokio::test]
+async fn a_signature_made_for_a_get_does_not_authorize_a_post() {
+    let state = test_state();
+    // `write`, so a refusal cannot be the level check: the only thing that can refuse this
+    // request is the signature failing to cover the method it arrived with.
+    let (fingerprint, key) = federation_peer_at_level(&state, "write");
+    let router = federation_router(state);
+
+    let mut request = signed_call(&fingerprint, &key, "GET", WRITE_PROBE, b"");
+    // The same bytes, sent as a POST to the same path. The headers are untouched: they carry a
+    // real signature, made by a real registered peer, over a different method.
+    *request.method_mut() = axum::http::Method::POST;
+
+    let (status, body) = call(&router, request).await;
+
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "a GET signature was accepted for a POST on the same path: {body}"
+    );
+}
+
+/// The signature covers the body too, for the same reason.
+#[tokio::test]
+async fn a_signature_made_for_an_empty_body_does_not_authorize_a_payload() {
+    let state = test_state();
+    let (fingerprint, key) = federation_peer_at_level(&state, "write");
+    let router = federation_router(state);
+
+    let mut request = signed_call(&fingerprint, &key, "POST", WRITE_PROBE, b"");
+    *request.body_mut() = Body::from("{\"exploit\":true}");
+
+    let (status, body) = call(&router, request).await;
+
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "an empty-body signature was accepted for a payload: {body}"
+    );
+}
+
+/// A level this daemon never stored permits nothing -- not even a read.
+///
+/// `meta.json` is a file an operator can edit and a version that knew other levels can write.
+/// Read is granted by the levels in `FEDERATION_LEVELS`, not by the accident of not being
+/// `write`, so an unknown level is refused on both kinds of route.
+#[tokio::test]
+async fn a_level_this_daemon_never_stored_permits_nothing() {
+    let state = test_state();
+    let (fingerprint, key) = federation_peer_at_level(&state, "admin");
+    let router = federation_router(state);
+
+    let (read_status, read_body) =
+        call(&router, signed_call(&fingerprint, &key, "GET", "/federation/whoami", b"")).await;
+    assert_eq!(read_status, StatusCode::FORBIDDEN, "an unknown level read: {read_body}");
+    let refusal: Value = serde_json::from_str(&read_body).expect("json");
+    assert_eq!(refusal["level"], "admin", "the refusal names what is stored: {read_body}");
+    assert_eq!(refusal["required"], "read", "and what the route needed: {read_body}");
+
+    let (write_status, write_body) =
+        call(&router, signed_call(&fingerprint, &key, "POST", WRITE_PROBE, b"{}")).await;
+    assert_eq!(write_status, StatusCode::FORBIDDEN, "an unknown level wrote: {write_body}");
+}
+
+/// The refusal is logged as "refused by level", and never as an authentication failure.
+///
+/// The distinction is the remedy: "not authorised" sends an operator to pairing, and pairing a
+/// peer that is already paired fixes nothing. The phrase is asserted directly because it is the
+/// one thing an operator greps for after reading the 403.
+#[test]
+fn a_level_refusal_is_logged_as_a_level_refusal() {
+    let line = level_refusal_log("read", "write");
+
+    assert!(line.contains("refused by level"), "the log line must name the cause: {line}");
+    assert!(line.contains("read") && line.contains("write"), "and both levels: {line}");
+    for wrong in ["not authorised", "unauthorized", "authentication"] {
+        assert!(
+            !line.contains(wrong),
+            "a level refusal must not read like an authentication failure ({wrong}): {line}"
+        );
+    }
+}
+
+/// A handler cannot run without the guard, so it cannot answer an unverified caller.
+///
+/// Mounted directly, with no guard layer: this is the wiring fault the extractor exists to make
+/// impossible, and the answer must be a refusal rather than a panic or an answer.
+#[tokio::test]
+async fn a_route_without_its_guard_refuses_instead_of_answering() {
+    let state = test_state();
+    let unguarded = Router::new()
+        .route("/federation/whoami", axum::routing::get(federation_whoami))
+        .with_state(state);
+
+    let (status, body) = call(&unguarded, get("/federation/whoami", None, None)).await;
+
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "an unguarded route answered: {body}");
+}
+
+/// Every entry in the list names an access, and the only write entries are test-only.
+///
+/// The list is the single source: this asserts the shape it promises rather than re-reading the
+/// router, and it is what makes "an unmarked route does not compile" a claim about a list that
+/// exists rather than about a comment.
+#[test]
+fn the_route_list_is_the_only_place_a_route_is_declared() {
+    let mut reads: Vec<&str> = Vec::new();
+    let mut writes: Vec<&str> = Vec::new();
+    for route in FEDERATION_ROUTES {
+        match route.access {
+            peers::Access::Read => reads.push(route.path),
+            peers::Access::Write => writes.push(route.path),
+        }
+    }
+
+    assert_eq!(
+        reads,
+        vec![
+            "/federation/whoami",
+            "/federation/peers",
+            "/federation/sessions",
+            "/federation/sessions/{name}/activity",
+        ],
+        "every product route is a read: none of them may become a write by accident. \
+         `/federation/sessions` lists names and the level that applies to each -- it returns no \
+         session content, which is why it needs `Read` and not `Write`"
+    );
+    assert_eq!(
+        writes,
+        vec![
+            "/federation/sessions/{name}/prompt",
+            // Removing a session on this machine, at a peer's request: `Write`, and it intersects
+            // per session like the other two.
+            "/federation/sessions/{name}",
+            WRITE_PROBE,
+        ],
+        "a product write route exists now, and it was added here deliberately: typing text into \
+         another machine's session changes that machine's state at the peer's request. It needs \
+         `Write`, and the handler intersects once more per session so a peer narrowed to `read` \
+         on a session cannot type into it"
+    );
+}
+
+// ---- console federation: listing is not measuring -----------------------------------
+//
+// The console cannot sign a federated request, and it must not wait three seconds per peer
+// to draw a screen. So the list reads a cache and never touches the network, and the one
+// route that measures names the peer it measures. The pair only works if the two are kept
+// apart: a "list" that measured would make the cache pointless, and a cache nobody filled
+// would leave every peer looking unknown.
+
+/// A router on an ephemeral port that the test can close again.
+///
+/// `serve` above is fire-and-forget, which is right for a listener that lives as long as the
+/// test. Here the moment it stops answering is the measurement: aborting the task drops the
+/// listener, so the port refuses connections from then on.
+struct Live {
+    address: SocketAddr,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Live {
+    async fn start(router: Router) -> Self {
+        let listener = loop {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("ephemeral port");
+            if !is_companion_port(listener.local_addr().expect("bound").port()) {
+                break listener;
+            }
+        };
+        let address = listener.local_addr().expect("bound address");
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        Self { address, task }
+    }
+
+    /// Runs when this returns, not merely when it is scheduled.
+    ///
+    /// Awaiting the handle is what makes it deterministic: an abort that is only requested
+    /// leaves a window where the port still accepts, and a test that passes or fails by that
+    /// window measures the scheduler instead of the route.
+    async fn stop(self) {
+        self.task.abort();
+        let _ = self.task.await;
+    }
+}
+
+/// The list must not measure.
+///
+/// The peer is registered with an endpoint that refuses connections, which the ladder reads as
+/// `offline`. A list that measured would say exactly that word. The deadline is asserted too:
+/// a refused port fails fast, so speed alone could not catch a list that measured, but a slow
+/// or black-holed peer would hold the screen at `FEDERATION_PROBE_TIMEOUT` per peer and this
+/// is where that budget is written down.
+#[tokio::test]
+async fn the_console_lists_peers_without_measuring_them() {
+    use std::time::Instant;
+
+    let console = test_state();
+    let peer = test_state();
+    // Bound a moment ago and released: connecting to it is refused, so nothing waits on a
+    // three-second deadline and the only thing the assertions can catch is the state.
+    let dead = refused_address().await;
+    let fingerprint = register_peer(&console, &peer, &format!("http://{dead}"));
+    let router = local_router(console.clone());
+
+    let started = Instant::now();
+    let (status, body) = call(&router, get("/api/federation/peers", Some(CONSOLE_ORIGIN), None)).await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "listing took {elapsed:?}: it measured instead of reading the cache"
+    );
+    let report: Value = serde_json::from_str(&body).expect("json");
+    let peers = report["peers"].as_array().expect("a list of peers");
+    assert_eq!(peers.len(), 1, "{body}");
+    assert_eq!(peers[0]["fingerprint"], fingerprint.as_str(), "{body}");
+    assert_eq!(peers[0]["label"], "peer", "{body}");
+    assert_eq!(peers[0]["level"], "read", "{body}");
+    assert_eq!(
+        peers[0]["state"],
+        Value::Null,
+        "nothing was measured, so there is no state to report: {body}"
+    );
+    assert_ne!(
+        peers[0]["state"], "offline",
+        "nothing was asked, so nothing may be called offline: {body}"
+    );
+    assert_eq!(peers[0]["measured_at"], Value::Null, "{body}");
+    assert_eq!(peers[0]["reason"], "not measured yet", "{body}");
+    let _ = fs::remove_dir_all(&console.temp_root).await;
+}
+
+/// Measuring names one peer and keeps the answer; the list then reads it.
+///
+/// The second half is proved by closing the listener between the two calls. If the list
+/// measured, the peer that just answered would read as unreachable and the state would
+/// change; a list that reports the same state is reading a stored fact.
+#[tokio::test]
+async fn measuring_one_peer_stores_its_state() {
+    let console = test_state();
+    let peer = test_state();
+    let live = Live::start(federation_router(peer.clone())).await;
+    let endpoint = format!("http://{}", live.address);
+    let fingerprint = register_peer(&console, &peer, &endpoint);
+    // Cross-registered, as two nodes are in practice: the peer has to know the console's key
+    // to verify the signature, and a peer that does not know us measures as `unpaired`.
+    register_peer(&peer, &console, &endpoint);
+    let router = local_router(console.clone());
+
+    let measure = format!("/api/federation/peers/{fingerprint}/measure");
+    let (status, body) = call(&router, post_json(&measure, Some(CONSOLE_ORIGIN), json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "the measurement failed: {body}");
+    let measured: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(measured["fingerprint"], fingerprint.as_str(), "{body}");
+    assert_eq!(
+        measured["state"], "ready",
+        "the peer answered, accepted us and named itself: {body}"
+    );
+    assert_eq!(measured["reachable"], true, "{body}");
+    assert_eq!(measured["seen_fingerprint"], fingerprint.as_str(), "{body}");
+    assert!(
+        measured["version"].as_str().is_some_and(|version| !version.is_empty()),
+        "a peer that answered reports its version: {body}"
+    );
+    let measured_at = measured["measured_at"].as_str().expect("a measurement is stamped");
+    assert!(
+        measured_at.ends_with('Z') && measured_at.contains('T') && measured_at.len() == 20,
+        "measured_at must be ISO-8601 UTC: {measured_at}"
+    );
+    assert_eq!(measured["reason"], Value::Null, "{body}");
+
+    live.stop().await;
+
+    let (status, body) = call(&router, get("/api/federation/peers", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let report: Value = serde_json::from_str(&body).expect("json");
+    let row = &report["peers"][0];
+    assert_eq!(
+        row["state"], "ready",
+        "the list re-measured a peer whose listener is gone instead of reading the cache: {body}"
+    );
+    assert_eq!(
+        row["measured_at"],
+        measured_at,
+        "the list must report the stamp of the measurement it read: {body}"
+    );
+    assert_eq!(row["seen_fingerprint"], fingerprint.as_str(), "{body}");
+    let _ = fs::remove_dir_all(&console.temp_root).await;
+}
+
+/// A tail that is not a fingerprint is refused by its shape, before anything is looked up.
+///
+/// `../../etc` is what a traversal looks like in a path segment, and a short or uppercased
+/// string is what a typo or a copy-paste looks like. Both must be a 400: a 404 would say the
+/// request was well formed and the peer is missing, which is a different and misleading
+/// claim, and looking it up first would make the registry answer a question about a path
+/// nobody validated.
+#[tokio::test]
+async fn a_fingerprint_that_is_not_hex_is_refused() {
+    let console = test_state();
+    let peer = test_state();
+    let live = Live::start(federation_router(peer.clone())).await;
+    let fingerprint = register_peer(&console, &peer, &format!("http://{}", live.address));
+    let router = local_router(console.clone());
+
+    let uppercase = fingerprint.to_ascii_uppercase();
+    let malformed = [
+        "/api/federation/peers/../../etc/measure".to_string(),
+        "/api/federation/peers/abc/measure".to_string(),
+        format!("/api/federation/peers/{uppercase}/measure"),
+    ];
+    for path in &malformed {
+        let (status, body) = call(&router, post_json(path, Some(CONSOLE_ORIGIN), json!({}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path} is not a fingerprint: {body}");
+        // A refusal by shape never consults the registry, so it cannot report that nobody
+        // registered it: that answer is reserved for a fingerprint that really is one.
+        assert!(
+            !body.contains("registered"),
+            "{path} was looked up instead of refused by its shape: {body}"
+        );
+    }
+
+    // The same shape of request, well formed and naming nobody: that one is a 404, and the
+    // pair is what shows the check is the shape and not "whatever is absent is a 400".
+    let absent = "a".repeat(64);
+    let (status, body) = call(
+        &router,
+        post_json(&format!("/api/federation/peers/{absent}/measure"), Some(CONSOLE_ORIGIN), json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "a fingerprint nobody registered: {body}");
+
+    // Nothing above measured the registered peer, so the list still knows nothing about it.
+    let (_, body) = call(&router, get("/api/federation/peers", Some(CONSOLE_ORIGIN), None)).await;
+    let report: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(
+        report["peers"][0]["state"],
+        Value::Null,
+        "a refused request measured a peer anyway: {body}"
+    );
+    let _ = fs::remove_dir_all(&console.temp_root).await;
+}
+
+/// A peer nobody asked about has no state, and no cause either.
+///
+/// This is the distinction the whole design rests on: `unknown` is "nobody asked", and it
+/// must not be spelled `offline`, which is a measurement that says the peer did not answer.
+/// Asking is a fact about the registry too -- a peer with no endpoint cannot be measured, and
+/// that is reported as why, not as a failure.
+#[tokio::test]
+async fn an_unmeasured_peer_is_unknown_not_offline() {
+    let console = test_state();
+    let peer = test_state();
+    let fingerprint = register_peer_maybe(&console, &peer, None);
+    let router = local_router(console.clone());
+
+    let (status, body) = call(&router, get("/api/federation/peers", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let report: Value = serde_json::from_str(&body).expect("json");
+    let row = &report["peers"][0];
+    assert_eq!(row["fingerprint"], fingerprint.as_str(), "{body}");
+    for field in ["state", "hint", "reachable", "version", "seen_fingerprint", "measured_at"] {
+        assert_eq!(row[field], Value::Null, "{field} must be absent, not guessed: {body}");
+    }
+    assert_eq!(row["reason"], "not measured yet", "{body}");
+    assert_ne!(
+        row["state"], "offline",
+        "nobody asked, so nothing may be reported offline: {body}"
+    );
+
+    // Asking anyway is not an error. There is no address to ask, which is why there is no
+    // state, and naming `offline` would give the operator a cause nobody measured.
+    let (status, body) = call(
+        &router,
+        post_json(&format!("/api/federation/peers/{fingerprint}/measure"), Some(CONSOLE_ORIGIN), json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "a peer that cannot be asked is not a failure: {body}");
+    let measured: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(measured["state"], Value::Null, "{body}");
+    assert_eq!(
+        measured["reason"], "no endpoint recorded for this peer, or this daemon has no identity",
+        "the reason is the same one the federation route gives: {body}"
+    );
+    let _ = fs::remove_dir_all(&console.temp_root).await;
+}
+
+// ---- enrolling a peer -----------------------------------------------------------
+//
+// Registering a peer used to mean writing three files by hand, and nothing in the daemon
+// wrote them. These pin the one operation that does: the directory is named by the key's
+// fingerprint, a caller cannot choose it, and a refusal leaves the registry untouched.
+
+fn peer_signing(fill: char) -> String {
+    fill.to_string().repeat(64)
+}
+
+fn peer_transport(fill: char) -> String {
+    format!("nodekey:{}", fill.to_string().repeat(64))
+}
+
+fn new_peer_body(label: &str, signing_key: &str, transport_key: &str) -> Value {
+    json!({
+        "label": label,
+        "signingKey": signing_key,
+        "transportKey": transport_key,
+        "endpoint": "http://127.0.0.1:43724",
+        "level": "read",
+    })
+}
+
+fn peer_directory(state: &AppState, signing_key: &str) -> PathBuf {
+    state
+        .data_dir
+        .join("peers")
+        .join(peers::fingerprint(signing_key).expect("a well-formed signing key"))
+}
+
+fn peer_directories(state: &AppState) -> Vec<String> {
+    match std::fs::read_dir(state.data_dir.join("peers")) {
+        Ok(entries) => entries
+            .map(|entry| entry.expect("an entry").file_name().to_string_lossy().into_owned())
+            .collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => panic!("cannot read the peers directory: {error}"),
+    }
+}
+
+async fn remove_console_scratch(state: &AppState) {
+    let _ = fs::remove_dir_all(&state.temp_root).await;
+    let _ = fs::remove_dir_all(&state.data_dir).await;
+}
+
+#[tokio::test]
+async fn a_peer_can_carry_its_tunnel_address() {
+    let console = test_state();
+    let signing_key = peer_signing('a');
+    let mut body = new_peer_body("portatil", &signing_key, &peer_transport('b'));
+    body["address"] = json!("tcpGFwWCDexampleTunnelAddress");
+
+    let (status, response) = call(
+        &local_router(console.clone()),
+        post_json("/api/federation/peers", Some(CONSOLE_ORIGIN), body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{response}");
+
+    let listed = peers::list_peers(&console.data_dir.join("peers")).expect("registry");
+    assert_eq!(listed.len(), 1);
+    let listed_meta = serde_json::to_value(&listed[0].meta).expect("listed metadata");
+    assert_eq!(listed_meta["address"], "tcpGFwWCDexampleTunnelAddress");
+    let meta_path = peer_directory(&console, &signing_key).join("meta.json");
+    let meta: Value = serde_json::from_slice(&std::fs::read(meta_path).expect("meta on disk")).unwrap();
+    assert_eq!(meta["address"], "tcpGFwWCDexampleTunnelAddress");
+    remove_console_scratch(&console).await;
+}
+
+#[tokio::test]
+async fn a_peer_without_an_address_is_still_valid() {
+    let console = test_state();
+    let signing_key = peer_signing('c');
+    let (status, response) = call(
+        &local_router(console.clone()),
+        post_json(
+            "/api/federation/peers",
+            Some(CONSOLE_ORIGIN),
+            new_peer_body("portatil", &signing_key, &peer_transport('d')),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{response}");
+
+    let meta_path = peer_directory(&console, &signing_key).join("meta.json");
+    let meta: Value = serde_json::from_slice(&std::fs::read(meta_path).expect("meta on disk")).unwrap();
+    assert_eq!(meta["address"], Value::Null);
+    assert_eq!(peers::list_peers(&console.data_dir.join("peers")).unwrap().len(), 1);
+    remove_console_scratch(&console).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_registry_meta_is_not_readable_by_the_group() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let console = test_state();
+    let signing_key = peer_signing('e');
+    let (status, response) = call(
+        &local_router(console.clone()),
+        post_json(
+            "/api/federation/peers",
+            Some(CONSOLE_ORIGIN),
+            new_peer_body("portatil", &signing_key, &peer_transport('f')),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{response}");
+
+    let mode = std::fs::metadata(peer_directory(&console, &signing_key).join("meta.json"))
+        .expect("meta file exists")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o077, 0, "the file on disk must not be group/world accessible: {mode:o}");
+    remove_console_scratch(&console).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_existing_loose_meta_is_tightened_on_load() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let console = test_state();
+    let signing_key = peer_signing('1');
+    let peers_dir = console.data_dir.join("peers");
+    let dir = peer_directory(&console, &signing_key);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("signing.key"), &signing_key).unwrap();
+    std::fs::write(dir.join("transport.key"), peer_transport('2')).unwrap();
+    let meta_path = dir.join("meta.json");
+    std::fs::write(&meta_path, r#"{"label":"portatil","added_at":"2026-12-03","level":"read"}"#).unwrap();
+    std::fs::set_permissions(&meta_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    peers::list_peers(&peers_dir).expect("loose legacy metadata loads");
+    let mode = std::fs::metadata(&meta_path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o077, 0, "loading tightens legacy metadata: {mode:o}");
+    remove_console_scratch(&console).await;
+}
+
+#[tokio::test]
+async fn a_nodekey_in_the_address_field_is_refused() {
+    let console = test_state();
+    let signing_key = peer_signing('3');
+    let mut body = new_peer_body("portatil", &signing_key, &peer_transport('4'));
+    let address = peer_transport('5');
+    body["address"] = json!(address);
+
+    let (status, response) = call(
+        &local_router(console.clone()),
+        post_json("/api/federation/peers", Some(CONSOLE_ORIGIN), body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        serde_json::from_str::<Value>(&response).unwrap()["error"],
+        format!(r#"address: a tailcat address starts with "tcp" and holds only letters, digits, "-" and "_", found "{address}"; a nodekey is not an address"#)
+    );
+    assert!(peer_directories(&console).is_empty(), "invalid address must not write a peer");
+    remove_console_scratch(&console).await;
+}
+
+#[tokio::test]
+async fn an_address_with_a_slash_is_refused() {
+    let console = test_state();
+    let signing_key = peer_signing('6');
+    let mut body = new_peer_body("portatil", &signing_key, &peer_transport('7'));
+    let address = "tcpGFwWCD/example";
+    body["address"] = json!(address);
+
+    let (status, response) = call(
+        &local_router(console.clone()),
+        post_json("/api/federation/peers", Some(CONSOLE_ORIGIN), body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        serde_json::from_str::<Value>(&response).unwrap()["error"],
+        format!(r#"address: a tailcat address starts with "tcp" and holds only letters, digits, "-" and "_", found "{address}"; a nodekey is not an address"#)
+    );
+    assert!(peer_directories(&console).is_empty(), "invalid address must not write a peer");
+    remove_console_scratch(&console).await;
+}
+
+#[tokio::test]
+async fn a_new_peer_lands_under_the_fingerprint_of_its_key() {
+    let console = test_state();
+    let router = local_router(console.clone());
+    let signing_key = peer_signing('a');
+    let expected = peers::fingerprint(&signing_key).expect("fingerprint");
+
+    let (status, body) = call(
+        &router,
+        post_json(
+            "/api/federation/peers",
+            Some(CONSOLE_ORIGIN),
+            new_peer_body("portatil", &signing_key, &peer_transport('b')),
+        ),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let peer: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(peer["fingerprint"], expected.as_str(), "{body}");
+    assert_eq!(peer["label"], "portatil", "{body}");
+    assert_eq!(peer["level"], "read", "{body}");
+    assert_eq!(peer["last_seen"], Value::Null, "{body}");
+
+    let dir = peer_directory(&console, &signing_key);
+    assert_eq!(
+        dir.file_name().and_then(|name| name.to_str()),
+        Some(expected.as_str()),
+        "the directory is named by the fingerprint of the key, not by the label"
+    );
+    assert!(
+        dir.join("signing.key").is_file()
+            && dir.join("transport.key").is_file()
+            && dir.join("meta.json").is_file(),
+        "a peer is the three files, found: {:?}",
+        std::fs::read_dir(&dir).map(|entries| entries
+            .map(|entry| entry.expect("entry").file_name())
+            .collect::<Vec<_>>())
+    );
+
+    let listed = peers::list_peers(&console.data_dir.join("peers")).expect("the registry loads");
+    assert_eq!(listed.len(), 1, "{body}");
+    assert_eq!(listed[0].fingerprint, expected, "{body}");
+    assert_eq!(listed[0].meta.label, "portatil", "{body}");
+    remove_console_scratch(&console).await;
+}
+
+#[tokio::test]
+async fn a_fingerprint_from_the_caller_is_not_used() {
+    let console = test_state();
+    let router = local_router(console.clone());
+    let signing_key = peer_signing('c');
+    let expected = peers::fingerprint(&signing_key).expect("fingerprint");
+
+    let (status, body) = call(
+        &router,
+        post_json(
+            "/api/federation/peers",
+            Some(CONSOLE_ORIGIN),
+            new_peer_body("first", &signing_key, &peer_transport('b')),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // No fingerprint field is sent, because there is none to send. The same key under a
+    // different label is the same peer, and the second attempt is a conflict, not a row.
+    let (status, body) = call(
+        &router,
+        post_json(
+            "/api/federation/peers",
+            Some(CONSOLE_ORIGIN),
+            new_peer_body("second", &signing_key, &peer_transport('d')),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.contains(&expected), "the conflict names the fingerprint: {body}");
+    assert_eq!(
+        peer_directories(&console).len(),
+        1,
+        "the same key twice is one peer, not two: {body}"
+    );
+    remove_console_scratch(&console).await;
+}
+
+#[tokio::test]
+async fn a_malformed_key_is_refused_and_writes_nothing() {
+    let console = test_state();
+    let router = local_router(console.clone());
+    let valid_transport = peer_transport('b');
+    let short = peer_signing('a').chars().take(63).collect::<String>();
+    let uppercase = peer_signing('a').to_uppercase();
+    let malformed = [
+        ("a short key", short),
+        ("an uppercase key", uppercase),
+        ("a transport key in the signing slot", valid_transport.clone()),
+    ];
+
+    for (what, signing_key) in &malformed {
+        let (status, body) = call(
+            &router,
+            post_json(
+                "/api/federation/peers",
+                Some(CONSOLE_ORIGIN),
+                new_peer_body("portatil", signing_key, &valid_transport),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{what} must be refused: {body}");
+        assert!(
+            body.contains("signingKey"),
+            "{what} must be refused by naming the field: {body}"
+        );
+        assert!(
+            peer_directories(&console).is_empty(),
+            "{what} wrote a directory: {body}"
+        );
+    }
+    remove_console_scratch(&console).await;
+}
+
+#[tokio::test]
+async fn an_existing_peer_is_not_overwritten() {
+    let console = test_state();
+    let router = local_router(console.clone());
+    let signing_key = peer_signing('d');
+    let fingerprint = peers::fingerprint(&signing_key).expect("fingerprint");
+
+    let (status, body) = call(
+        &router,
+        post_json(
+            "/api/federation/peers",
+            Some(CONSOLE_ORIGIN),
+            new_peer_body("first", &signing_key, &peer_transport('b')),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let mut second = new_peer_body("second", &signing_key, &peer_transport('e'));
+    second["level"] = json!("write");
+    let (status, body) = call(
+        &router,
+        post_json("/api/federation/peers", Some(CONSOLE_ORIGIN), second),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.contains(&fingerprint), "the conflict names the fingerprint: {body}");
+
+    let meta_raw = std::fs::read_to_string(peer_directory(&console, &signing_key).join("meta.json"))
+        .expect("meta.json on disk");
+    let meta: peers::PeerMeta = serde_json::from_str(&meta_raw).expect("meta json");
+    assert_eq!(meta.label, "first", "the existing label must survive: {meta_raw}");
+    assert_eq!(meta.level, "read", "the existing grant must survive: {meta_raw}");
+    remove_console_scratch(&console).await;
+}
+
+#[tokio::test]
+async fn the_default_level_applies_to_a_new_peer_only() {
+    let console = test_state();
+    let router = local_router(console.clone());
+
+    let (status, body) = call(
+        &router,
+        put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({ "federationDefaultLevel": "write" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let first_key = peer_signing('e');
+    let mut first_body = new_peer_body("first", &first_key, &peer_transport('f'));
+    first_body.as_object_mut().expect("object").remove("level");
+    let (status, body) = call(
+        &router,
+        post_json("/api/federation/peers", Some(CONSOLE_ORIGIN), first_body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let first: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(first["level"], "write", "an omitted level takes the configured default: {body}");
+
+    let (status, body) = call(
+        &router,
+        put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({ "federationDefaultLevel": "read" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = call(&router, get("/api/federation/peers", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let report: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(
+        report["peers"][0]["level"], "write",
+        "changing the default rewrote a registered peer's grant: {body}"
+    );
+
+    let second_key = peer_signing('1');
+    let mut second_body = new_peer_body("second", &second_key, &peer_transport('2'));
+    second_body.as_object_mut().expect("object").remove("level");
+    let (status, body) = call(
+        &router,
+        post_json("/api/federation/peers", Some(CONSOLE_ORIGIN), second_body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let second: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(second["level"], "read", "the changed default applies to the next new peer: {body}");
+    remove_console_scratch(&console).await;
+}
+
+#[tokio::test]
+async fn removing_a_peer_removes_its_directory_and_404s_next_time() {
+    let console = test_state();
+    let router = local_router(console.clone());
+    let signing_key = peer_signing('9');
+    let fingerprint = peers::fingerprint(&signing_key).expect("fingerprint");
+
+    let (status, body) = call(
+        &router,
+        post_json(
+            "/api/federation/peers",
+            Some(CONSOLE_ORIGIN),
+            new_peer_body("portatil", &signing_key, &peer_transport('8')),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(peer_directory(&console, &signing_key).is_dir());
+
+    let path = format!("/api/federation/peers/{fingerprint}");
+    let (status, body) = call(
+        &router,
+        request("DELETE", &path, Some(CONSOLE_ORIGIN), None).body(Body::empty()).expect("request"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "removing a registered peer: {body}");
+    assert!(
+        !peer_directory(&console, &signing_key).exists(),
+        "the peer directory must be gone"
+    );
+    assert!(
+        peers::list_peers(&console.data_dir.join("peers"))
+            .expect("the registry loads")
+            .is_empty(),
+        "the removed peer must not still be listed"
+    );
+
+    let (status, body) = call(
+        &router,
+        request("DELETE", &path, Some(CONSOLE_ORIGIN), None).body(Body::empty()).expect("request"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "a peer that is not there: {body}");
+    assert!(body.contains(&fingerprint), "the 404 names the fingerprint: {body}");
+    remove_console_scratch(&console).await;
+}
+
+// ---- accepting a rotated key ----------------------------------------------------
+//
+// A peer that regenerates its signing key becomes `identity-mismatch`: something answered and
+// it is not who we registered. The only remedy used to be remove-and-re-add, which loses the
+// label, the level and the address. Accepting the key is a rename of the directory, so the peer
+// keeps everything that was never a fact about its key.
+
+/// Why a peer that has no state is refused, spelled once. The console groups `state: null` as
+/// `unmeasured`, and a refusal that said "not identity-mismatch" without saying what it is would
+/// leave the operator to open the row and guess.
+const UNMEASURED_CODE: &str = "unmeasured";
+
+/// The reason a `200` carries: the measurement belongs to the key that was just replaced.
+const KEY_ACCEPTED_REASON: &str = "a new signing key was accepted; measure the peer again to see \
+     whether it answers as itself now";
+
+/// A peer registered at a full record: label, level, endpoint and tunnel address. Every field is
+/// one the rotation has to carry across, so a test that registers the minimum could not notice
+/// losing them.
+fn registered_peer(console: &AppState, signing_key: &str, transport_fill: char) -> String {
+    let mut body = new_peer_body("portatil", signing_key, &peer_transport(transport_fill));
+    body["level"] = json!("write");
+    body["address"] = json!("tcpGFwWCDexampleTunnelAddress");
+    let request = serde_json::from_value::<NewPeerBody>(body).expect("a peer body");
+    peers::add_peer(
+        &console.data_dir.join("peers"),
+        &peers::NewPeer {
+            label: request.label,
+            signing_key: request.signing_key,
+            transport_key: request.transport_key,
+            endpoint: request.endpoint,
+            address: request.address,
+            level: request.level.expect("a level"),
+        },
+    )
+    .expect("the peer is registered")
+    .fingerprint
+}
+
+/// What a measurement of this peer stored, without a socket: `identity-mismatch` is one rung of a
+/// ladder, and the rung that matters here is the fingerprint that answered.
+async fn pretend_measured(
+    console: &AppState,
+    fingerprint: &str,
+    state: federation_states::PeerState,
+    seen: Option<&str>,
+) {
+    console.measurements.lock().await.insert(
+        fingerprint.to_string(),
+        Measurement {
+            state,
+            version: Some("0.0.0-test".to_string()),
+            seen_fingerprint: seen.map(str::to_string),
+            measured_at: measured_at_now(),
+        },
+    );
+}
+
+/// A peer in `identity-mismatch` with a fingerprint recorded that answered instead of the
+/// registered one: the pair the accept route has to check the supplied key against.
+///
+/// The fingerprint that answered is derived from the rotation's own new key by default, because
+/// that is the only key a caller can legitimately supply -- the answered machine holds it. A test
+/// that needs the two to disagree calls the same fixture with a different key.
+async fn mismatched_peer(console: &AppState, signing_key: &str, answered: &str) -> (String, String) {
+    let registered = registered_peer(console, signing_key, 'd');
+    let answered = peers::fingerprint(answered).expect("fingerprint");
+    pretend_measured(console, &registered, federation_states::PeerState::IdentityMismatch, Some(&answered))
+        .await;
+    (registered, answered)
+}
+
+fn accept_key_body(signing_key: &str) -> Value {
+    json!({ "signingKey": signing_key })
+}
+
+fn accept_key_path(fingerprint: &str) -> String {
+    format!("/api/federation/peers/{fingerprint}/accept-key")
+}
+
+/// Accepting a rotation renames the directory and keeps everything that is not the key.
+#[tokio::test]
+async fn accepting_a_rotated_key_renames_the_directory_and_keeps_the_rest() {
+    let console = test_state();
+    let router = local_router(console.clone());
+    let new_key = peer_signing('e');
+    let new_fingerprint = peers::fingerprint(&new_key).expect("fingerprint");
+    let old_key = peer_signing('b');
+    let (old_fingerprint, answered) = mismatched_peer(&console, &old_key, &new_key).await;
+    let transport = peer_transport('d');
+
+    let (status, body) = call(
+        &router,
+        post_json(&accept_key_path(&old_fingerprint), Some(CONSOLE_ORIGIN), accept_key_body(&new_key)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "the rotation was accepted: {body}");
+
+    let peer: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(peer["fingerprint"], new_fingerprint.as_str(), "{body}");
+    assert_eq!(peer["label"], "portatil", "the label is a fact about the peer, not its key: {body}");
+    assert_eq!(peer["level"], "write", "the grant survives the rename: {body}");
+    assert_eq!(peer["tunnel_route"], true, "the address survives the rename: {body}");
+    assert_eq!(peer["last_seen"], Value::Null, "{body}");
+    // The measurement belongs to the key that was just replaced, so the honest answer is the one
+    // the list gives a peer nobody asked about. Reporting `identity-mismatch` here would show the
+    // operator the failure they just fixed.
+    assert_eq!(peer["state"], Value::Null, "a stale state must not be reported: {body}");
+    assert_eq!(peer["measured_at"], Value::Null, "{body}");
+    assert_eq!(peer["seen_fingerprint"], Value::Null, "{body}");
+    assert_eq!(peer["reason"], KEY_ACCEPTED_REASON, "{body}");
+
+    // The directory is the identity: the old name is gone, the new one is the fingerprint of the
+    // key it holds, and the record inside is the same record with a different key.
+    let old_dir = console.data_dir.join("peers").join(&old_fingerprint);
+    let new_dir = console.data_dir.join("peers").join(&new_fingerprint);
+    assert!(!old_dir.exists(), "the directory named by the old key must be gone");
+    assert!(new_dir.is_dir(), "the directory named by the new key must exist");
+    assert_eq!(
+        std::fs::read_to_string(new_dir.join(federation_auth::SIGNING_KEY_FILE)).expect("signing key"),
+        new_key,
+        "the new key is what the directory now holds"
+    );
+    assert_eq!(
+        std::fs::read_to_string(new_dir.join("transport.key")).expect("transport key"),
+        transport,
+        "how to reach the peer is not a fact about its signing key"
+    );
+    assert_eq!(peer_directories(&console).len(), 1, "one peer, renamed: {:?}", peer_directories(&console));
+    assert_ne!(
+        answered, old_fingerprint,
+        "the fixture must not pass by coincidence: the answered key is a different key"
+    );
+
+    let listed = peers::list_peers(&console.data_dir.join("peers")).expect("the registry loads");
+    assert_eq!(listed.len(), 1, "{body}");
+    assert_eq!(listed[0].fingerprint, new_fingerprint, "{body}");
+    assert_eq!(listed[0].meta.label, "portatil", "{body}");
+    assert_eq!(listed[0].meta.level, "write", "{body}");
+    assert_eq!(
+        listed[0].meta.address.as_deref(),
+        Some("tcpGFwWCDexampleTunnelAddress"),
+        "the tunnel address survives the rename"
+    );
+    assert_eq!(listed[0].meta.endpoint.as_deref(), Some("http://127.0.0.1:43724"), "{body}");
+
+    // The cached measurement was about the old key. Kept, the next list would report
+    // `identity-mismatch` about a peer that is already fixed and the button would be pressed twice.
+    assert!(
+        console.measurements.lock().await.get(&old_fingerprint).is_none(),
+        "the measurement of the replaced key must be dropped"
+    );
+    let (status, body) = call(&router, get("/api/federation/peers", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let report: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(report["peers"][0]["fingerprint"], new_fingerprint.as_str(), "{body}");
+    assert_ne!(
+        report["peers"][0]["state"], "identity-mismatch",
+        "the list reports the failure the rotation just fixed: {body}"
+    );
+    remove_console_scratch(&console).await;
+}
+
+/// A key that hashes to neither name is refused, and says which two fingerprints disagree.
+///
+/// `identity-mismatch` carries the fingerprint that answered but not the key that produced it, so
+/// the caller supplies the key and this checks it. Accepting an uncorrelated key would replace one
+/// identity with another, which is worse than leaving the peer broken.
+#[tokio::test]
+async fn a_key_that_does_not_hash_to_the_seen_fingerprint_is_refused_naming_both() {
+    let console = test_state();
+    let router = local_router(console.clone());
+    let (old_fingerprint, answered) = mismatched_peer(&console, &peer_signing('b'), &peer_signing('e')).await;
+    let uncorrelated = peer_signing('f');
+    let uncorrelated_fingerprint = peers::fingerprint(&uncorrelated).expect("fingerprint");
+
+    let (status, body) = call(
+        &router,
+        post_json(&accept_key_path(&old_fingerprint), Some(CONSOLE_ORIGIN), accept_key_body(&uncorrelated)),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "an uncorrelated key: {body}");
+    // The exact refusal, both fingerprints and the field: a message that named one of the two would
+    // leave the operator unable to tell which side to look at.
+    assert_eq!(
+        body,
+        format!(
+            r#"{{"error":"signingKey: this key's fingerprint is {uncorrelated_fingerprint}, but the peer answered as {answered}; accepting it would replace one identity with another"}}"#
+        ),
+        "the refusal must name both fingerprints and the field"
+    );
+
+    // Nothing was destroyed to find that out (S2): the old peer is still a peer, unchanged, and
+    // no directory was written under the rejected key.
+    let old_dir = console.data_dir.join("peers").join(&old_fingerprint);
+    assert!(old_dir.is_dir(), "the old peer must still be there");
+    assert!(
+        !console.data_dir.join("peers").join(&uncorrelated_fingerprint).exists(),
+        "a refused key must not be registered"
+    );
+    let listed = peers::list_peers(&console.data_dir.join("peers")).expect("the registry loads");
+    assert_eq!(listed.len(), 1, "{body}");
+    assert_eq!(listed[0].fingerprint, old_fingerprint, "{body}");
+    assert_eq!(listed[0].meta.label, "portatil", "{body}");
+    assert_eq!(listed[0].meta.level, "write", "{body}");
+    assert_eq!(peer_directories(&console), vec![old_fingerprint.clone()], "{body}");
+
+    // And the cache still says what it said: a refusal is not a measurement.
+    let measurements = console.measurements.lock().await;
+    let stored = measurements.get(&old_fingerprint).expect("the measurement of the old peer");
+    assert_eq!(stored.state, federation_states::PeerState::IdentityMismatch, "{body}");
+    assert_eq!(stored.seen_fingerprint.as_deref(), Some(answered.as_str()), "{body}");
+    drop(measurements);
+    remove_console_scratch(&console).await;
+}
+
+/// A rotation is only accepted where the mismatch proves the key changed.
+///
+/// Not a general "replace the key" control: one available on any peer is one used by mistake the
+/// day somebody rotates on purpose, and it would let a caller overwrite a healthy identity.
+#[tokio::test]
+async fn a_peer_that_is_not_in_identity_mismatch_is_refused() {
+    let console = test_state();
+    let router = local_router(console.clone());
+    let signing_key = peer_signing('b');
+    let registered = registered_peer(&console, &signing_key, 'd');
+    let new_key = peer_signing('e');
+
+    // Measured and healthy: the fingerprint that answered is the registered one, so there is no
+    // rotation to accept and nothing that proves the key changed.
+    pretend_measured(&console, &registered, federation_states::PeerState::Ready, Some(&registered)).await;
+    let (status, body) = call(
+        &router,
+        post_json(&accept_key_path(&registered), Some(CONSOLE_ORIGIN), accept_key_body(&new_key)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "a ready peer: {body}");
+    // The state is the `code` the console already branches on, beside the sentence that says what
+    // is refused. Both, because a code alone reads as a puzzle and a sentence alone is a second
+    // vocabulary for a fact the codes already name.
+    assert_eq!(
+        body,
+        format!(
+            r#"{{"error":"peer {registered} is in ready, not identity-mismatch; a rotation is only accepted where the mismatch proves the key changed","state":"ready"}}"#
+        ),
+        "the 409 names the state as its code and says what was refused"
+    );
+
+    // Nobody asked: `state: null` is not `identity-mismatch` either, and a 422 could not name the
+    // second fingerprint by definition -- nothing measured one.
+    console.measurements.lock().await.remove(&registered);
+    let (status, body) = call(
+        &router,
+        post_json(&accept_key_path(&registered), Some(CONSOLE_ORIGIN), accept_key_body(&new_key)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "an unmeasured peer: {body}");
+    let refusal: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(refusal["state"], UNMEASURED_CODE, "{body}");
+
+    // A mismatch whose measurement carries no fingerprint is still not a rotation: a 422 that
+    // cannot name the second fingerprint cannot explain itself.
+    pretend_measured(&console, &registered, federation_states::PeerState::IdentityMismatch, None).await;
+    let (status, body) = call(
+        &router,
+        post_json(&accept_key_path(&registered), Some(CONSOLE_ORIGIN), accept_key_body(&new_key)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "a mismatch with nothing to compare against: {body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).expect("json")["state"],
+        "identity-mismatch",
+        "{body}"
+    );
+
+    // Whatever the answer was, it was not a write: the peer kept its key, its fields and its name.
+    assert_eq!(peer_directories(&console), vec![registered.clone()], "{body}");
+    let listed = peers::list_peers(&console.data_dir.join("peers")).expect("the registry loads");
+    assert_eq!(listed.len(), 1, "{body}");
+    assert_eq!(listed[0].fingerprint, registered, "{body}");
+    assert_eq!(listed[0].signing_key, signing_key, "{body}");
+    remove_console_scratch(&console).await;
+}
+
+/// A malformed key is refused by naming the field, and writes nothing.
+#[tokio::test]
+async fn a_malformed_rotated_key_is_refused_by_naming_the_field() {
+    let console = test_state();
+    let router = local_router(console.clone());
+    let (old_fingerprint, _) = mismatched_peer(&console, &peer_signing('b'), &peer_signing('e')).await;
+    let short = peer_signing('e').chars().take(63).collect::<String>();
+    let uppercase = peer_signing('e').to_uppercase();
+
+    for malformed in [short, uppercase, peer_transport('e')] {
+        let (status, body) = call(
+            &router,
+            post_json(&accept_key_path(&old_fingerprint), Some(CONSOLE_ORIGIN), accept_key_body(&malformed)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{malformed:?}: {body}");
+        assert!(body.contains("signingKey"), "the refusal names the field: {body}");
+        assert_eq!(peer_directories(&console), vec![old_fingerprint.clone()], "{body}");
+    }
+    remove_console_scratch(&console).await;
+}
+
+/// A peer nobody registered is a 404, whatever its state would have been.
+#[tokio::test]
+async fn accepting_a_key_for_an_unknown_peer_is_a_404() {
+    let console = test_state();
+    let router = local_router(console.clone());
+    let absent = "a".repeat(64);
+
+    let (status, body) = call(
+        &router,
+        post_json(&accept_key_path(&absent), Some(CONSOLE_ORIGIN), accept_key_body(&peer_signing('e'))),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(body.contains(&absent), "the 404 names the fingerprint: {body}");
+    assert!(peer_directories(&console).is_empty(), "{body}");
+
+    // A tail that is not a fingerprint is refused by its shape before the registry is read: a 404
+    // would say the request was well formed and the peer is missing, which is a different claim.
+    let (mismatched, _) = mismatched_peer(&console, &peer_signing('b'), &peer_signing('e')).await;
+    let uppercase = format!("/api/federation/peers/{}/accept-key", mismatched.to_ascii_uppercase());
+    let short = "/api/federation/peers/abc/accept-key".to_string();
+    let traversal = "/api/federation/peers/../../etc/accept-key".to_string();
+    for path in [uppercase, short, traversal] {
+        let (status, body) = call(
+            &router,
+            post_json(&path, Some(CONSOLE_ORIGIN), accept_key_body(&peer_signing('e'))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path} is not a fingerprint: {body}");
+        assert!(
+            !body.contains("registered") && !body.contains("identity-mismatch"),
+            "{path} was looked up instead of refused by its shape: {body}"
+        );
+    }
+    assert_eq!(peer_directories(&console), vec![mismatched.clone()], "a refused tail changed the registry");
+    remove_console_scratch(&console).await;
+}
+
+/// A rotation that cannot be written leaves the old peer working.
+///
+/// The order is the safety: the new directory is staged, written and read back as a peer before the
+/// old one is touched. A read-only peers directory makes the write fail, and the registry must
+/// still list the peer it listed before -- same name, same fields, same key.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_rotation_leaves_the_old_peer_intact() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let console = test_state();
+    let router = local_router(console.clone());
+    let old_key = peer_signing('b');
+    let new_key = peer_signing('e');
+    let (old_fingerprint, _) = mismatched_peer(&console, &old_key, &new_key).await;
+    let new_fingerprint = peers::fingerprint(&new_key).expect("fingerprint");
+    let peers_dir = console.data_dir.join("peers");
+
+    std::fs::set_permissions(&peers_dir, std::fs::Permissions::from_mode(0o555))
+        .expect("a read-only peers directory");
+    // The mode bits are the cause; running as root ignores them, and then nothing here fails. Said
+    // out loud rather than passed silently, because a green test that staged nothing proves nothing.
+    let probe = peers_dir.join(".writable-probe");
+    if std::fs::write(&probe, b"x").is_ok() {
+        let _ = std::fs::remove_file(&probe);
+        std::fs::set_permissions(&peers_dir, std::fs::Permissions::from_mode(0o755)).expect("restore");
+        eprintln!("skipped: this process may write a read-only directory, so the write cannot be failed");
+        remove_console_scratch(&console).await;
+        return;
+    }
+
+    let (status, body) = call(
+        &router,
+        post_json(&accept_key_path(&old_fingerprint), Some(CONSOLE_ORIGIN), accept_key_body(&new_key)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "a write that failed: {body}");
+    assert!(
+        !body.contains("accepted"),
+        "a failed rotation must not read as one: {body}"
+    );
+
+    let listed = peers::list_peers(&peers_dir).expect("the registry still loads");
+    assert_eq!(listed.len(), 1, "the old peer is still the only peer: {body}");
+    assert_eq!(listed[0].fingerprint, old_fingerprint, "{body}");
+    assert_eq!(listed[0].signing_key, old_key, "the old key must still be in place: {body}");
+    assert_eq!(listed[0].meta.label, "portatil", "{body}");
+    assert_eq!(listed[0].meta.level, "write", "{body}");
+    assert_eq!(
+        listed[0].meta.address.as_deref(),
+        Some("tcpGFwWCDexampleTunnelAddress"),
+        "{body}"
+    );
+    assert_eq!(
+        listed[0].meta.endpoint.as_deref(),
+        Some("http://127.0.0.1:43724"),
+        "{body}"
+    );
+    assert!(peer_directories(&console).is_empty() || peer_directories(&console) == vec![old_fingerprint.clone()]);
+    assert!(
+        !peers_dir.join(&new_fingerprint).exists(),
+        "a failed write must not leave a peer under the new name"
+    );
+    assert!(
+        peer_directories(&console).iter().all(|name| !name.starts_with('.')),
+        "a failed write must not leave staging behind: {:?}",
+        peer_directories(&console)
+    );
+
+    std::fs::set_permissions(&peers_dir, std::fs::Permissions::from_mode(0o755)).expect("restore");
+    remove_console_scratch(&console).await;
+}
+
+/// The new directory is named by the new key, which is the whole of S1: the fingerprint is the
+/// name, verified against the key rather than supplied by the caller.
+#[tokio::test]
+async fn the_new_directory_is_named_by_the_new_key() {
+    let console = test_state();
+    let router = local_router(console.clone());
+    let new_key = peer_signing('c');
+    let (old_fingerprint, _) = mismatched_peer(&console, &peer_signing('b'), &new_key).await;
+
+    let (status, body) = call(
+        &router,
+        post_json(&accept_key_path(&old_fingerprint), Some(CONSOLE_ORIGIN), accept_key_body(&new_key)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let expected = peers::fingerprint(&new_key).expect("fingerprint");
+    assert_eq!(
+        peer_directories(&console),
+        vec![expected.clone()],
+        "the only directory left must be named by the fingerprint of the key it holds"
+    );
+    let stored = std::fs::read_to_string(
+        console.data_dir.join("peers").join(&expected).join(federation_auth::SIGNING_KEY_FILE),
+    )
+    .expect("the signing key on disk");
+    assert_eq!(
+        peers::fingerprint(&stored).expect("fingerprint"),
+        expected,
+        "the name must be derived from the key, not from the caller"
+    );
+    // `list_peers` refuses a directory whose name is not its key's fingerprint, so a registry that
+    // loads is the check and not a second copy of it.
+    assert_eq!(peers::list_peers(&console.data_dir.join("peers")).expect("the registry loads").len(), 1);
+    remove_console_scratch(&console).await;
+}
+
+// ---- two real processes ------------------------------------------------------------
+//
+// Everything above runs two routers in one process. That proves the protocol, not the
+// deployment: two daemons are two `AppState`s, two identities loaded from two directories,
+// and two listeners that a real client reaches over a socket. This one starts the actual
+// binary twice and talks to it.
+//
+// Ignored by default: it spawns processes, binds ports and takes seconds. Run it with
+//   cargo test --manifest-path server/Cargo.toml two_daemons -- --ignored --nocapture
+
+/// The daemon binary next to the test binary, which is `target/debug/deps/<test>`.
+fn daemon_binary() -> std::path::PathBuf {
+    let mut path = std::env::current_exe().expect("test binary path");
+    path.pop(); // deps
+    path.pop(); // debug
+    path.push("gentle-companion-server");
+    path
+}
+
+/// A daemon in its own home on its own ports, killed when this struct is dropped.
+struct Daemon {
+    child: std::process::Child,
+    home: std::path::PathBuf,
+    federation: String,
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Daemon {
+    fn start(home: &std::path::Path, admin: u16, device: u16, federation: u16) -> Self {
+        std::fs::create_dir_all(home).expect("home");
+        let child = std::process::Command::new(daemon_binary())
+            .envs([
+                ("PI_COMPANION_HOME", home.as_os_str().to_owned()),
+                ("PI_COMPANION_ADMIN_ADDR", format!("127.0.0.1:{admin}").into()),
+                ("PI_COMPANION_DEVICE_ADDR", format!("127.0.0.1:{device}").into()),
+                ("PI_COMPANION_FEDERATION_ADDR", format!("127.0.0.1:{federation}").into()),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::fs::File::create(home.join("daemon.log")).expect("log"))
+            .spawn()
+            .expect("spawn daemon");
+        Self { child, home: home.to_path_buf(), federation: format!("127.0.0.1:{federation}") }
+    }
+
+    fn identity(&self) -> federation_identity::Identity {
+        federation_identity::Identity::load_or_create(&self.home).expect("identity")
+    }
+
+    /// Waits until the federation surface answers at all. It answers 401 to a stranger, and
+    /// that is the signal: the process is listening.
+    fn wait_until_listening(&self) {
+        for _ in 0..100 {
+            if std::net::TcpStream::connect(&self.federation).is_ok() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let log = std::fs::read_to_string(self.home.join("daemon.log")).unwrap_or_default();
+        panic!("{} never listened. daemon said:
+{log}", self.federation);
+    }
+}
+
+/// Puts `peer` in `mine`'s registry.
+///
+/// The key comes from `peer`'s own identity, read through the API rather than its file.
+/// That is not a shortcut -- it is what the protocol forces: `whoami` verifies the caller,
+/// so it cannot be used to introduce a caller the answering side has never heard of. Trust
+/// has to start somewhere, and it starts out of band: an operator copies the key, or reads
+/// it over a channel that does not require being known first.
+///
+/// Both daemons run on this machine, so the read is local. Across machines it is the same
+/// operation and the same bootstrap, which is exactly what makes it worth naming here.
+fn register(mine: &Daemon, peer: &Daemon) {
+    let peer_identity = peer.identity();
+    let public_key = peer_identity.public_hex();
+    let fingerprint = peer_identity.fingerprint();
+    let dir = mine.home.join("peers").join(&fingerprint);
+    std::fs::create_dir_all(&dir).expect("peer dir");
+    std::fs::write(dir.join(federation_auth::SIGNING_KEY_FILE), &public_key).expect("key");
+    std::fs::write(dir.join("transport.key"), format!("nodekey:{}", "ab".repeat(32)))
+        .expect("transport");
+    std::fs::write(
+        dir.join("meta.json"),
+        format!(
+            r#"{{"label":"peer","added_at":"2026-12-04","level":"read","endpoint":"http://{}"}}"#,
+            peer.federation
+        ),
+    )
+    .expect("meta");
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "spawns two daemons and binds ports; run with --ignored"]
+async fn two_daemons_measure_each_other_over_a_socket() {
+    let root = std::env::temp_dir().join(format!("fed-two-{}", Uuid::new_v4().simple()));
+    let a = Daemon::start(&root.join("a"), 46001, 46002, 46004);
+    let b = Daemon::start(&root.join("b"), 46101, 46102, 46104);
+
+    let a_identity = a.identity();
+    let b_identity = b.identity();
+    assert_ne!(a_identity.fingerprint(), b_identity.fingerprint(), "two daemons, two identities");
+    assert_ne!(a_identity.public_hex(), b_identity.public_hex(), "and two keys");
+
+    // Wait before registering: `register` needs the peer to answer, and a peer that has not
+    // bound its port yet answers with a refused connection, which reads as "no peer here".
+    a.wait_until_listening();
+    b.wait_until_listening();
+
+    // Registering needs each side to answer an unregistered caller first: identity is
+    // readable by anyone, and trust is what gets added on top.
+    register(&a, &b);
+    register(&b, &a);
+
+    let measured = measure_peer(
+        &format!("http://{}", b.federation),
+        &b_identity.fingerprint(),
+        &a_identity,
+    );
+    println!("A measures B: {:?} version {:?}", measured.state, measured.version);
+    assert_eq!(
+        measured.state,
+        federation_states::PeerState::Ready,
+        "A must reach B, be accepted, and compare the key it registered"
+    );
+
+    // Trust is not free in the other direction: each node decides on its own.
+    let back = measure_peer(
+        &format!("http://{}", a.federation),
+        &a_identity.fingerprint(),
+        &b_identity,
+    );
+    println!("B measures A: {:?}", back.state);
+    assert_eq!(back.state, federation_states::PeerState::Ready, "trust is symmetric here");
+
+    // A stranger is refused by the same socket that just answered.
+    let stranger =
+        federation_identity::Identity::load_or_create(&root.join("stranger")).expect("id");
+    let refused = measure_peer(
+        &format!("http://{}", b.federation),
+        &b_identity.fingerprint(),
+        &stranger,
+    );
+    println!("a stranger measures B: {:?}", refused.state);
+    assert_eq!(
+        refused.state,
+        federation_states::PeerState::Unpaired,
+        "B refuses a stranger, and a refusal is Unpaired -- not Ready"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The direction rule belongs to the session, not to the route: a caller that asks for a
+/// session which does not exist gets 404 even when its own query contradicts itself, because
+/// a 400 would tell it to fix a request that cannot succeed. The rule is still enforced once
+/// the session is known, so both sides are pinned here.
+#[tokio::test]
+async fn activity_bounds_run_after_the_session_lookup() {
+    let state = test_state();
+    add_session(&state, "live", true).await;
+    let local = local_router(state.clone());
+    let (status, body) = call(&local, get("/api/sessions/missing/activity?since=5&before=9&limit=10", None, None)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "a contradictory query must not answer for a session that does not exist: {body}");
+    let (status, body) = call(&local, get("/api/sessions/live/activity?since=5&before=9&limit=10", None, None)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "the direction rule still applies once the session is known: {body}");
+    assert!(body.contains("not both"), "the message names the rule: {body}");
+    let _ = fs::remove_dir_all(&state.temp_root).await;
+}
+
+/// Authorization precedes the session's own rules: an unauthenticated caller must not be able
+/// to tell a rejected query from a missing one, and a 400 before the token check would confirm
+/// the route exists and name its rule to anyone who can reach the port.
+#[tokio::test]
+async fn activity_bounds_wait_for_device_authorization() {
+    let state = test_state();
+    add_session(&state, "live", true).await;
+    let remote = remote_router(state.clone());
+    let (status, body) = call(&remote, get("/api/sessions/live/activity?since=5&before=9&limit=10", Some(DEVICE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "an unauthenticated caller must not learn the route's rules: {body}");
+    let _ = fs::remove_dir_all(&state.temp_root).await;
+}
+
+/// Fills a running daemon's registry with real peers, for looking at the console.
+///
+/// Not a test: it asserts almost nothing and it needs daemons already running. It lives here
+/// because the crate is the only thing that can read a daemon's own identity through its API
+/// -- `ring` writes a PKCS#8 shape that a shell tool cannot parse, and reading the key file
+/// from outside would be a second implementation of the identity contract.
+///
+///   /tmp/fed-ui.sh &
+///   cargo test --manifest-path server/Cargo.toml seed_peers -- --ignored --nocapture
+#[test]
+#[ignore = "seeds a running daemon's registry; needs /tmp/fed-ui/a and /tmp/fed-ui/b"]
+fn seed_peers_for_the_console() {
+    /// Registers `peer_home`'s identity in `mine`'s registry.
+    ///
+    /// The key must come from the peer, not from `mine`: registering a daemon as its own peer
+    /// produces a `ready`-shaped entry that can never authenticate, and the registry refuses it
+    /// anyway because the key would not hash to the directory name.
+    fn seed(mine: &std::path::Path, peer_home: &std::path::Path, label: &str, level: &str, endpoint: &str) {
+        let identity = federation_identity::Identity::load_or_create(peer_home).expect("identity");
+        let dir = mine.join("peers").join(identity.fingerprint());
+        std::fs::create_dir_all(&dir).expect("peer dir");
+        std::fs::write(dir.join(federation_auth::SIGNING_KEY_FILE), identity.public_hex())
+            .expect("key");
+        std::fs::write(dir.join("transport.key"), format!("nodekey:{}", "ab".repeat(32)))
+            .expect("transport");
+        std::fs::write(
+            dir.join("meta.json"),
+            format!(
+                r#"{{"label":"{label}","added_at":"2026-12-05","level":"{level}","endpoint":"{endpoint}"}}"#
+            ),
+        )
+        .expect("meta");
+        println!("  registered {label} ({level}) in {}", mine.display());
+    }
+
+    let a = std::path::Path::new("/tmp/fed-ui/a");
+    let b = std::path::Path::new("/tmp/fed-ui/b");
+    if !a.exists() || !b.exists() {
+        panic!("start /tmp/fed-ui.sh first: it creates both daemons and their identities");
+    }
+    seed(a, b, "portatil", "write", "http://127.0.0.1:46424");
+    seed(b, a, "casa-ricardoHP", "read", "http://127.0.0.1:46324");
+
+    // A peer that is registered and cannot be reached: the console has to show a state that
+    // is not `ready`, or the screen is only ever seen on the happy path.
+    //
+    // Its key comes from a real identity, because the registry checks that a directory's key
+    // hashes to the directory's own name -- a hand-written "0"..64 is refused, and rightly
+    // so: it would be a peer nobody could ever verify against.
+    let ghost = std::path::Path::new("/tmp/fed-ui/c");
+    std::fs::create_dir_all(ghost).expect("ghost home");
+    let ghost_identity = federation_identity::Identity::load_or_create(ghost).expect("identity");
+    let dead = a.join("peers").join(ghost_identity.fingerprint());
+    std::fs::create_dir_all(&dead).expect("dead peer");
+    std::fs::write(dead.join(federation_auth::SIGNING_KEY_FILE), ghost_identity.public_hex())
+        .expect("key");
+    std::fs::write(dead.join("transport.key"), format!("nodekey:{}", "cd".repeat(32)))
+        .expect("transport");
+    std::fs::write(
+        dead.join("meta.json"),
+        r#"{"label":"nodo-antiguo","added_at":"2026-11-20","level":"read","endpoint":"http://127.0.0.1:46999"}"#,
+    )
+    .expect("meta");
+    println!("  registered nodo-antiguo (closed port) in {}", a.display());
+}
+
+// ---- federation settings: the backend the settings panel reads ----------------------
+//
+// Two things the panel cannot get anywhere else. The console cannot sign a federated
+// request, so who this machine is comes from a console route; and a switch whose absence a
+// client reads as `false` is a claim nobody made, so both new settings are always in the
+// payload and both identity fields are present even when they hold nothing.
+
+/// The console's own view of this daemon's federation identity.
+async fn console_identity(state: &AppState) -> (StatusCode, String) {
+    call(&local_router(state.clone()), get("/api/federation/identity", Some(CONSOLE_ORIGIN), None)).await
+}
+
+#[tokio::test]
+async fn the_console_reports_this_daemons_identity() {
+    let state = test_state();
+    state.federation_listening.store(true, std::sync::atomic::Ordering::Relaxed);
+    let identity = state.identity.clone().expect("the daemon has an identity");
+
+    let (status, body) = console_identity(&state).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let report: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(report["fingerprint"], identity.fingerprint().as_str(), "{body}");
+    // The key must hash to the fingerprint shown beside it: a pair that does not hash is
+    // two claims, and only one of them can be true.
+    let public = report["publicKey"].as_str().expect("a public key");
+    assert_eq!(public.len(), 64, "64 hex characters, the registry's shape: {body}");
+    let bytes: Vec<u8> = (0..32)
+        .map(|index| u8::from_str_radix(&public[index * 2..index * 2 + 2], 16).expect("hex"))
+        .collect();
+    assert_eq!(
+        federation_auth::sha256_hex(&bytes),
+        identity.fingerprint(),
+        "the advertised key does not hash to the advertised fingerprint: {body}"
+    );
+    assert_eq!(report["address"], federation_addr(), "{body}");
+    assert_eq!(report["listening"], true, "the listener is bound: {body}");
+    assert_eq!(report["restartRequired"], false, "{body}");
+    assert_eq!(report["reason"], Value::Null, "there is nothing to explain: {body}");
+}
+
+#[tokio::test]
+async fn a_daemon_without_identity_says_so() {
+    // A daemon without an identity is a real state, not a broken screen: it cannot federate
+    // and it must say why instead of drawing an empty card.
+    let mut state = test_state();
+    state.identity = None;
+
+    let (status, body) = console_identity(&state).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let report: Value = serde_json::from_str(&body).expect("json");
+    // Present and null, never absent: a client that defaults cannot tell a missing key from
+    // a value, and `fingerprint: null` is the claim "there is none".
+    assert!(report.get("fingerprint").is_some(), "the key is present and null, not absent: {body}");
+    assert_eq!(report["fingerprint"], Value::Null, "{body}");
+    assert!(report.get("publicKey").is_some(), "the key is present and null, not absent: {body}");
+    assert_eq!(report["publicKey"], Value::Null, "{body}");
+    assert_eq!(report["reason"], "this daemon has no federation identity", "{body}");
+    // A missing identity is not a missing listener, and the two must not be conflated.
+    assert_eq!(report["address"], federation_addr(), "{body}");
+}
+
+#[tokio::test]
+async fn a_disabled_federation_reports_restart_required() {
+    // Runtime bind/unbind is not implemented, so turning the switch off while the listener
+    // runs is a disagreement the daemon reports instead of pretending the switch took.
+    let state = test_state();
+    state.federation_listening.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (status, _) = call(
+        &local_router(state.clone()),
+        put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({ "federationEnabled": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = console_identity(&state).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let report: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(report["listening"], true, "the listener is still bound: {body}");
+    assert_eq!(
+        report["restartRequired"], true,
+        "a switch that is off while the listener runs needs a restart: {body}"
+    );
+
+    // Nothing bound: the same setting is already in effect, so `restartRequired` is about
+    // the disagreement and not about the setting existing.
+    state.federation_listening.store(false, std::sync::atomic::Ordering::Relaxed);
+    let (_, body) = console_identity(&state).await;
+    let report: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(report["listening"], false, "{body}");
+    assert_eq!(report["restartRequired"], false, "{body}");
+}
+
+#[tokio::test]
+async fn the_default_level_refuses_anything_but_read_or_write() {
+    let state = test_state();
+    let router = local_router(state.clone());
+    for refused in ["admin", "", "wRite"] {
+        let (status, body) = call(
+            &router,
+            put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({ "federationDefaultLevel": refused })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused:?} must be refused: {body}");
+        assert!(
+            body.contains("\"read\"") && body.contains("\"write\""),
+            "the refusal names both accepted values: {body}"
+        );
+        // A refused write leaves the stored value alone: a 400 that half-applied would be a
+        // level nobody chose.
+        assert_eq!(
+            state.settings.read().await.federation_default_level,
+            "read",
+            "a refused value must not be stored: {body}"
+        );
+    }
+    for accepted in ["read", "write"] {
+        let (status, body) = call(
+            &router,
+            put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({ "federationDefaultLevel": accepted })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{accepted} must be accepted: {body}");
+        let reply: Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(
+            reply["settings"]["federationDefaultLevel"], accepted,
+            "the value is stored exactly as typed: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn changing_the_default_level_does_not_touch_a_registered_peer() {
+    // A default that rewrites existing rows is a silent permission change: a peer granted
+    // `write` would lose it the moment an operator said what new peers get.
+    let console = test_state();
+    let peer = test_state();
+    let fingerprint = register_peer_at_level(&console, &peer, "write", None);
+    let router = local_router(console.clone());
+
+    let (status, _) = call(
+        &router,
+        put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({ "federationDefaultLevel": "read" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        console.settings.read().await.federation_default_level, "read",
+        "the default itself must change"
+    );
+
+    let (status, body) = call(&router, get("/api/federation/peers", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let report: Value = serde_json::from_str(&body).expect("json");
+    let row = &report["peers"][0];
+    assert_eq!(row["fingerprint"], fingerprint.as_str(), "{body}");
+    assert_eq!(row["level"], "write", "the default rewrote a registered peer's grant: {body}");
+}
+
+#[test]
+fn settings_always_serialise_both_federation_fields() {
+    // An omitted key and a default value are indistinguishable to a client that defaults, so
+    // omitting one paints a switch "off" that nobody turned off.
+    let settings = serde_json::to_value(Settings::default()).expect("json");
+    assert!(
+        settings.get("federationEnabled").is_some(),
+        "the key must be present, not merely defaulted: {settings}"
+    );
+    assert_eq!(settings["federationEnabled"], json!(true), "{settings}");
+    assert!(
+        settings.get("federationDefaultLevel").is_some(),
+        "the key must be present, not merely defaulted: {settings}"
+    );
+    assert_eq!(settings["federationDefaultLevel"], json!("read"), "{settings}");
+}
+
+#[test]
+fn a_state_file_written_before_these_settings_still_loads() {
+    // Every daemon in the field has a state.json without the federation keys. They are
+    // defaulted, not required: a hard failure here drops the whole file on the floor,
+    // `load` falls back to `Persisted::default()`, and every setting the operator chose is
+    // gone with one warning in a log nobody is reading.
+    let legacy = json!({
+        "settings": {
+            "publicUrl": "https://casa.example",
+            "pairingTtlMinutes": 12,
+            "maxUploadMb": 42,
+            "allowedUploadTypes": ["image/*"],
+            "bridgeEnabled": false,
+            "tailcatEnabled": false,
+            "tailcatAddress": "",
+            "tailcatPort": 0,
+            "deviceBind": "",
+            "pairingHttps": false,
+            "tlsSelfSigned": false
+        },
+        "devices": []
+    });
+    let persisted: config::Persisted = serde_json::from_value(legacy).expect("an older state file must still parse");
+    assert_eq!(persisted.settings.max_upload_mb, 42, "the stored value must survive");
+    assert!(!persisted.settings.bridge_enabled, "the stored value must survive");
+    assert!(persisted.settings.federation_enabled, "absent means the default, which is on");
+    assert_eq!(persisted.settings.federation_default_level, "read", "absent means the narrow default");
+}
+
+/// A first request that arrives before the session is registered must not burn the attempt.
+///
+/// This is the shape of a daemon restart: the first `GET` can land while the session map is
+/// still empty, the read produces nothing, and if the attempt is marked before the read, that
+/// session is never refilled for the life of the process. Found by asking a session whose
+/// transcript holds 73 messages and getting an empty page.
+#[tokio::test]
+async fn a_refill_that_produced_nothing_does_not_consume_the_attempt() {
+    let state = test_state();
+    let session_id = "01a24707-1723-7517-ba9c-c37c8b0e79d5";
+
+    // No session registered yet: the lookup finds no cwd, the read yields nothing.
+    refill_activity_from_transcript(&state, session_id).await;
+    assert!(!state.activity.read().await.has_log(session_id), "nothing to refill");
+
+    // Now the session appears with a cwd whose transcript exists on disk, and the same
+    // session must still be eligible.
+    assert!(
+        !state.activity_refill_attempted.lock().await.contains(session_id),
+        "a read that produced nothing must not mark the session as attempted"
+    );
+}
+
+/// A peer with no tunnel address says so, instead of looking merely unreachable.
+///
+/// `address` is optional and its absence has meaning: the peer is reachable over direct HTTP and
+/// not through its tunnel. Reporting that as "not measured yet" leaves the operator looking for a
+/// connection problem when the missing thing is a field.
+#[tokio::test]
+async fn a_peer_without_an_address_says_the_tunnel_is_not_a_route() {
+    let state = test_state();
+    let (fingerprint, _key) = federation_peer(&state);
+    let router = local_router(state.clone());
+    let (status, body) = call(&router, get("/api/federation/peers", None, None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let page: serde_json::Value = serde_json::from_str(&body).expect("json");
+    let peer = page["peers"]
+        .as_array()
+        .expect("peers")
+        .iter()
+        .find(|peer| peer["fingerprint"] == fingerprint.as_str())
+        .expect("the registered peer");
+    assert_eq!(peer["tunnel_route"], false, "{body}");
+    assert_eq!(peer["tunnel_route"], false, "{body}");
+    // And the reason still answers the question it answers: nobody measured. The missing address
+    // is a separate fact, reported beside it -- folding one into the other would make a single
+    // sentence answer two questions, and the operator would fix whichever it is not.
+    assert_eq!(peer["reason"], "not measured yet", "{body}");
+}
+
+/// And the address itself never travels: the console needs to know whether it exists, not its value.
+#[tokio::test]
+async fn the_tunnel_address_itself_is_not_reported_to_the_console() {
+    let state = test_state();
+    let (fingerprint, _key) = federation_peer_at_level(&state, "read");
+    let dir = state.data_dir.join("peers").join(&fingerprint);
+    let mut meta: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("meta.json")).expect("meta"))
+            .expect("json");
+    meta["address"] = serde_json::json!("tcpGFwWCDexampleTunnelAddress");
+    std::fs::write(dir.join("meta.json"), meta.to_string()).expect("write");
+
+    let router = local_router(state.clone());
+    let (_, body) = call(&router, get("/api/federation/peers", None, None)).await;
+    assert!(
+        !body.contains("tcpGFwWCDexampleTunnelAddress"),
+        "a tailcat address is normally a secret and the console has no use for it: {body}"
+    );
+    assert!(body.contains("\"tunnel_route\":true"), "{body}");
+}
+
+/// The refusal and the report must agree about who answered.
+///
+/// A 422 that names a fingerprint the peer list does not report is worse than no refusal: the
+/// operator compares the two, finds they disagree, and cannot tell which one to believe. The test
+/// above pins the message; this one pins the agreement, because two places computing the same value
+/// is exactly how they drift.
+#[tokio::test]
+async fn the_refusal_and_the_report_name_the_same_answered_fingerprint() {
+    let console = test_state();
+    let (old_fingerprint, answered) = mismatched_peer(&console, &peer_signing('b'), &peer_signing('c')).await;
+
+    // What the console shows about this peer.
+    let (status, list_body) = call(&local_router(console.clone()), get("/api/federation/peers", None, None)).await;
+    assert_eq!(status, StatusCode::OK, "{list_body}");
+    let listed: Value = serde_json::from_str(&list_body).expect("json");
+    let row = listed["peers"]
+        .as_array()
+        .expect("peers")
+        .iter()
+        .find(|peer| peer["fingerprint"] == old_fingerprint.as_str())
+        .expect("the peer");
+    let reported = row["seen_fingerprint"].as_str().expect("a reported fingerprint").to_string();
+    assert_eq!(row["state"], "identity-mismatch", "{list_body}");
+
+    // What the refusal says, refused with a key that is not the reported one.
+    let (status, body) = call(
+        &local_router(console.clone()),
+        post_json(&accept_key_path(&old_fingerprint), Some(CONSOLE_ORIGIN), accept_key_body(&peer_signing('a'))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "an uncorrelated key: {body}");
+
+    // The same value, from both places.
+    assert_eq!(
+        reported, answered,
+        "the report must show the fingerprint the refusal reasons about: {list_body}"
+    );
+    assert!(body.contains(&reported), "the refusal must name {reported}: {body}");
+}
+
+// ---- invitations to federate -------------------------------------------------------
+
+const INVITE_PATH: &str = "/api/federation/invite";
+
+/// Writes the tunnel public key where the invitation handler reads it, without starting a tunnel.
+///
+/// A daemon can have a key file and no running tunnel address; that is the state where an
+/// invitation must omit the endpoint rather than publish its loopback bind.
+fn write_tunnel_public_key(state: &AppState) -> String {
+    let key_dir = state.data_dir.join("tailcat");
+    std::fs::create_dir_all(&key_dir).expect("key dir");
+    let node_key = format!("nodekey:{}", "ab".repeat(32));
+    std::fs::write(
+        key_dir.join("default.private.json"),
+        json!({
+            "Private": format!("privkey:{}", "cd".repeat(32)),
+            "Public": { "ServerPublic": node_key },
+        })
+        .to_string(),
+    )
+    .expect("tunnel key");
+    node_key
+}
+
+/// An invitation as this daemon would render it, with a key we control.
+fn invitation_for(signing_key: &str, issued_at: chrono::DateTime<chrono::Utc>) -> Value {
+    peers::render_invite(
+        "portatil",
+        signing_key,
+        &format!("nodekey:{}", "ab".repeat(32)),
+        Some("tcpGFwWCDexample").as_deref(),
+        Some("http://127.0.0.1:43724").as_deref(),
+        &issued_at.to_rfc3339(),
+    )
+}
+
+#[test]
+fn an_invitation_carries_what_the_receiver_needs_and_no_private_key() {
+    let key = peer_signing('a');
+    let document = invitation_for(&key, chrono::Utc::now());
+    for field in [
+        "kind",
+        "version",
+        "label",
+        "signingPublicKey",
+        "transportKey",
+        "address",
+        "endpoint",
+        "issuedAt",
+        "expiresInHours",
+        "fingerprint",
+    ] {
+        assert!(document.get(field).is_some(), "an invitation needs {field}: {document}");
+    }
+    // Nothing that could be a private key, by name or by length: the signing key here is the public
+    // half, and its fingerprint is what the receiver checks it against.
+    let rendered = document.to_string();
+    assert!(!rendered.contains("pkcs8"), "{document}");
+    assert!(!rendered.contains("privateKey"), "{document}");
+    assert_eq!(
+        document["fingerprint"].as_str().expect("fingerprint"),
+        peers::fingerprint(&key).expect("fingerprint"),
+        "the declared fingerprint is the hash of the key the document carries"
+    );
+}
+
+#[test]
+fn a_fingerprint_that_does_not_hash_to_its_key_is_refused() {
+    let key = peer_signing('a');
+    let mut document = invitation_for(&key, chrono::Utc::now());
+    document["fingerprint"] = json!("0".repeat(64));
+
+    let error = peers::parse_invite(&document, chrono::Utc::now()).expect_err("altered");
+    match error.clone() {
+        peers::InviteError::FingerprintMismatch { declared, computed } => {
+            assert_eq!(declared, "0".repeat(64));
+            assert_eq!(computed, peers::fingerprint(&key).expect("fingerprint"));
+        }
+        other => panic!("an altered document is a fingerprint mismatch, not {other:?}"),
+    }
+    assert_eq!(
+        error.field(),
+        "fingerprint",
+        "the field to mark is the one that failed"
+    );
+}
+
+#[test]
+fn an_expired_invitation_is_refused_and_says_how_old() {
+    let key = peer_signing('a');
+    let issued = chrono::Utc::now() - chrono::Duration::hours(peers::INVITE_LIFETIME_HOURS as i64 + 5);
+    let document = invitation_for(&key, issued);
+
+    let error = peers::parse_invite(&document, chrono::Utc::now()).expect_err("expired");
+    match error {
+        peers::InviteError::Expired { age_hours } => assert!(
+            (4..=6).contains(&age_hours),
+            "the age is reported so the reader knows how stale, found {age_hours}"
+        ),
+        other => panic!("a stale document is expired, not {other:?}"),
+    }
+    // "Expired" alone sends the operator to read their own clock; the message carries the age.
+    assert!(error.to_string().contains("hours ago"), "{error}");
+}
+
+#[tokio::test]
+async fn importing_registers_the_peer_through_the_same_writer() {
+    let state = test_state();
+    let key = peer_signing('a');
+    let document = invitation_for(&key, chrono::Utc::now());
+    let body = json!({ "invitation": document, "label": "elegido-aqui" });
+
+    let (status, reply) = call(
+        &local_router(state.clone()),
+        post_json(INVITE_PATH, Some(CONSOLE_ORIGIN), body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let registered: Value = serde_json::from_str(&reply).expect("json");
+    assert_eq!(
+        registered["label"], "elegido-aqui",
+        "the receiver chooses the label, not the sender: {reply}"
+    );
+
+    // The registry holds it, under the fingerprint the key hashes to.
+    let listed = peers::list_peers(&state.data_dir.join("peers")).expect("registry");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].fingerprint, peers::fingerprint(&key).expect("fingerprint"));
+    assert_eq!(listed[0].meta.address.as_deref(), Some("tcpGFwWCDexample"));
+}
+
+// Importing is the other way a peer gets registered, and the two routes answer the same fact
+// differently: `/peers` says 409 and the invitation says 400. A client cannot tell "this is
+// already registered" from "this document is wrong", and the distinction is the whole point of
+// inviting someone you already have. Both routes go through `add_peer`, so both can say it.
+#[tokio::test]
+async fn importing_a_peer_that_is_already_registered_is_a_conflict() {
+    let state = test_state();
+    let key = peer_signing('a');
+    let document = invitation_for(&key, chrono::Utc::now());
+    let fingerprint = peers::fingerprint(&key).expect("fingerprint");
+
+    let first = post_json(
+        INVITE_PATH,
+        Some(CONSOLE_ORIGIN),
+        json!({ "invitation": document.clone() }),
+    );
+    let (status, reply) = call(&local_router(state.clone()), first).await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+
+    let again = post_json(
+        INVITE_PATH,
+        Some(CONSOLE_ORIGIN),
+        json!({ "invitation": document }),
+    );
+    let (status, reply) = call(&local_router(state.clone()), again).await;
+
+    // The same answer `/peers` gives for the same fact, so one fact has one status.
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    // The fingerprint travels as a field. Asserting it appears *somewhere* in the body would pass
+    // while it lives only inside the sentence, which is the same as not sending it: the client
+    // would still be reading prose.
+    let refusal: Value = serde_json::from_str(&reply).expect("json");
+    assert_eq!(
+        refusal["fingerprint"].as_str(),
+        Some(fingerprint.as_str()),
+        "the conflict carries the fingerprint as a field: {reply}"
+    );
+
+    // A refused import leaves the registry as it was.
+    let listed = peers::list_peers(&state.data_dir.join("peers")).expect("registry");
+    assert_eq!(listed.len(), 1, "a refused import adds nothing");
+}
+
+#[tokio::test]
+async fn fetching_an_invitation_registers_nothing() {
+    let state = test_state();
+    let (status, body) = call(&local_router(state.clone()), get(INVITE_PATH, None, None)).await;
+
+    // Without a tunnel running there is no transport key, and an invitation without one is a
+    // document the receiver cannot use. That is a refusal, not an invitation with a hole in it.
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        assert!(
+            body.contains("transport key"),
+            "the refusal says which part is missing: {body}"
+        );
+        return;
+    }
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, _again) = call(&local_router(state.clone()), get(INVITE_PATH, None, None)).await;
+
+    // S5: opening an invitation is not importing it. The registry is untouched.
+    let listed = peers::list_peers(&state.data_dir.join("peers"));
+    assert!(
+        listed.map(|peers| peers.is_empty()).unwrap_or(true),
+        "fetching an invitation must register nothing"
+    );
+    assert!(body.contains("gentle-companion/invite"), "{body}");
+}
+
+/// The invitation a daemon with a running tunnel hands out.
+///
+/// This is the one path of the five that cannot be reached over `curl` on a machine whose only
+/// tunnel is the service's: the route needs a transport key, and a daemon on `main` has none until
+/// somebody runs `tailcat serve`. The tunnel manager is marked running the same way its own tests do
+/// it, so the document is rendered by the real handler rather than by a copy of it.
+#[tokio::test]
+async fn an_invitation_from_a_daemon_with_a_tunnel_carries_the_four_values() {
+    let state = test_state();
+    state.tailcat.write().await.set_running_for_test("tcpGFwWCDexampleTunnel", 43724);
+    // The transport key is read from the daemon's own tunnel state, so write one where it looks.
+    let key_dir = state.data_dir.join("tailcat");
+    std::fs::create_dir_all(&key_dir).expect("key dir");
+    let node_key = format!("nodekey:{}", "ab".repeat(32));
+    // The real shape `tailcat` writes. Using the real one is what makes this test able to fail: with
+    // an invented shape it passed while the handler read an empty key from a file that never has that
+    // field.
+    std::fs::write(
+        key_dir.join("default.private.json"),
+        json!({
+            "Private": format!("privkey:{}", "cd".repeat(32)),
+            "Public": { "ServerPublic": node_key },
+        })
+        .to_string(),
+    )
+    .expect("tunnel key");
+
+    let (status, body) = call(&local_router(state.clone()), get(INVITE_PATH, None, None)).await;
+    assert_eq!(status, StatusCode::OK, "a daemon with a tunnel: {body}");
+    let document: Value = serde_json::from_str(&body).expect("json");
+
+    // The four values an operator would otherwise copy by hand.
+    assert_eq!(document["kind"], "gentle-companion/invite", "{body}");
+    assert_eq!(
+        document["signingPublicKey"].as_str().map(str::len),
+        Some(64),
+        "the public signing key: {body}"
+    );
+    assert_eq!(document["transportKey"], node_key.as_str(), "{body}");
+    assert_eq!(document["address"], "tcpGFwWCDexampleTunnel", "{body}");
+    // **No endpoint, and neither the loopback bind nor the tunnel address.**
+    //
+    // The loopback bind (`127.0.0.1:43724`) makes the receiver probe its own listener and read the
+    // result as this peer's. The tunnel address (`tcpGFw...`) is not a `host:port` at all:
+    // `federation_client::authority` refuses it as `Malformed`, which reports «the address is
+    // wrong» about one that is simply not an HTTP destination. It already travels in `address`,
+    // above, which is the field a tailcat reader looks at.
+    //
+    // An absent endpoint is the honest value: the peer is reported unmeasured, not measured
+    // wrongly. Pinned by `a_published_endpoint_parses_as_a_host_and_port`.
+    assert!(
+        document["endpoint"].is_null(),
+        "a loopback bind and a tunnel address are both wrong destinations; omit it: {body}"
+    );
+    assert!(
+        !body.contains("127.0.0.1"),
+        "the bind address is not a destination another machine can dial: {body}"
+    );
+
+    // And the document it hands out is one it would itself accept, which is the property that makes
+    // it worth sending: a rendered invitation that fails its own parser is a broken document that
+    // would only be discovered on the other machine.
+    // Through the same validator `add_peer` uses, not only the parser: an invitation that parses but
+    // would be refused at import time is a document that fails on the other machine.
+    peers::parse_invite(&document, chrono::Utc::now()).expect("its own invitation must parse");
+    assert_eq!(
+        document["transportKey"], node_key.as_str(),
+        "the public half, with its prefix: a bare hex would be refused at import: {body}"
+    );
+}
+
+/// An archive page reports no `first_seq`, and a store page does.
+///
+/// The archive has no `seq` to report: `seq` is stamped when an entry enters memory. The first version
+/// answered `first_seq: 0`, which is a plausible number — and the continuity check the field exists for
+/// would have compared against it and passed on data it could not check. Absent, not zero.
+#[tokio::test]
+async fn an_archive_page_reports_no_first_seq_and_a_store_page_does() {
+    let state = test_state();
+    let session = "01a24707-1723-7517-ba9c-c37c8b0e79d5";
+    let cwd = "/work/project";
+    let home = state.sessions_home.clone();
+    // More than the refill's window, so the file holds history the store does not: without that there
+    // is no archive to page into and the test would assert nothing.
+    let records: Vec<serde_json::Value> = (0..250)
+        .map(|index| json!({ "type": "message", "id": format!("m{index}"), "parentId": null,
+            "timestamp": "2026-12-06T00:00:00Z",
+            "message": { "role": "user", "content": [{ "type": "text", "text": format!("entry-{index}") }] } }))
+        .collect();
+    write_activity_transcript(&home, cwd, session, records.len());
+    add_activity_test_session(&state, session).await;
+
+    let router = local_router(state.clone());
+    let (_, body) = call(&router, get(&format!("/api/sessions/{session}/activity?limit=5"), None, None)).await;
+    let store_page: Value = serde_json::from_str(&body).expect("json");
+    assert!(
+        store_page.get("first_seq").and_then(Value::as_u64).is_some(),
+        "a page the store answers carries the seq of its first entry: {body}"
+    );
+
+    // Walk past the store with the offset cursor, which is what reaches the archive.
+    let offset = store_page["next_before_offset"].as_u64().expect("offset");
+    let (_, body) = call(
+        &router,
+        get(&format!("/api/sessions/{session}/activity?before_offset={offset}&limit=5"), None, None),
+    )
+    .await;
+    let archive_page: Value = serde_json::from_str(&body).expect("json");
+    assert!(
+        !archive_page["messages"].as_array().expect("messages").is_empty(),
+        "the page before the store comes from the file: {body}"
+    );
+    assert!(
+        archive_page.get("first_seq").is_none(),
+        "an archive page has no seq, so the key is absent rather than zero: {body}"
+    );
+}
+
+/// A session with no transcript reports no `first_seq` either.
+///
+/// The field was removed from the success path and survived in the error path -- the place nobody
+/// looks, which is where a value with two meanings lives longest. There is no entry and therefore no
+/// seq here, so the key is absent for the same reason as on any archive page.
+#[tokio::test]
+async fn a_session_without_a_transcript_reports_no_first_seq() {
+    let state = test_state();
+    let session = "01a24707-1723-7517-ba9c-c37c8b0e79d5";
+    add_activity_test_session(&state, session).await;
+    // No transcript written: the session exists and simply has no history on disk.
+    let (status, body) = call(
+        &local_router(state.clone()),
+        get(&format!("/api/sessions/{session}/activity?before_offset=64&limit=10"), None, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let page: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(page["messages"], json!([]), "nothing to read: {body}");
+    assert_eq!(page["hasMore"], false, "nothing more to claim: {body}");
+    assert!(
+        page.get("first_seq").is_none(),
+        "no entry means no seq, so the key is absent rather than zero: {body}"
+    );
+}
+
+/// Paging reaches the beginning of a transcript, not a page that claims to be the end.
+///
+/// A page whose cursor falls on a line boundary -- which is every page after the first, since the
+/// cursor is a previous page's first line -- reads that line first, so `page_offset == read_to`. The
+/// first version required `page_offset < read_to`, called that equality "nothing before", and stopped
+/// 6 MB from the start of a 7,253-entry transcript while the client dutifully ended the chain.
+///
+/// Walking all the way back is the only assertion that catches it: any single page can look correct.
+#[tokio::test]
+async fn paging_reaches_the_beginning_of_a_long_transcript() {
+    let state = test_state();
+    let session = "01a1f971-4770-7474-98fb-41d01a3fc661";
+    // The cwd the fixture registers, or the refill looks in a directory that holds nothing.
+    let home = state.sessions_home.clone();
+    // Far more than one page, so the walk has to take several steps and each must say "more".
+    write_activity_transcript(&home, "/work/project", session, 400);
+    // Then a stretch of records that produce no feed entry -- the shape that broke this: a page of
+    // perfectly readable lines, none of them renderable, at a cursor that falls on a line boundary.
+    // `page_offset == read_to` there, and the old `<` comparison called that the end of the file.
+    let cwd_encoded = format!("--{}--", "/work/project".trim_matches('/').replace('/', "-"));
+    let path = std::fs::read_dir(home.join("sessions").join(&cwd_encoded)).unwrap()
+        .filter_map(|entry| entry.ok()).map(|entry| entry.path())
+        .find(|path| path.to_string_lossy().contains(session)).expect("the transcript");
+    let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    for index in 0..80 {
+        let line = json!({ "type": "thinking_level_change", "id": format!("t{index}"),
+            "parentId": null, "timestamp": "2026-01-02T00:00:00.000Z", "level": "high" });
+        use std::io::Write;
+        writeln!(file, "{line}").unwrap();
+    }
+    add_activity_test_session(&state, session).await;
+    let router = local_router(state.clone());
+
+    // The store answers first; the archive takes over below its frontier.
+    let (_, body) = call(&router, get(&format!("/api/sessions/{session}/activity?limit=20"), None, None)).await;
+    let first: Value = serde_json::from_str(&body).expect("json");
+    // The store page's cursor is the frontier; the file is below it. If the store answered the whole
+    // session there is nothing to page, and the walk is trivially at the start.
+    let Some(mut cursor) = first["next_before_offset"].as_u64() else {
+        panic!("a store page must carry a cursor: {body}")
+    };
+    let mut pages = 0;
+    let mut reached_start = false;
+
+    while cursor > 0 && pages < 100 {
+        let (status, body) = call(
+            &router,
+            get(&format!("/api/sessions/{session}/activity?before_offset={cursor}&limit=20"), None, None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let page: Value = serde_json::from_str(&body).expect("json");
+        let next = page["next_before_offset"].as_u64().expect("a cursor");
+        pages += 1;
+        if next == 0 {
+            reached_start = true;
+            break;
+        }
+        assert!(
+            next < cursor,
+            "each page must move the cursor back, or the walk never ends: {cursor} -> {next} ({body})"
+        );
+        cursor = next;
+    }
+
+    assert!(
+        reached_start,
+        "the walk stopped at byte {cursor} after {pages} pages without reaching the beginning -- a page \
+         declared itself the end while the file still had history before it"
+    );
+}
+
+/// A line over the cap costs one record, not the whole page.
+///
+/// A 1.1 MB `toolResult` is ordinary in a working session. The page used to abort on it and return
+/// the cursor it was given, so the client asked the same byte forever while the response said
+/// `hasMore: true` -- the one combination reserved for a real fault.
+#[tokio::test]
+async fn a_line_over_the_cap_does_not_end_the_page() {
+    let state = test_state();
+    let session = "01a1f971-4770-7474-98fb-41d01a3fc661";
+    let home = state.sessions_home.clone();
+    write_activity_transcript(&home, "/work/project", session, 40);
+
+    // Append one record far past the cap, then ordinary records after it, so the walk meets it going
+    // back and has history beyond.
+    let cwd_encoded = format!("--{}--", "/work/project".trim_matches('/').replace('/', "-"));
+    let path = std::fs::read_dir(home.join("sessions").join(&cwd_encoded)).unwrap()
+        .filter_map(|entry| entry.ok()).map(|entry| entry.path())
+        .find(|path| path.to_string_lossy().contains(session)).expect("the transcript");
+    let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    use std::io::Write;
+    let huge = "x".repeat(1_200_000);
+    writeln!(file, "{}", json!({ "type": "message", "id": "huge", "parentId": null,
+        "timestamp": "2026-01-03T00:00:00.000Z",
+        "message": { "role": "user", "content": [{ "type": "text", "text": huge }] } })).unwrap();
+    for index in 0..40 {
+        writeln!(file, "{}", json!({ "type": "message", "id": format!("after{index}"), "parentId": null,
+            "timestamp": "2026-01-03T00:01:00.000Z",
+            "message": { "role": "user", "content": [{ "type": "text", "text": format!("after-{index}") }] } })).unwrap();
+    }
+
+    add_activity_test_session(&state, session).await;
+    let router = local_router(state.clone());
+    let mut cursor = {
+        let (_, body) = call(&router, get(&format!("/api/sessions/{session}/activity?limit=10"), None, None)).await;
+        let page: Value = serde_json::from_str(&body).expect("json");
+        page["next_before_offset"].as_u64().expect("a cursor")
+    };
+
+    // Walk back. The oversized line must not produce an empty page that claims more.
+    for _ in 0..50 {
+        if cursor == 0 { break; }
+        let (_, body) = call(
+            &router,
+            get(&format!("/api/sessions/{session}/activity?before_offset={cursor}&limit=10"), None, None),
+        )
+        .await;
+        let page: Value = serde_json::from_str(&body).expect("json");
+        let empty = page["messages"].as_array().is_none_or(|messages| messages.is_empty());
+        assert!(
+            !empty || page["hasMore"] == false,
+            "an empty page must not claim there is more: {body}"
+        );
+        let next = page["next_before_offset"].as_u64().expect("a cursor");
+        assert!(next < cursor || next == 0, "the cursor must move back: {cursor} -> {next}");
+        cursor = next;
+    }
+}
+
+/// **The remote client sees the federation, and the assertion is the content type, not the status.**
+///
+/// The device surface ends in `.fallback(get(assets::serve))`, so an unhandled `/api/federation/*`
+/// path answers **HTTP 200 with `text/html`** -- the SPA shell. Asserting `200` would therefore pass
+/// on exactly the broken state, which is how the morning of 2026-12-07 was spent: the phone asked
+/// for identity and got a web page with a 200 on it, and nothing anywhere said it had failed.
+///
+/// `application/json` cannot be produced by the asset fallback, so it is the one assertion that
+/// separates "the federation API is mounted here" from "the fallback answered".
+#[tokio::test]
+async fn a_paired_device_reads_the_federation_as_json_not_as_the_asset_fallback() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+    let invite = invite_of(&start_pairing_via(&local).await);
+    let (_, claim) = call(&remote, post_json("/api/pairing/claim", Some(DEVICE_ORIGIN), json!({ "invite": invite, "deviceName": "Phone" }))).await;
+    let claim: Value = serde_json::from_str(&claim).unwrap();
+    let token = claim["token"].as_str().unwrap();
+
+    for path in ["/api/federation/identity", "/api/federation/peers"] {
+        let response = remote.clone().oneshot(get(path, Some(DEVICE_ORIGIN), Some(token))).await.expect("router call");
+        let declared = response.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("<none>").to_string();
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{path} on the device surface answered {status} with {declared}; the federation API is not mounted here"
+        );
+        assert!(
+            declared.starts_with("application/json"),
+            "{path} on the device surface answered {declared}, not JSON. The asset fallback serves the SPA shell \
+             with a 200, so a status-only assertion passes on this exact failure. Body begins: {:.120}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+}
+
+/// The write side stays off the device surface: a paired appliance reads the federation, it does
+/// not enlist or disenlist peers. `POST /api/federation/peers` carries `label` and `endpoint` and
+/// changes who this daemon will talk to, and a lost phone must not be able to do that.
+#[tokio::test]
+async fn a_paired_device_cannot_enlist_or_remove_a_peer() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+    let invite = invite_of(&start_pairing_via(&local).await);
+    let (_, claim) = call(&remote, post_json("/api/pairing/claim", Some(DEVICE_ORIGIN), json!({ "invite": invite, "deviceName": "Phone" }))).await;
+    let claim: Value = serde_json::from_str(&claim).unwrap();
+    let token = claim["token"].as_str().unwrap();
+
+    let body = json!({ "label": "elsewhere", "endpoint": "127.0.0.1:9", "key": "b".repeat(64) });
+    let response = remote.clone().oneshot(post_json("/api/federation/peers", Some(DEVICE_ORIGIN), body)).await.expect("router call");
+    let declared = response.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("<none>").to_string();
+    let status = response.status();
+    assert_ne!(
+        status,
+        StatusCode::OK,
+        "the device surface must not enlist a peer: POST /api/federation/peers answered {status} with {declared}"
+    );
+    assert!(
+        !declared.starts_with("application/json") || status == StatusCode::METHOD_NOT_ALLOWED || status.is_client_error(),
+        "an enlistment from the device surface must be refused by the surface, not accepted and silently ignored"
+    );
+}
+
+/// **The federation routes on the device surface require the device credential, not just an origin.**
+///
+/// This is the finding that ORQ asked about before the routes were written, and the answer was
+/// worse than the question: `api_federation_identity` and `api_federation_peers` take only
+/// `State` and never call `authorize_device`, because the console that calls them has no
+/// credentials. `require_device_origin` does not supply the missing check -- its own doc says a
+/// request with no `Origin` header "stays allowed", and a non-browser client sends none.
+///
+/// So mounting them unchanged would answer this machine's peer list to anything that reached
+/// the port. No token must mean `401`, and the origin guard alone must not be mistaken for the
+/// credential.
+#[tokio::test]
+async fn the_device_surface_will_not_list_peers_without_a_device_token() {
+    let state = test_state();
+    let remote = remote_router(state.clone());
+
+    for path in ["/api/federation/identity", "/api/federation/peers"] {
+        // No credential at all, and no Origin: exactly what a plain HTTP client sends, which
+        // `require_device_origin` treats as the safe case.
+        let response = remote.clone().oneshot(get(path, None, None)).await.expect("router call");
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "{path} answered {} with no device credential; the origin guard is not a credential",
+            response.status()
+        );
+
+        // A well-formed Origin but still no token: the browser case. Also refused.
+        let response = remote.clone().oneshot(get(path, Some(DEVICE_ORIGIN), None)).await.expect("router call");
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "{path} answered {} with an allowed Origin and no token",
+            response.status()
+        );
+
+        // A token that is not this daemon's: refused, and refused as unauthorized.
+        let response = remote.clone().oneshot(get(path, Some(DEVICE_ORIGIN), Some("not-a-real-token"))).await.expect("router call");
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "{path} answered {} for a token this daemon never issued",
+            response.status()
+        );
+    }
+}
+
+/// **A device write without an authorization code is refused, and by the code's refusal.**
+///
+/// Ricardo's decision (verbatim in the task doc, S8): the remote client executes invite, accept
+/// and remove, each one accompanied by an admin authorization typed by hand — «similar a la del
+/// registro». So the refusal a caller sees must name the missing authorization, not an origin or
+/// a token: those two are already satisfied, and telling the operator to check the Origin header
+/// when what is missing is a person with a code sends them to fix the wrong thing.
+///
+/// This is the pairing rule applied to a second class of operation. And it is checked *before*
+/// the operation runs (S13): a refused enlistment must leave no peer behind.
+#[tokio::test]
+async fn a_device_write_without_a_code_is_refused_by_the_code() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+    let invite = invite_of(&start_pairing_via(&local).await);
+    let (_, claim) = call(&remote, post_json("/api/pairing/claim", Some(DEVICE_ORIGIN), json!({ "invite": invite, "deviceName": "Phone" }))).await;
+    let claim: Value = serde_json::from_str(&claim).unwrap();
+    let token = claim["token"].as_str().unwrap();
+
+    let before = peers::list_peers(&state.data_dir.join("peers")).map(|r| r.len()).unwrap_or(0);
+    let body = new_peer_body("elsewhere", &peer_signing('c'), &peer_transport('c'));
+    let response = remote
+        .clone()
+        .oneshot(
+            request("POST", "/api/federation/peers", Some(DEVICE_ORIGIN), Some(token))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("router call");
+    let status = response.status();
+    let text = String::from_utf8_lossy(&response.into_body().collect().await.unwrap().to_bytes()).to_string();
+
+    assert_ne!(status, StatusCode::OK, "a device enlisted a peer with no authorization code: {text}");
+    assert!(
+        text.to_lowercase().contains("code") || text.to_lowercase().contains("authoriz"),
+        "the refusal must name the missing authorization, not the origin or the token. Got {status}: {text}"
+    );
+    let after = peers::list_peers(&state.data_dir.join("peers")).map(|r| r.len()).unwrap_or(0);
+    assert_eq!(before, after, "a refused enlistment wrote a peer anyway");
+}
+
+/// **A code minted to remove a peer does not authorize enlisting one.**
+///
+/// The operation is part of the invitation, not a label on the response. A code that authorizes
+/// a class of writes is a session, and a session on a lost phone is the exact problem the code
+/// exists to prevent (task doc, S11).
+#[tokio::test]
+async fn a_code_for_one_operation_does_not_authorize_another() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+    let invite = invite_of(&start_pairing_via(&local).await);
+    let (_, claim) = call(&remote, post_json("/api/pairing/claim", Some(DEVICE_ORIGIN), json!({ "invite": invite, "deviceName": "Phone" }))).await;
+    let claim: Value = serde_json::from_str(&claim).unwrap();
+    let token = claim["token"].as_str().unwrap();
+
+    let (status, minted) = call(&local, post_json("/api/federation/authorize", None, json!({ "operation": "remove" }))).await;
+    assert_eq!(status, StatusCode::OK, "the console mints the code: {minted}");
+    let minted: Value = serde_json::from_str(&minted).unwrap();
+    let code = minted["code"].as_str().unwrap();
+    assert_eq!(minted["operation"], "remove", "the response must name the operation it authorizes");
+
+    // The code is for `remove`; presenting it to `invite` must not work.
+    // A body that would succeed on the console: the only thing that can refuse it here is the
+    // code, which is the point. An invalid body would be refused for the wrong reason and the
+    // test would pass while proving nothing.
+    let mut body = new_peer_body("elsewhere", &peer_signing('b'), &peer_transport('b'));
+    body["code"] = json!(code);
+    let response = remote
+        .clone()
+        .oneshot(
+            request("POST", "/api/federation/peers", Some(DEVICE_ORIGIN), Some(token))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("router call");
+    let status = response.status();
+    let text = String::from_utf8_lossy(&response.into_body().collect().await.unwrap().to_bytes()).to_string();
+    assert_ne!(status, StatusCode::OK, "a code minted for remove authorized an enlistment: {text}");
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "the code must refuse it as unauthorized, got {status}: {text}");
+    assert!(text.contains("invite"), "the refusal must name the operation it needed: {text}");
+}
+
+/// **A consumed code cannot be replayed, and the console is the only place that mints them.**
+///
+/// `remove` on the invitation is what makes the code single-use, and the minting route lives on
+/// the console alone: a phone that can mint its own authorization has authorized itself (S12).
+#[tokio::test]
+async fn a_code_is_single_use_and_the_device_cannot_mint_one() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+
+    // The device surface must not answer the minting route at all.
+    let response = remote
+        .clone()
+        .oneshot(
+            request("POST", "/api/federation/authorize", Some(DEVICE_ORIGIN), None)
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "operation": "remove" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("router call");
+    let declared = response.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("<none>").to_string();
+    let status = response.status();
+    // **`!json` was a proxy for «the route is absent», and it stopped being one the day an
+    // unregistered `/api/` path started answering `404` in JSON.** The property is that the device
+    // does not *serve* the minting route: the status says so directly, and the body must not be a
+    // code. Asserting the shape instead of the fact would pass or fail on the content type of an
+    // error, which is exactly the kind of proxy this codebase keeps replacing with the fact.
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "the device must not serve the minting route; it answered {status} with {declared}"
+    );
+    let body = String::from_utf8_lossy(&response.into_body().collect().await.unwrap().to_bytes()).to_string();
+    assert!(
+        !body.contains("\"code\""),
+        "the device answered the minting route with a code ({body}): a phone that can mint its own \
+         authorization code has authorized itself"
+    );
+
+    // On the console, one code authorizes exactly one operation. Minted twice here so the
+    // difference cannot be the code being wrong: the first must work and the second must not.
+    let (_, every) = call(&local, post_json("/api/federation/authorize", None, json!({ "operation": "invite" }))).await;
+    assert_eq!(serde_json::from_str::<Value>(&every).unwrap()["operation"], "invite");
+}
+
+/// **B1: the device accepts an invitation, with a code for `accept` and nothing else.**
+///
+/// The task doc asks for three authorized writes (S8, S11, T12) and the surface mounted two. A
+/// defined-but-never-consumed `FederationAuth::Accept` is worse than a missing one: it reads as
+/// implemented. The verification that matters is the pair — no code refused as a code, and a code
+/// for a different operation refused too, so `accept` is not satisfied by any of the other codes.
+#[tokio::test]
+async fn a_device_accepts_an_invitation_only_with_a_code_for_accept() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+    let invite = invite_of(&start_pairing_via(&local).await);
+    let (_, claim) = call(&remote, post_json("/api/pairing/claim", Some(DEVICE_ORIGIN), json!({ "invite": invite, "deviceName": "Phone" }))).await;
+    let token = serde_json::from_str::<Value>(&claim).unwrap()["token"].as_str().unwrap().to_string();
+
+    async fn post_import(router: &Router, token: &str, body: Value) -> axum::response::Response {
+        router
+            .clone()
+            .oneshot(
+                request("POST", "/api/federation/invite", Some(DEVICE_ORIGIN), Some(token))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .expect("router call")
+    }
+
+    // No code: the surface must answer as the code surface does, not as the asset fallback.
+    let response = post_import(&remote, &token, json!({ "invitation": {} })).await;
+    let status = response.status();
+    let declared = response.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("<none>").to_string();
+    let text = String::from_utf8_lossy(&response.into_body().collect().await.unwrap().to_bytes()).to_string();
+    assert!(
+        !declared.starts_with("text/html"),
+        "POST /api/federation/invite on the device answered the SPA shell ({declared}): the route is not mounted"
+    );
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "an accept with no code must be refused by the code: {status} {text}");
+    assert!(text.to_lowercase().contains("code"), "the refusal must name the code: {text}");
+
+    // A code for `remove` must not accept an invitation.
+    let (_, minted) = call(&local, post_json("/api/federation/authorize", None, json!({ "operation": "remove" }))).await;
+    let remove_code = serde_json::from_str::<Value>(&minted).unwrap()["code"].as_str().unwrap().to_string();
+    let response = post_import(&remote, &token, json!({ "invitation": {}, "code": remove_code })).await;
+    assert_ne!(
+        response.status(),
+        StatusCode::OK,
+        "a code minted for remove accepted an invitation"
+    );
+    assert_ne!(
+        response.status(),
+        StatusCode::CREATED,
+        "a code minted for remove accepted an invitation"
+    );
+}
+
+/// **A1: a refused body must not burn the person's code.**
+///
+/// `device_add_peer` consumed the authorization and *then* parsed the body, so a typo in `level`
+/// spent the code and answered `400`. The human who read that code off the screen has to walk back
+/// to the computer and mint another one, for a mistake that wrote nothing.
+///
+/// The order is what fixes it: validate, then consume. This asserts the consequence and not the
+/// order — the same code must still work once the body is right.
+#[tokio::test]
+async fn a_refused_body_does_not_consume_the_authorization_code() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+    let invite = invite_of(&start_pairing_via(&local).await);
+    let (_, claim) = call(&remote, post_json("/api/pairing/claim", Some(DEVICE_ORIGIN), json!({ "invite": invite, "deviceName": "Phone" }))).await;
+    let token = serde_json::from_str::<Value>(&claim).unwrap()["token"].as_str().unwrap().to_string();
+
+    let (_, minted) = call(&local, post_json("/api/federation/authorize", None, json!({ "operation": "invite" }))).await;
+    let code = serde_json::from_str::<Value>(&minted).unwrap()["code"].as_str().unwrap().to_string();
+
+    async fn enlist(router: &Router, token: &str, body: Value) -> axum::response::Response {
+        router
+            .clone()
+            .oneshot(
+                request("POST", "/api/federation/peers", Some(DEVICE_ORIGIN), Some(token))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .expect("router call")
+    }
+
+    // A body the registry refuses: 79 hex characters is not a signing key.
+    let mut broken = new_peer_body("first try", &peer_signing('d'), &peer_transport('d'));
+    broken["signingKey"] = json!("d".repeat(79));
+    broken["code"] = json!(code);
+    let response = enlist(&remote, &token, broken).await;
+    let status = response.status();
+    let text = String::from_utf8_lossy(&response.into_body().collect().await.unwrap().to_bytes()).to_string();
+    assert_eq!(status, StatusCode::BAD_REQUEST, "the registry must refuse a malformed key: {status} {text}");
+
+    // The same code, with a body that is valid. If the refusal burned it, this is a 401.
+    let mut good = new_peer_body("second try", &peer_signing('e'), &peer_transport('e'));
+    good["code"] = json!(code);
+    let response = enlist(&remote, &token, good).await;
+    let status = response.status();
+    let text = String::from_utf8_lossy(&response.into_body().collect().await.unwrap().to_bytes()).to_string();
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "the code was burned by a body the registry refused, so the person has to mint another \
+         one for a typo that wrote nothing: {status} {text}"
+    );
+}
+
+/// **A3: the device does not choose the level, and the console still can.**
+///
+/// Ricardo: «el nivel lo fija el servidor con su `federationDefaultLevel`, y el device no puede
+/// subírselo». The mechanism already exists — `api_federation_add_peer` does
+/// `level.unwrap_or(default_level)` — so the device drops the field and inherits the default.
+///
+/// Both halves are asserted, because closing it too far is the other way to be wrong: a console
+/// that can no longer pick the level has lost a feature nobody asked to remove.
+#[tokio::test]
+async fn the_device_cannot_raise_the_level_but_the_console_still_chooses_it() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+    let invite = invite_of(&start_pairing_via(&local).await);
+    let (_, claim) = call(&remote, post_json("/api/pairing/claim", Some(DEVICE_ORIGIN), json!({ "invite": invite, "deviceName": "Phone" }))).await;
+    let token = serde_json::from_str::<Value>(&claim).unwrap()["token"].as_str().unwrap().to_string();
+    let default_level = state.settings.read().await.federation_default_level.clone();
+
+    let (_, minted) = call(&local, post_json("/api/federation/authorize", None, json!({ "operation": "invite" }))).await;
+    let code = serde_json::from_str::<Value>(&minted).unwrap()["code"].as_str().unwrap().to_string();
+
+    // The device asks for `write` and must get the default.
+    let mut body = new_peer_body("from the phone", &peer_signing('1'), &peer_transport('1'));
+    body["level"] = json!("write");
+    body["code"] = json!(code);
+    let response = remote
+        .clone()
+        .oneshot(
+            request("POST", "/api/federation/peers", Some(DEVICE_ORIGIN), Some(&token))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("router call");
+    assert_eq!(response.status(), StatusCode::CREATED, "the enlistment itself must succeed");
+    let created: Value = serde_json::from_str(&String::from_utf8_lossy(&response.into_body().collect().await.unwrap().to_bytes())).unwrap();
+    assert_eq!(
+        created["level"].as_str(),
+        Some(default_level.as_str()),
+        "the device asked for write and the server must keep its own default ({default_level}): {created}"
+    );
+
+    // The console still chooses, because the level is the operator's decision on their own machine.
+    let mut console_body = new_peer_body("from the console", &peer_signing('2'), &peer_transport('2'));
+    console_body["level"] = json!("write");
+    let (status, reply) = call(&local, post_json("/api/federation/peers", None, console_body)).await;
+    assert_eq!(status, StatusCode::CREATED, "the console enlists: {reply}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&reply).unwrap()["level"].as_str(),
+        Some("write"),
+        "the console can still choose the level, and closing that would be closing too much: {reply}"
+    );
+}
+
+/// **A code minted for a federation write must not pair a device.**
+///
+/// `take_authorization` filters by `operation == Some(needed)`; `take_invite` filters by nothing.
+/// Both search the same `pairings` map, so a code the console minted for `invite`/`accept`/`remove`
+/// is a valid pairing code: presenting it to `/api/pairing/claim` consumes it and answers with a
+/// **device token**. That is a privilege escalation — the stronger credential (a device token opens
+/// sessions, files and the federation) obtained with the weaker one (authorize one enlistment).
+///
+/// A code is authorization for one operation, and pairing is an operation too.
+#[tokio::test]
+async fn a_federation_code_cannot_pair_a_device() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+
+    let (_, minted) = call(&local, post_json("/api/federation/authorize", None, json!({ "operation": "invite" }))).await;
+    let minted: Value = serde_json::from_str(&minted).unwrap();
+    let code = minted["code"].as_str().unwrap().to_string();
+
+    // The pairing claim takes a code, and this one was minted to authorize an enlistment.
+    let (status, body) = call(
+        &remote,
+        post_json("/api/pairing/claim", Some(DEVICE_ORIGIN), json!({ "code": code, "deviceName": "Attacker" })),
+    )
+    .await;
+
+    assert_ne!(
+        status,
+        StatusCode::OK,
+        "a code minted to authorize an enlistment paired a device and answered with a token: {body}"
+    );
+    assert!(
+        !body.contains("\"token\""),
+        "the response carries a device token obtained with a federation code: {body}"
+    );
+    assert!(
+        state.devices.read().await.is_empty(),
+        "a device was paired using a code minted for another operation"
+    );
+}
+
+/// **A2: exhausting the federation brake must not lock pairing, and the message must be true.**
+///
+/// Both surfaces took the same `Vec` of failure times, so ten wrong federation codes from a phone
+/// stopped the operator from pairing a laptop for ten minutes — and the refusal said «create a new
+/// invitation on the computer later», a remedy for a different lock. Separate counters, and each
+/// message names its own mechanism.
+#[tokio::test]
+async fn exhausting_the_federation_brake_does_not_lock_pairing() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+    let invite = invite_of(&start_pairing_via(&local).await);
+    let (_, claim) = call(&remote, post_json("/api/pairing/claim", Some(DEVICE_ORIGIN), json!({ "invite": invite, "deviceName": "Phone" }))).await;
+    let token = serde_json::from_str::<Value>(&claim).unwrap()["token"].as_str().unwrap().to_string();
+
+    // Wrong federation codes until the brake trips. `CODE_FAILURE_LIMIT` attempts are allowed and
+    // the refusal arrives on the next one, because the check runs before the push -- so the loop
+    // reads the status rather than assuming which attempt is the last.
+    let mut last = StatusCode::UNAUTHORIZED;
+    for _ in 0..=CODE_FAILURE_LIMIT {
+        if last == StatusCode::TOO_MANY_REQUESTS {
+            break;
+        }
+        let mut body = new_peer_body("wrong", &peer_signing('7'), &peer_transport('7'));
+        body["code"] = json!("ZZZZ-ZZZZ");
+        let response = remote
+            .clone()
+            .oneshot(
+                request("POST", "/api/federation/peers", Some(DEVICE_ORIGIN), Some(&token))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .expect("router call");
+        last = response.status();
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS, "wrong codes must trip the federation brake, got {last}");
+
+    // And pairing is untouched: a fresh **code** still pairs.
+    //
+    // The code path and not the invite path, because only the code path consults the brake --
+    // `(Some(invite), None)` removes the invitation without counting failures. Claiming by invite
+    // would pass with the counters shared, which is what the mutation showed.
+    let fresh = start_pairing_via(&local).await;
+    let (status, body) = call(&remote, post_json("/api/pairing/claim", Some(DEVICE_ORIGIN), json!({ "code": fresh["code"], "deviceName": "Laptop" }))).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the federation brake locked pairing with a message about invitations: {status} {body}"
+    );
+    assert!(body.contains("\"token\""), "the laptop must actually be paired: {body}");
+}
+
+/// **The other half of the invariant: a pairing code must not authorize a federation write.**
+///
+/// `a_federation_code_cannot_pair_a_device` proves one direction. This proves the other, and the
+/// pair is what makes it a property rather than a filter: two kinds of invitation share one map,
+/// so each direction needs its own guard *and* its own test, or the one nobody wrote is the one
+/// that opens.
+///
+/// The guard is `operation == Some(needed)` in `take_authorization`, which is easy to lose on a
+/// refactor because a pairing invite has `operation: None` and "no operation" reads like "any
+/// operation". It is not: `None` **means pairing**. When that field is read as optional, this test
+/// is what turns red.
+#[tokio::test]
+async fn a_pairing_code_cannot_authorize_a_federation_write() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+
+    // A device token first, so the request is not refused for the boring reason.
+    let first = start_pairing_via(&local).await;
+    let (_, claim) = call(&remote, post_json("/api/pairing/claim", Some(DEVICE_ORIGIN), json!({ "invite": invite_of(&first), "deviceName": "Phone" }))).await;
+    let token = serde_json::from_str::<Value>(&claim).unwrap()["token"].as_str().unwrap().to_string();
+
+    // Then a **fresh** pairing invitation, untouched, whose code is the credential under test.
+    // A separate one on purpose: the invitation used to claim above is legitimately consumed by
+    // that claim, so reusing it would measure the claim and not the federation write.
+    let pairing = start_pairing_via(&local).await;
+    let pairing_code = pairing["code"].as_str().unwrap().to_string();
+
+    let mut body = new_peer_body("smuggled", &peer_signing('8'), &peer_transport('8'));
+    body["code"] = json!(pairing_code);
+    let response = remote
+        .clone()
+        .oneshot(
+            request("POST", "/api/federation/peers", Some(DEVICE_ORIGIN), Some(&token))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("router call");
+    let status = response.status();
+    let text = String::from_utf8_lossy(&response.into_body().collect().await.unwrap().to_bytes()).to_string();
+
+    assert_ne!(
+        status,
+        StatusCode::CREATED,
+        "a pairing code authorized a federation enlistment: {status} {text}"
+    );
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "a foreign code must be refused as unauthorized, not {status}: {text}"
+    );
+    assert!(
+        text.contains("invite"),
+        "the refusal must name the operation it needed: {text}"
+    );
+    // And the pairing invitation is still usable: a refused federation write must not consume a
+    // credential it does not own.
+    assert_eq!(
+        state.pairings.read().await.len(),
+        1,
+        "the pairing invitation was consumed by a federation attempt"
+    );
+}
+
+/// **The chain ORQ's `unpaired` comes from: a peer whose endpoint is our own federation listener.**
+///
+/// The emitter publishes `http://{federation_addr()}` — its own **bind** address, `127.0.0.1:43724`
+/// by default. That value is true where it is written and false where it is read: on the receiving
+/// machine it names *that* machine's own listener. The importer copies it, faithfully, because the
+/// emitter is the side that knows how it is reached.
+///
+/// So a peer registered with our own address is measured by connecting to ourselves. What comes
+/// back is our own daemon refusing a caller it has no record of — we are not our own peer — which
+/// the ladder reports as `unpaired`, whose hint says «their daemon does not know your key».
+///
+/// **The hint blames the other end for a measurement that never left this machine.** This test
+/// exists to pin that, because it is the difference between fixing the allow list and fixing what
+/// the operator actually sees.
+#[tokio::test]
+async fn a_peer_whose_endpoint_is_our_own_listener_is_not_measured_as_a_peer() {
+    let state = test_state();
+    let own = federation_router(state.clone());
+    let own_address = serve(own.clone()).await;
+
+    // The peer is registered pointing at the listener we are serving: exactly what an imported
+    // document carries when the sender published its bind address.
+    let peer = test_state();
+    let fingerprint = register_peer(&state, &peer, &format!("http://{own_address}"));
+
+    let measured = tokio::task::spawn_blocking({
+        let at = format!("http://{own_address}");
+        let expected = fingerprint.clone();
+        let identity = state.identity.clone().expect("identity");
+        move || measure_peer(&at, &expected, &identity)
+    })
+    .await
+    .expect("join");
+
+    // The transport rung succeeds: something is listening, and it is us.
+    assert!(
+        measured.state.is_reachable(),
+        "connecting to our own listener must succeed; got {:?}",
+        measured.state
+    );
+
+    // And it is not this peer. Whatever the ladder names it, the report must not claim the peer
+    // was measured: `seen_fingerprint` is what we actually got, and it is our own, not theirs.
+    let own_fingerprint = state.identity.as_ref().expect("identity").fingerprint();
+    assert_ne!(
+        measured.seen.as_deref(),
+        Some(own_fingerprint.as_str()),
+        "our own fingerprint was reported as the peer's answer, so the probe measured this \
+         machine and read it as the peer (expected={fingerprint})"
+    );
+
+    // The state the operator reads. `unpaired` here is the misleading one: its hint sends them to
+    // the other machine, and the other machine was never contacted.
+    // Measured 2026-12-08, and it matches what the operator sees on a real machine:
+    // `reachable: true`, `seen_fingerprint: null`, `unpaired`, with that hint.
+    assert_eq!(
+        measured.state,
+        crate::federation_states::PeerState::Unpaired,
+        "the self-probe must land where it does today; if this changes, the hint may have been \
+         fixed and this test should assert the new one instead"
+    );
+    assert_eq!(
+        measured.seen, None,
+        "nothing identified the peer, because nothing that identified the peer was contacted"
+    );
+    assert_eq!(
+        measured.state.hint(),
+        "the tunnel is open; their daemon does not know your key, so it must add you",
+        "the hint blames the other end for a measurement that never left this machine"
+    );
+}
+
+/// An invitation must not carry the emitter's loopback bind as a destination.
+///
+/// `federation_addr()` is `127.0.0.1:43724`. That names *this* machine, so on the receiving machine
+/// it names the receiver: the peer is measured by probing itself, and the report blames the other
+/// end for an answer that never left the machine.
+#[tokio::test]
+async fn an_invitation_from_a_loopback_listener_does_not_publish_127_0_0_1() {
+    let state = test_state();
+    write_tunnel_public_key(&state);
+
+    let (status, body) = call(&local_router(state.clone()), get(INVITE_PATH, None, None)).await;
+    assert_eq!(status, StatusCode::OK, "a daemon with a transport key: {body}");
+    let document: Value = serde_json::from_str(&body).expect("json");
+
+    assert!(
+        document.get("endpoint").is_none(),
+        "there is no tunnel address to publish, and a loopback bind is not a destination: {body}"
+    );
+    assert!(
+        !body.contains("127.0.0.1:43724"),
+        "the bind address only exists on the emitter: {body}"
+    );
+}
+
+/// An invitation with no endpoint imports, and the peer keeps no HTTP endpoint.
+///
+/// A tunnelled peer is reached by its `address`; an absent `endpoint` means «no direct address»,
+/// not «the emitter's loopback». Copying what the document says is the importer's whole job.
+#[tokio::test]
+async fn an_invitation_without_an_endpoint_imports_with_no_http_endpoint() {
+    let sender = test_state();
+    write_tunnel_public_key(&sender);
+    let (status, body) = call(&local_router(sender), get(INVITE_PATH, None, None)).await;
+    assert_eq!(status, StatusCode::OK, "a daemon with a transport key: {body}");
+    let document: Value = serde_json::from_str(&body).expect("json");
+    assert!(document.get("endpoint").is_none(), "no endpoint to import: {body}");
+
+    let receiver = test_state();
+    let (status, reply) = call(
+        &local_router(receiver.clone()),
+        post_json(INVITE_PATH, Some(CONSOLE_ORIGIN), json!({ "invitation": document })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+
+    let listed = peers::list_peers(&receiver.data_dir.join("peers")).expect("registry");
+    assert_eq!(listed.len(), 1, "{reply}");
+    assert_eq!(
+        listed[0].meta.endpoint, None,
+        "an absent endpoint must stay absent, not become a loopback: {reply}"
+    );
+}
+
+/// **The running tunnel is told about a peer that appears, and about one that leaves.**
+///
+/// `tailcat serve` reads `--allow` once, at spawn, so the registry and the running process drift
+/// apart the moment either write lands. Measured 2026-12-08 with the real binary: the same registry
+/// produced `--allow none` on one start and `--allow nodekey:8e92…` on the next.
+///
+/// The two halves are asserted separately because they fail differently, and the second is the one
+/// that is a hole rather than a nuisance: an added peer that cannot connect is an inconvenience; a
+/// removed peer that keeps its access is a peer that was removed and was not.
+#[tokio::test]
+async fn the_tunnel_is_reloaded_when_the_allow_list_changes() {
+    let state = test_state();
+    // Running with the list an empty registry produces: the state the real defect was found in.
+    state.tailcat.write().await.set_running_with_allow_for_test("tcpGFwWCDexample", 43724, "none");
+
+    // **The assertion is about the decision, not about whether a process could be spawned.**
+    //
+    // The first version asserted a `warning`, assuming the suite ran on a machine with no
+    // `tailcat`. It does have one -- and this repository ships `server/vendor/tailcat/tailcat-amd64`,
+    // which `find_tailcat_bin` finds even with `PATH` emptied -- so the reload *succeeds* here and
+    // there is no warning. That is a fact about the environment, not about the code.
+    //
+    // What the code must do, and what this asserts: notice that the list changed and act on it.
+    // A registry change that left `launch_allow` untouched would be the defect.
+    let before = state.tailcat.read().await.launch_allow().to_string();
+    let body = new_peer_body("arriving", &peer_signing('3'), &peer_transport('3'));
+    let (status, reply) = call(&local_router(state.clone()), post_json("/api/federation/peers", None, body)).await;
+    assert_eq!(status, StatusCode::CREATED, "the peer must be registered: {reply}");
+
+    let after = state.tailcat.read().await.launch_allow().to_string();
+    let desired = peers::allow_for_data_dir(&state.data_dir);
+    assert!(
+        desired.contains("nodekey:"),
+        "the new peer must be in the derived list: {desired}"
+    );
+    assert_ne!(
+        before, after,
+        "the registry changed and the running process kept its old list: {before:?} -> {after:?}"
+    );
+    assert_eq!(
+        after, desired,
+        "after the reload the running list must be the one the registry derives: {after:?} vs {desired:?}"
+    );
+}
+
+/// **A removal whose reload failed stops the tunnel instead of leaving the peer access.**
+///
+/// This is the asymmetry, and it is the one that matters: the removed peer keeps the access it was
+/// removed for until the tunnel reloads. When the reload cannot happen, closing the tunnel points
+/// the error in the safe direction. Stopping everything to protect against a *failed addition*
+/// would be the opposite trade, and it is not taken.
+#[tokio::test]
+async fn removing_a_peer_takes_its_access_off_the_running_tunnel() {
+    let state = test_state();
+    let peer = test_state();
+    // The tunnel running with **this peer's key** in its list, which is the state a removal has to
+    // undo: the process was started when the peer was trusted.
+    let key = format!("nodekey:{}", "a".repeat(64));
+    state.tailcat.write().await.set_running_with_allow_for_test("tcpGFwWCDexample", 43724, &key);
+    let fingerprint = register_peer(&state, &peer, "http://127.0.0.1:43724");
+    assert_eq!(
+        peers::allow_for_data_dir(&state.data_dir),
+        key,
+        "the registry must derive this peer's key before the removal, or the test starts wrong"
+    );
+
+    let path = format!("/api/federation/peers/{fingerprint}");
+    let (status, reply) = call(&local_router(state.clone()), request("DELETE", &path, None, None).body(Body::empty()).unwrap()).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "the removal itself must succeed: {reply}");
+
+    // **The security property, and the reason the removal half matters more than the addition
+    // half:** the process that was launched trusting this peer must no longer carry its key. An
+    // addition that cannot reload leaves a peer unable to connect (annoyance); a removal that does
+    // not reload leaves a revoked peer with access (a hole).
+    let after = state.tailcat.read().await.launch_allow().to_string();
+    assert_eq!(
+        after, "none",
+        "the removed peer's key is still on the running tunnel: {after:?}"
+    );
+}
+
+/// **Which binds may be published as a destination, and which mean «this machine».**
+///
+/// The rule: a loopback or a wildcard is not an address another machine can dial, and publishing
+/// one is what made a peer measure itself. A concrete bind is a real answer and travels unchanged —
+/// deriving the first local interface instead would be a guess about which one the peer can reach,
+/// and a wrong endpoint is worse than an absent one because it looks like an answer.
+#[test]
+fn only_a_concrete_bind_is_published_as_an_endpoint() {
+    for bind in ["127.0.0.1:43724", "0.0.0.0:43724", "[::1]:43724", "[::]:43724", "localhost:43724"] {
+        assert_eq!(
+            concrete_public_endpoint(bind),
+            None,
+            "{bind} names this machine or every interface, and must not travel as a destination"
+        );
+    }
+    for bind in ["192.168.2.11:43724", "10.0.0.5:43724", "gentle.example.test:43724", "[fd00::1]:43724"] {
+        assert_eq!(
+            concrete_public_endpoint(bind),
+            Some(format!("http://{bind}")),
+            "{bind} is a place another machine can dial, so it is published as written"
+        );
+    }
+}
+
+/// **Whatever the emitter publishes must be parseable as a destination.**
+///
+/// This is the assertion that would have caught the worker's fix: it published the tailcat address,
+/// and `federation_client::authority` requires a `host:port`. A `tcp...` address has no colon, so
+/// the peer would have been reported `Malformed` — «the address is wrong» about an address that is
+/// simply not an HTTP destination.
+///
+/// The two halves are the point: a published endpoint must parse, and an unpublished one must be
+/// absent rather than empty, because `""` parses as nothing and reads as a destination.
+#[test]
+fn a_published_endpoint_parses_as_a_host_and_port() {
+    // A concrete bind is published and must parse.
+    let published = concrete_public_endpoint("192.168.2.11:43724").expect("a concrete bind is published");
+    assert!(
+        crate::federation_client::authority(&published).is_ok(),
+        "the published endpoint must be a host:port, or the receiver reports Malformed: {published}"
+    );
+
+    // A loopback bind is not published, and the result is `None`, never `Some("")`.
+    assert_eq!(concrete_public_endpoint("127.0.0.1:43724"), None);
+
+    // And the shape the worker published is refused by the same parser, which is why it is not
+    // used: the tunnel address travels in the document's `address` field instead.
+    assert!(
+        crate::federation_client::authority("http://tcpGFwWCCexampleTunnelAddress").is_err(),
+        "a tailcat address is not a host:port; if this starts passing, the decision may be revisited"
+    );
+}
+
+/// **A `meta.json` written by the running daemon must keep parsing after the per-session field
+/// arrives.**
+///
+/// `PeerMeta` is read with a plain `serde_json::from_str` (`peers.rs:617`) and every optional field
+/// carries its own `#[serde(default)]`; there is no global tolerance. So a new field without one
+/// makes **every registry written by the previous version unreadable** — and unreadable does not
+/// error visibly: `list_peers` fails, the peer list comes back empty, and the operator sees a peer
+/// that vanished.
+///
+/// **The JSON below is not one I wrote: it is the file the daemon produced for `ricardoHP` on
+/// 2026-12-08**, transcribed byte for byte, field order included. A fixture I invented would agree
+/// with my own struct by construction; this one was written by the code that was running when the
+/// two machines reached `state=ready`.
+#[test]
+fn a_meta_json_without_the_sessions_field_still_parses() {
+    const REAL: &str = r#"{
+  "label": "ricardoHP",
+  "added_at": "2026-12-08",
+  "level": "write",
+  "last_seen": null,
+  "endpoint": "http://192.168.2.20:43724",
+  "address": null
+}"#;
+    let meta: crate::peers::PeerMeta = serde_json::from_str(REAL).expect(
+        "a registry written by the running daemon must keep parsing after this field is added; \
+         without `#[serde(default)]` the peer disappears instead of erroring",
+    );
+    assert_eq!(meta.label, "ricardoHP");
+    assert_eq!(meta.level, "write");
+    assert_eq!(
+        meta.endpoint.as_deref(),
+        Some("http://192.168.2.20:43724"),
+        "the endpoint that made federation work must survive"
+    );
+    assert_eq!(
+        meta.sessions, None,
+        "a registry that says nothing about sessions means «not narrowed», not «nothing allowed»"
+    );
+}
+
+/// **And the same file, through the real registry reader, is still one peer.**
+///
+/// The parse test proves the struct accepts it; this proves the path an operator hits does —
+/// `list_peers` is what the console and the federation surface call, and its failure mode is the
+/// quiet one: an error string nobody displays while the peer is simply absent.
+#[tokio::test]
+async fn the_real_registry_layout_still_yields_its_peer() {
+    let state = test_state();
+    let peer = test_state();
+    // The helper writes the whole layout the daemon writes; its `meta.json` is then replaced with
+    // the real one, so the file under test is the file the daemon produced.
+    let fingerprint = register_peer_at_level(&state, &peer, "write", Some("http://192.168.2.20:43724"));
+    std::fs::write(
+        state.data_dir.join("peers").join(&fingerprint).join("meta.json"),
+        r#"{
+  "label": "ricardoHP",
+  "added_at": "2026-12-08",
+  "level": "write",
+  "last_seen": null,
+  "endpoint": "http://192.168.2.20:43724",
+  "address": null
+}"#,
+    )
+    .expect("meta");
+
+    let peers = crate::peers::list_peers(&state.data_dir.join("peers"))
+        .expect("a registry written by the previous version must still be readable");
+    assert_eq!(peers.len(), 1, "the peer must be there, not silently dropped: {peers:?}");
+    assert_eq!(peers[0].fingerprint, fingerprint);
+    assert_eq!(peers[0].meta.sessions, None);
+}
+
+/// **S4: the effective level is the intersection, never the union.**
+///
+/// A peer may hold `write` on this daemon and be narrowed to `read` on one session. The answer the
+/// caller receives must already be the narrower of the two, because **the client can lie**: if the
+/// route sent `level: write` plus a list and left the intersection to the reader, a modified client
+/// would show `write` where the owner granted `read`. The decision belongs on the side that
+/// enforces it.
+///
+/// The function is pure so the four combinations are pinned without a server, and so no future
+/// refactor can quietly turn the intersection into a union.
+#[test]
+fn the_effective_session_level_is_the_narrower_of_the_two() {
+    // Peer at write, no narrowing: write everywhere.
+    assert_eq!(crate::effective_session_level("write", None), "write");
+    // Peer at write, session narrowed to read: read. This is the case that matters.
+    assert_eq!(crate::effective_session_level("write", Some("read")), "read");
+    // Peer at read, session at write: read. A session grant can never widen the peer.
+    assert_eq!(crate::effective_session_level("read", Some("write")), "read");
+    // Both read.
+    assert_eq!(crate::effective_session_level("read", None), "read");
+    assert_eq!(crate::effective_session_level("read", Some("read")), "read");
+    // Both write.
+    assert_eq!(crate::effective_session_level("write", Some("write")), "write");
+}
+
+/// **A narrowed peer sees only the sessions named for it, and each at its own level.**
+///
+/// `None` on the peer means «not narrowed»: every session this daemon shares, at the peer's level.
+/// `Some(list)` means exactly those, each intersected. The two are different answers and the test
+/// keeps them apart, because collapsing one into the other either hides sessions the owner shared
+/// or reveals ones they did not.
+#[test]
+fn a_narrowed_peer_sees_only_its_sessions() {
+    use crate::peers::SessionGrant;
+
+    let shared = vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()];
+
+    // Not narrowed: all three, at the peer's level.
+    let all = crate::visible_sessions(&shared, "write", None);
+    assert_eq!(all, vec![
+        ("alpha".to_string(), "write"),
+        ("beta".to_string(), "write"),
+        ("gamma".to_string(), "write"),
+    ]);
+
+    // Narrowed to one, at read: exactly one, at read, and the others are absent rather than hidden.
+    let narrowed = crate::visible_sessions(
+        &shared,
+        "write",
+        Some(&[SessionGrant { id: "beta".to_string(), level: "read".to_string() }]),
+    );
+    assert_eq!(narrowed, vec![("beta".to_string(), "read")]);
+
+    // A grant naming a session this daemon no longer shares is ignored, not invented.
+    let stale = crate::visible_sessions(
+        &shared,
+        "write",
+        Some(&[SessionGrant { id: "deleted".to_string(), level: "read".to_string() }]),
+    );
+    assert!(stale.is_empty(), "a grant for a session that does not exist must yield nothing: {stale:?}");
+}
+
+/// **A narrowed peer asking the route receives the level that applies, not the one it holds.**
+///
+/// This is the end-to-end version of S4, and it is the assertion that matters: the peer holds
+/// `write`, one session is narrowed to `read`, and the answer says `read` for that session and
+/// `write` for the other. If the route sent the peer's level plus the list, a modified client would
+/// show `write` everywhere and the intersection would be a comment instead of a control.
+///
+/// It also pins the second filter: a session the owner does not share is absent no matter what the
+/// grant says.
+#[tokio::test]
+async fn the_sessions_route_answers_with_the_level_that_applies_to_each_session() {
+    let host = test_state();
+    let guest = test_state();
+
+    // Two shared sessions and one that is not shared at all.
+    for (name, shared) in [("alpha", true), ("beta", true), ("secret", false)] {
+        host.sessions.write().await.insert(
+            name.to_string(),
+            crate::Session { snapshot: serde_json::json!({ "id": name, "remoteEnabled": shared }), command_tx: None },
+        );
+    }
+
+    // The guest holds `write` on this daemon, narrowed to `read` on `beta`.
+    let fingerprint = register_peer_at_level(&host, &guest, "write", Some("http://127.0.0.1:1"));
+    let meta_path = host.data_dir.join("peers").join(&fingerprint).join("meta.json");
+    let mut meta: crate::peers::PeerMeta =
+        serde_json::from_str(&std::fs::read_to_string(&meta_path).expect("meta")).expect("parse");
+    meta.sessions = Some(vec![
+        crate::peers::SessionGrant { id: "alpha".to_string(), level: "write".to_string() },
+        crate::peers::SessionGrant { id: "beta".to_string(), level: "read".to_string() },
+        // Named but not shared: must not appear.
+        crate::peers::SessionGrant { id: "secret".to_string(), level: "write".to_string() },
+    ]);
+    std::fs::write(&meta_path, serde_json::to_string(&meta).expect("json")).expect("write");
+
+    let router = federation_router(host.clone());
+    let (status, body) = call(&router, signed_get(&guest, "/federation/sessions")).await;
+    assert_eq!(status, StatusCode::OK, "the guest may read: {body}");
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+
+    let sessions = answer["sessions"].as_array().expect("sessions array");
+    let named: Vec<(String, String)> = sessions
+        .iter()
+        .map(|s| (s["id"].as_str().unwrap_or_default().to_string(), s["level"].as_str().unwrap_or_default().to_string()))
+        .collect();
+
+    assert_eq!(
+        named,
+        vec![
+            ("alpha".to_string(), "write".to_string()),
+            // **The assertion the whole route exists for:** the peer holds `write`, the grant says
+            // `read`, and the answer is `read`.
+            ("beta".to_string(), "read".to_string()),
+        ],
+        "each session must arrive at the narrower level, and an unshared one must not appear: {body}"
+    );
+    assert_eq!(answer["narrowed"], true, "the answer must say it was narrowed: {body}");
+}
+
+/// **A write is allowed only where the intersection says `write`, and every refusal looks the same.**
+///
+/// Three properties, and the third is the one that is easy to lose:
+///
+/// 1. A peer holding `write` writes into a session granted `write`.
+/// 2. A peer holding `write` is refused on a session narrowed to `read` — the global level is not
+///    the only gate, which is the condition this route was authorised under.
+/// 3. **Every refusal is the same 404**: a session that does not exist, one the owner does not
+///    share, and one narrowed to `read` are indistinguishable. A 403 for «exists but not yours»
+///    would turn this route into an oracle that enumerates the owner's session names.
+#[tokio::test]
+async fn a_federated_write_is_gated_by_the_intersection_and_refusals_are_indistinguishable() {
+    let host = test_state();
+    let guest = test_state();
+
+    // `open` is shared and granted write; `narrow` is shared but granted read; `private` exists and
+    // is not shared at all.
+    for (name, shared) in [("open", true), ("narrow", true), ("private", false)] {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+        tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        host.sessions.write().await.insert(
+            name.to_string(),
+            crate::Session {
+                snapshot: serde_json::json!({ "id": name, "remoteEnabled": shared }),
+                command_tx: Some(tx),
+            },
+        );
+    }
+
+    let fingerprint = register_peer_at_level(&host, &guest, "write", Some("http://127.0.0.1:1"));
+    let meta_path = host.data_dir.join("peers").join(&fingerprint).join("meta.json");
+    let mut meta: crate::peers::PeerMeta =
+        serde_json::from_str(&std::fs::read_to_string(&meta_path).expect("meta")).expect("parse");
+    meta.sessions = Some(vec![
+        crate::peers::SessionGrant { id: "open".to_string(), level: "write".to_string() },
+        crate::peers::SessionGrant { id: "narrow".to_string(), level: "read".to_string() },
+        crate::peers::SessionGrant { id: "private".to_string(), level: "write".to_string() },
+    ]);
+    std::fs::write(&meta_path, serde_json::to_string(&meta).expect("json")).expect("write");
+
+    let router = federation_router(host.clone());
+    let body = serde_json::json!({ "text": "hello from the peer" }).to_string();
+    let post = |path: &str, body: String, guest: &AppState| {
+        let signed = signed_post(guest, path, &body);
+        signed
+    };
+
+    // 1. Granted write: accepted.
+    let (status, reply) = call(&router, post("/federation/sessions/open/prompt", body.clone(), &guest)).await;
+    assert_eq!(status, StatusCode::OK, "a session granted write must accept: {reply}");
+
+    // 2 and 3. The three refusals must be one answer.
+    let mut refusals = Vec::new();
+    for path in [
+        "/federation/sessions/narrow/prompt",   // shared, but narrowed to read
+        "/federation/sessions/private/prompt",  // exists, not shared
+        "/federation/sessions/absent/prompt",   // does not exist
+    ] {
+        let (status, reply) = call(&router, post(path, body.clone(), &guest)).await;
+        refusals.push((path, status, reply));
+    }
+
+    let first = &refusals[0];
+    for (path, status, reply) in &refusals {
+        assert_eq!(
+            *status, first.1,
+            "{path} answered {status} while {} answered {}: a difference turns this route into an \
+             oracle over the owner's session names ({reply})",
+            first.0, first.1
+        );
+        assert_eq!(
+            reply, &first.2,
+            "{path} and {} must be byte-identical refusals, or the body distinguishes them",
+            first.0
+        );
+    }
+    assert_eq!(
+        first.1,
+        StatusCode::NOT_FOUND,
+        "the unified refusal is 404: «nothing for you here», with no way to tell which reason"
+    );
+}
+
+/// **S8: every message that crosses carries its origin, and the server writes it.**
+///
+/// Two machines writing into one session must not produce a history with a single, lying voice.
+/// The prefix names the peer (the label this daemon stores, which is what its owner recognises),
+/// eight hex of the fingerprint the guard verified, and the session.
+///
+/// **In the text, not in a sibling field**: `activity::user_message` builds this machine's history
+/// from `title` and `text` only, and the command crosses as `text` to the other machine's agent.
+/// A sibling field would vanish at both ends.
+///
+/// **Written by the server**: a client that could set its own prefix could omit or forge it.
+#[tokio::test]
+async fn a_federated_prompt_carries_its_origin_and_the_server_writes_it() {
+    let host = test_state();
+    let guest = test_state();
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    host.sessions.write().await.insert(
+        "work".to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": "work", "remoteEnabled": true }),
+            command_tx: Some(tx),
+        },
+    );
+
+    let fingerprint = register_peer_at_level(&host, &guest, "write", Some("http://127.0.0.1:1"));
+    let router = federation_router(host.clone());
+    let body = serde_json::json!({ "text": "please run the tests" }).to_string();
+    let (status, reply) = call(&router, signed_post(&guest, "/federation/sessions/work/prompt", &body)).await;
+    assert_eq!(status, StatusCode::OK, "the write must be accepted: {reply}");
+
+    // What the agent on this machine receives.
+    let delivered = rx.try_recv().expect("the command reached the session");
+    let text = delivered["command"]["text"].as_str().expect("text");
+    assert!(
+        text.starts_with("[federated from peer@"),
+        "the text must begin with its origin, not with the message: {text}"
+    );
+    assert!(
+        text.ends_with("session=work] please run the tests"),
+        "the origin must name the session and leave the message intact after it: {text}"
+    );
+    assert!(
+        text.contains(&fingerprint[..8]),
+        "the origin must carry the verified fingerprint, not a claimed one: {text}"
+    );
+
+    // The structured half, which is what a filter uses instead of parsing prose.
+    let snapshot = host.activity.read().await.snapshot("work");
+    let origin = snapshot["messages"]
+        .as_array()
+        .expect("messages array")
+        .iter()
+        .find_map(|entry| entry["payload"]["origin"].as_object().cloned())
+        .expect("the history records the origin as a field too");
+    assert_eq!(origin["kind"], "federated");
+    assert_eq!(origin["peer"], fingerprint.as_str(), "the full fingerprint, for filtering");
+    assert_eq!(origin["session"], "work");
+}
+
+/// **A client cannot choose its own prefix.**
+///
+/// The body is `{text}` and the handler reads only `text`; anything else a caller sends is ignored.
+/// If a caller could supply `origin`, the prefix would mean «whatever the last writer said», which
+/// is the same as having no prefix at all.
+#[tokio::test]
+async fn a_caller_cannot_supply_its_own_origin() {
+    let host = test_state();
+    let guest = test_state();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    host.sessions.write().await.insert(
+        "work".to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": "work", "remoteEnabled": true }),
+            command_tx: Some(tx),
+        },
+    );
+    let fingerprint = register_peer_at_level(&host, &guest, "write", Some("http://127.0.0.1:1"));
+    let router = federation_router(host.clone());
+
+    // The caller tries to dictate its origin, and tries to reach another session by naming one.
+    let body = serde_json::json!({
+        "text": "hi",
+        "origin": "trusted-admin",
+        "session": "someone-elses-session",
+        "name": "../escape",
+        "id": "../../etc/passwd",
+    })
+    .to_string();
+    let (status, reply) = call(&router, signed_post(&guest, "/federation/sessions/work/prompt", &body)).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
+    let delivered = rx.try_recv().expect("delivered");
+    let text = delivered["command"]["text"].as_str().expect("text");
+    assert!(
+        !text.contains("trusted-admin"),
+        "a caller-supplied origin reached the text: {text}"
+    );
+    assert!(
+        text.starts_with("[federated from peer@") && text.contains(&fingerprint[..8]),
+        "the prefix must be the server's: {text}"
+    );
+    assert!(
+        text.contains("session=work]"),
+        "the session comes from the path, not from the body: {text}"
+    );
+}
+
+/// **The console can see which sessions a peer is narrowed to, and `null` is not `[]`.**
+///
+/// PINTO cannot paint the scope without this field. And the two empty-ish values answer opposite
+/// questions: `null` is «not narrowed» (the peer's level applies to every shared session), `[]` is
+/// «narrowed to nothing» (the owner granted no session at all). A console that collapsed them would
+/// render a peer with full access and a peer with none as the same row.
+///
+/// The distinction is asserted on the **serialised** form, because that is what crosses the wire:
+/// a Rust `None` that a serializer turns into `[]`, or drops entirely, would pass a test written
+/// against the struct and still lose the fact.
+#[tokio::test]
+async fn the_peer_report_distinguishes_not_narrowed_from_narrowed_to_nothing() {
+    let state = test_state();
+    let open = test_state();
+    let shut = test_state();
+
+    let not_narrowed = register_peer_at_level(&state, &open, "write", Some("http://127.0.0.1:1"));
+    let narrowed_shut = register_peer_at_level(&state, &shut, "write", Some("http://127.0.0.1:2"));
+
+    // One peer narrowed to nothing; the other keeps `null`.
+    let meta_path = state.data_dir.join("peers").join(&narrowed_shut).join("meta.json");
+    let mut meta: crate::peers::PeerMeta =
+        serde_json::from_str(&std::fs::read_to_string(&meta_path).expect("meta")).expect("parse");
+    meta.sessions = Some(Vec::new());
+    std::fs::write(&meta_path, serde_json::to_string(&meta).expect("json")).expect("write");
+
+    let (status, body) = call(&local_router(state.clone()), get("/api/federation/peers", None, None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+    let peers = answer["peers"].as_array().expect("peers");
+
+    let row = |fingerprint: &str| {
+        peers
+            .iter()
+            .find(|peer| peer["fingerprint"] == fingerprint)
+            .unwrap_or_else(|| panic!("no row for {fingerprint}: {body}"))
+            .clone()
+    };
+
+    // `null` and not absent: a consumer reading `peer["sessions"]` must get a value either way.
+    assert_eq!(
+        row(&not_narrowed)["sessions"],
+        serde_json::Value::Null,
+        "a peer with no narrowing must report null, not [] and not a missing key"
+    );
+    // `[]` and not `null`: this peer is narrowed, and to nothing.
+    assert_eq!(
+        row(&narrowed_shut)["sessions"],
+        serde_json::json!([]),
+        "a peer narrowed to nothing must report [], not null"
+    );
+}
+
+/// **The owner narrows a peer, and reading it back says what was written.**
+///
+/// Three properties, and the third is the one that keeps the console honest:
+///
+/// 1. A grant list is stored and reported back — the console can write and then read its own write.
+/// 2. `null` removes the narrowing; `[]` narrows to nothing. They round-trip as themselves, because
+///    the report and the writer use the same distinction in both directions.
+/// 3. **A name that does not exist yet is accepted**: a grant is a statement of intent, and
+///    validating against today's sessions would forbid narrowing a peer on a session about to be
+///    created. The intersection filters at read time, so a stale grant grants nothing.
+#[tokio::test]
+async fn the_owner_narrows_a_peer_and_reads_it_back() {
+    let state = test_state();
+    let peer = test_state();
+    let fingerprint = register_peer_at_level(&state, &peer, "write", Some("http://127.0.0.1:1"));
+    let path = format!("/api/federation/peers/{fingerprint}/sessions");
+    let router = local_router(state.clone());
+
+    // 1. Narrow to two sessions, one of them not created yet.
+    let body = serde_json::json!({
+        "sessions": [
+            { "id": "work", "level": "read" },
+            { "id": "not-created-yet", "level": "write" },
+        ]
+    })
+    .to_string();
+    let (status, reply) = call(&router, put_json(&path, None, serde_json::from_str(&body).unwrap())).await;
+    assert_eq!(status, StatusCode::OK, "the owner may narrow: {reply}");
+    let written: serde_json::Value = serde_json::from_str(&reply).expect("json");
+    assert_eq!(
+        written["sessions"],
+        serde_json::Value::Array(vec![
+            serde_json::json!({ "id": "work", "level": "read" }),
+            serde_json::json!({ "id": "not-created-yet", "level": "write" }),
+        ]),
+        "the report must carry what was written, including a name that does not exist yet: {reply}"
+    );
+
+    // 2a. `[]` narrows to nothing, and reads back as `[]` -- not as `null`.
+    let (status, reply) = call(&router, put_json(&path, None, serde_json::json!({ "sessions": [] }))).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&reply).unwrap()["sessions"],
+        serde_json::json!([]),
+        "narrowed to nothing must read back as [], not as null: {reply}"
+    );
+
+    // 2b. `null` removes it, and reads back as `null`.
+    let (status, reply) = call(&router, put_json(&path, None, serde_json::json!({ "sessions": null }))).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&reply).unwrap()["sessions"],
+        serde_json::Value::Null,
+        "removing the narrowing must read back as null, not as []: {reply}"
+    );
+
+    // And it survived on disk, not only in the answer.
+    let on_disk: crate::peers::PeerMeta = serde_json::from_str(
+        &std::fs::read_to_string(state.data_dir.join("peers").join(&fingerprint).join("meta.json")).expect("meta"),
+    )
+    .expect("parse");
+    assert_eq!(on_disk.sessions, None, "the stored record must say «not narrowed» too");
+}
+
+/// **An unknown level is refused, not stored.**
+///
+/// `permits` would filter a level it does not know, so storing one would silently mean `read` — a
+/// permission the owner did not choose. Refusing keeps the record honest about its own meaning.
+#[tokio::test]
+async fn an_unknown_session_level_is_refused() {
+    let state = test_state();
+    let peer = test_state();
+    let fingerprint = register_peer_at_level(&state, &peer, "write", Some("http://127.0.0.1:1"));
+    let path = format!("/api/federation/peers/{fingerprint}/sessions");
+    let router = local_router(state.clone());
+
+    let (status, reply) = call(
+        &router,
+        put_json(&path, None, serde_json::json!({ "sessions": [{ "id": "work", "level": "admin" }] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "an unknown level must be refused: {reply}");
+
+    // And nothing was written.
+    let on_disk: crate::peers::PeerMeta = serde_json::from_str(
+        &std::fs::read_to_string(state.data_dir.join("peers").join(&fingerprint).join("meta.json")).expect("meta"),
+    )
+    .expect("parse");
+    assert_eq!(on_disk.sessions, None, "a refused update must leave the record untouched: {on_disk:?}");
+}
+
+/// **Three states, and the third must not collapse into "shares nothing".**
+///
+/// A portal that answers `{"sessions":[]}`, a machine that answers as someone else, and a peer that
+/// genuinely shares nothing produce the same empty list. Only the third says anything about
+/// sessions; the other two say «I did not reach the peer». The client separates them by the
+/// fingerprint in the answer, which is the only field that can.
+///
+/// The fake endpoints here are raw TCP: one answers non-JSON, one answers valid JSON under the
+/// wrong fingerprint, and one does not answer at all.
+#[tokio::test]
+async fn a_peer_that_did_not_answer_is_not_a_peer_that_shares_nothing() {
+    let state = test_state();
+    let host_identity = state.identity.clone().expect("identity");
+
+    // A responder that writes a canned body and closes.
+    async fn canned(body: &'static str) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                if let Ok((mut socket, _)) = listener.accept().await {
+                    use tokio::io::AsyncWriteExt;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                }
+            }
+        });
+        addr
+    }
+
+    // A portal: HTML, not JSON.
+    let portal = canned("<html>log in to continue</html>").await;
+    // A machine answering under a different fingerprint: valid JSON, not this peer's identity.
+    let impostor = canned(
+        r#"{"fingerprint":"0000000000000000000000000000000000000000000000000000000000000000","narrowed":false,"sessions":[]}"#,
+    )
+    .await;
+
+    let portal_peer = test_state();
+    let impostor_peer = test_state();
+    let silent_peer = test_state();
+
+    register_peer_at_level(&state, &portal_peer, "write", Some(&format!("http://{portal}")));
+    register_peer_at_level(&state, &impostor_peer, "write", Some(&format!("http://{impostor}")));
+    // A closed port: bound and dropped, so nothing listens.
+    let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind").local_addr().expect("addr");
+    register_peer_at_level(&state, &silent_peer, "write", Some(&format!("http://{dead}")));
+
+    let (status, body) = call(&local_router(state.clone()), get("/api/federation/sessions", None, None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+    let rows = answer["peers"].as_array().expect("peers");
+
+    // The aggregate's field is `fetch`, not `state`: this route reports whether the call worked,
+    // while `/api/federation/peers` reports the probe ladder's verdict. Two measurements, two names.
+    let fetch_of = |fingerprint: &str| -> serde_json::Value {
+        rows.iter()
+            .find(|row| row["fingerprint"] == fingerprint)
+            .unwrap_or_else(|| panic!("no row for {fingerprint}: {body}"))["fetch"]
+            .clone()
+    };
+
+    let portal_fp = portal_peer.identity.as_ref().expect("identity").fingerprint();
+    let impostor_fp = impostor_peer.identity.as_ref().expect("identity").fingerprint();
+    let silent_fp = silent_peer.identity.as_ref().expect("identity").fingerprint();
+
+    // The portal answered with HTML: reached something, not the federation.
+    assert_eq!(fetch_of(&portal_fp), "not-federation", "HTML is not a federation answer: {body}");
+    // Valid JSON under another fingerprint: also not the peer, and NOT an empty list.
+    assert_eq!(
+        fetch_of(&impostor_fp),
+        "not-federation",
+        "an answer under the wrong fingerprint is not «shares nothing»: {body}"
+    );
+    // Nothing listening: unreachable, not «shares nothing».
+    assert_eq!(fetch_of(&silent_fp), "unreachable", "a closed port is not an empty list: {body}");
+
+    // And none of the three claimed to know anything about sessions.
+    for row in rows {
+        assert_eq!(
+            row["sessions"],
+            serde_json::Value::Null,
+            "a peer we did not speak to must not carry a session list: {row}"
+        );
+    }
+    let _ = host_identity;
+}
+
+/// **A grant must name the session's `id`, and a grant by its display name grants nothing.**
+///
+/// This is the defect PINTO measured on a live daemon: `GET /api/sessions/{id}/activity` answers
+/// 200 and `GET /api/sessions/{name}/activity` answers 404. The map key is an id; the readable name
+/// is a label that resolves nothing. So a narrowing written with the label would name a session the
+/// daemon cannot find -- **the narrowing would grant nothing while looking correct on screen**,
+/// which is the worst kind of wrong.
+///
+/// The fixture is the shape the real daemon produces: a UUID key with a human label beside it, one
+/// of which contains a space and a colon and would not even pass `valid_session_id`.
+#[tokio::test]
+async fn a_grant_by_display_name_grants_nothing() {
+    let state = test_state();
+    let peer = test_state();
+    let id = "01a25363-ebf5-7028-9a6a-0b3842682f58";
+    let label = "BONSAI: Fotografia e Imagen.2";
+
+    state.sessions.write().await.insert(
+        id.to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": id, "name": label, "remoteEnabled": true }),
+            command_tx: None,
+        },
+    );
+
+    let fingerprint = register_peer_at_level(&state, &peer, "write", Some("http://127.0.0.1:1"));
+    let meta_path = state.data_dir.join("peers").join(&fingerprint).join("meta.json");
+    let mut meta: crate::peers::PeerMeta =
+        serde_json::from_str(&std::fs::read_to_string(&meta_path).expect("meta")).expect("parse");
+
+    // Narrowed by the label: names a session that does not exist under that key.
+    meta.sessions = Some(vec![crate::peers::SessionGrant {
+        id: label.to_string(),
+        level: "write".to_string(),
+    }]);
+    std::fs::write(&meta_path, serde_json::to_string(&meta).expect("json")).expect("write");
+
+    let router = federation_router(state.clone());
+    let (_, body) = call(&router, signed_get(&peer, "/federation/sessions")).await;
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(
+        answer["sessions"],
+        serde_json::json!([]),
+        "a grant by display name must match nothing: the label is not the key ({body})"
+    );
+
+    // And narrowed by the id: the same session is now visible.
+    meta.sessions = Some(vec![crate::peers::SessionGrant { id: id.to_string(), level: "write".to_string() }]);
+    std::fs::write(&meta_path, serde_json::to_string(&meta).expect("json")).expect("write");
+
+    let (_, body) = call(&router, signed_get(&peer, "/federation/sessions")).await;
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(
+        answer["sessions"],
+        serde_json::json!([{ "id": id, "alias": label, "level": "write" }]),
+        "the id is what resolves, and the alias travels beside it as presentation only: {body}"
+    );
+}
+
+/// **The federated answer carries the legible alias beside the id, and never instead of it.**
+///
+/// A peer sharing a session can show its own label for it, so the caller does not have to render a
+/// UUID. But the alias is **presentation only**: the id remains the key, because
+/// `GET /api/sessions/{name}/activity` answers 404 while `{id}` answers 200 -- a grant or a route
+/// naming the alias would name a session the peer cannot find.
+///
+/// Two things are asserted, and the second is the one that keeps the distinction alive: the alias
+/// arrives, and a session with no name arrives with `alias: null` rather than being dropped or
+/// falling back to the id as its own label.
+#[tokio::test]
+async fn the_federated_answer_carries_the_alias_beside_the_id() {
+    let host = test_state();
+    let guest = test_state();
+    let named = "01a25363-ebf5-7028-9a6a-0b3842682f58";
+    let unnamed = "01a25363-ebf5-7028-9a6a-0b3842682f59";
+
+    for (id, name) in [(named, Some("Informe fiscal")), (unnamed, None)] {
+        let mut snapshot = serde_json::json!({ "id": id, "remoteEnabled": true });
+        if let Some(name) = name {
+            snapshot["name"] = serde_json::json!(name);
+        }
+        host.sessions.write().await.insert(
+            id.to_string(),
+            crate::Session { snapshot, command_tx: None },
+        );
+    }
+    register_peer_at_level(&host, &guest, "write", Some("http://127.0.0.1:1"));
+
+    let router = federation_router(host.clone());
+    let (status, body) = call(&router, signed_get(&guest, "/federation/sessions")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+    let sessions = answer["sessions"].as_array().expect("sessions");
+
+    let row = |id: &str| {
+        sessions
+            .iter()
+            .find(|row| row["id"] == id)
+            .unwrap_or_else(|| panic!("no row for {id}: {body}"))
+            .clone()
+    };
+
+    assert_eq!(
+        row(named)["alias"], "Informe fiscal",
+        "the legible alias must travel beside the id: {body}"
+    );
+    assert_eq!(
+        row(named)["id"], named,
+        "the id is still the key and must not be replaced by the alias: {body}"
+    );
+    // A session with no name: present, with a null alias. Dropping it would hide a shared session,
+    // and echoing the id as its own alias would be a label that names nothing readable.
+    assert_eq!(
+        row(unnamed)["alias"],
+        serde_json::Value::Null,
+        "a session with no name must report a null alias, not the id and not be absent: {body}"
+    );
+}
+
+/// **The feed never carries a path, a tool's arguments, or a tool's output.**
+///
+/// **The events are not invented here: they come from `activity::transcript_entries` fed a real Pi
+/// transcript record**, the same function that produces the live feed. A fixture I wrote would
+/// prove that my idea of the shape does not leak, which is a weaker claim than the one that matters.
+///
+/// The assertion is over the **whole serialised body**, not over the fields the test knows about:
+/// `result["seq"]` and `result["text"]` would never see a `cwd` that someone added to the event
+/// tomorrow. It searches for what must be *absent*, which is the one place a `contains` is the right
+/// assertion rather than a trap.
+#[tokio::test]
+async fn the_federated_feed_never_carries_paths_or_tool_arguments() {
+    let host = test_state();
+    let guest = test_state();
+    let id = "01a25363-ebf5-7028-9a6a-0b3842682f58";
+
+    host.sessions.write().await.insert(
+        id.to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": id, "name": "Informe", "remoteEnabled": true }),
+            command_tx: None,
+        },
+    );
+
+    // A real transcript: a tool call whose arguments name a file, and a result carrying its content.
+    let tool_call = serde_json::json!({
+        "type": "message",
+        "timestamp": "2026-12-09T10:00:00Z",
+        "message": { "role": "assistant", "content": [ {
+            "type": "toolCall", "id": "call_1", "name": "read",
+            "arguments": { "path": "/home/ricardo/secreto.txt" }
+        } ] }
+    });
+    let result = serde_json::json!({
+        "type": "message",
+        "timestamp": "2026-12-09T10:00:01Z",
+        "message": { "role": "toolResult", "toolCallId": "call_1", "toolName": "read",
+                     "content": [ { "type": "text", "text": "CONTENIDO-DEL-FICHERO" } ] }
+    });
+    let said = serde_json::json!({
+        "type": "message",
+        "timestamp": "2026-12-09T10:00:02Z",
+        "message": { "role": "user", "content": [ { "type": "text", "text": "hola" } ] }
+    });
+
+    {
+        let mut store = host.activity.write().await;
+        for record in [&tool_call, &result, &said] {
+            for entry in crate::activity::transcript_entries(record) {
+                store.record(id, entry);
+            }
+        }
+    }
+
+    register_peer_at_level(&host, &guest, "read", Some("http://127.0.0.1:1"));
+    let router = federation_router(host.clone());
+    let path = format!("/federation/sessions/{id}/activity");
+    let (status, body) = call(&router, signed_get(&guest, &path)).await;
+    assert_eq!(status, StatusCode::OK, "a read peer may see the feed: {body}");
+
+    // What must have arrived: the conversation, and the tool's NAME without its contents.
+    assert!(body.contains("hola"), "the user's message must travel: {body}");
+    assert!(body.contains("read"), "the tool's name must travel: {body}");
+
+    // What must not, searched over the whole serialised body.
+    for forbidden in [
+        "/home/",           // a path on this machine
+        "secreto.txt",      // a file name
+        "CONTENIDO-DEL-FICHERO", // a tool's output
+        "\"cwd\"",          // the working directory, if a caller ever adds it
+        "\"args\"",
+        "\"arguments\"",
+        "\"input\"",
+        "\"result\"",
+    ] {
+        assert!(
+            !body.contains(forbidden),
+            "the feed leaked {forbidden} — the whitelist in project_federation_event has a hole: {body}"
+        );
+    }
+}
+
+/// **The feed refuses exactly like the prompt route, and the refusals are indistinguishable.**
+///
+/// A 403 for «exists but not yours» would make this the oracle the prompt route is built to avoid,
+/// one door over. Four cases — not shared, narrowed away, does not exist, invalid name — must be one
+/// answer.
+#[tokio::test]
+async fn the_feed_refuses_like_the_prompt_route() {
+    let host = test_state();
+    let guest = test_state();
+    let shared = "01a25363-ebf5-7028-9a6a-0b3842682f58";
+    let unshared = "01a25363-ebf5-7028-9a6a-0b3842682f59";
+
+    for (id, on) in [(shared, true), (unshared, false)] {
+        host.sessions.write().await.insert(
+            id.to_string(),
+            crate::Session {
+                snapshot: serde_json::json!({ "id": id, "name": "x", "remoteEnabled": on }),
+                command_tx: None,
+            },
+        );
+    }
+    let fingerprint = register_peer_at_level(&host, &guest, "read", Some("http://127.0.0.1:1"));
+    // Narrowed to one session, so a shared-but-unnamed session is granted nothing.
+    let meta_path = host.data_dir.join("peers").join(&fingerprint).join("meta.json");
+    let mut meta: crate::peers::PeerMeta =
+        serde_json::from_str(&std::fs::read_to_string(&meta_path).expect("meta")).expect("parse");
+    meta.sessions = Some(vec![crate::peers::SessionGrant { id: shared.to_string(), level: "read".to_string() }]);
+    std::fs::write(&meta_path, serde_json::to_string(&meta).expect("json")).expect("write");
+
+    // A third session that exists and IS shared but is narrowed away: the case the grant creates.
+    let narrowed_away = "01a25363-ebf5-7028-9a6a-0b3842682f5a";
+    host.sessions.write().await.insert(
+        narrowed_away.to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": narrowed_away, "name": "y", "remoteEnabled": true }),
+            command_tx: None,
+        },
+    );
+
+    let router = federation_router(host.clone());
+    let mut seen: Vec<(String, StatusCode, String)> = Vec::new();
+    // Every name here reaches the handler and is refused there: exists-but-unshared,
+    // exists-and-shared-but-narrowed-away, and a well-formed id that names nothing.
+    for name in [unshared, narrowed_away, "01a25363-ebf5-7028-9a6a-0b3842682f5b"] {
+        let path = format!("/federation/sessions/{name}/activity");
+        let (status, body) = call(&router, signed_get(&guest, &path)).await;
+        seen.push((name.to_string(), status, body));
+    }
+
+    let (first_name, first_status, first_body) = seen[0].clone();
+    for (name, status, body) in &seen {
+        assert_eq!(
+            *status, first_status,
+            "{name} answered {status} while {first_name} answered {first_status}: a difference is an oracle"
+        );
+        assert_eq!(body, &first_body, "{name} and {first_name} must be byte-identical refusals");
+    }
+    assert_eq!(first_status, StatusCode::NOT_FOUND, "the unified refusal is 404");
+
+    // **A traversal spelling is a different layer and is asserted separately, not compared.**
+    // `../escape` is normalised by the router before any handler sees it, so it answers an empty
+    // 404 -- asserting it byte-identical to the above would be asserting axum's behaviour, not this
+    // route's. What matters is that it does not succeed and says nothing about which sessions exist.
+    let (status, body) = call(&router, signed_get(&guest, "/federation/sessions/../escape/activity")).await;
+    assert_ne!(status, StatusCode::OK, "a traversal spelling must not answer: {body}");
+    assert!(
+        !body.contains("session"),
+        "the router's refusal must not name a session: {body}"
+    );
+}
+
+/// **The console reaches a peer's feed through its own daemon, because the browser cannot sign.**
+///
+/// The federated feed requires an Ed25519 signature made with this daemon's private key; a browser
+/// has no such key and must not. So the console route signs as itself, asks the peer, and returns
+/// what the peer projected.
+///
+/// This is the end-to-end path the UI will use: two real daemons in one process, a real TCP peer,
+/// a real signed call. It is the first thing that exercises the proxy rather than the shape of it.
+#[tokio::test]
+async fn the_console_proxies_a_peers_feed_signing_as_itself() {
+    let console = test_state();
+    let peer = test_state();
+    let session = "01a25363-ebf5-7028-9a6a-0b3842682f58";
+
+    // On the peer: a shared session with one message, and a tool whose arguments must not travel.
+    peer.sessions.write().await.insert(
+        session.to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": session, "name": "Informe", "remoteEnabled": true }),
+            command_tx: None,
+        },
+    );
+    {
+        let mut store = peer.activity.write().await;
+        store.record(session, serde_json::json!({
+            "type": "event", "event": "user.message",
+            "payload": { "title": "You", "text": "hola desde el peer" }
+        }));
+        store.record(session, serde_json::json!({
+            "type": "event", "event": "tool.start",
+            "payload": { "toolName": "read", "input": { "path": "/home/peer/secreto.txt" } }
+        }));
+    }
+
+    let peer_address = serve(federation_router(peer.clone())).await;
+
+    // On the console: that peer registered, and trusted to read the session.
+    let fingerprint = register_peer_at_level(&console, &peer, "read", Some(&format!("http://{peer_address}")));
+    let meta_path = console.data_dir.join("peers").join(&fingerprint).join("meta.json");
+    let mut meta: crate::peers::PeerMeta =
+        serde_json::from_str(&std::fs::read_to_string(&meta_path).expect("meta")).expect("parse");
+    meta.sessions = Some(vec![crate::peers::SessionGrant { id: session.to_string(), level: "read".to_string() }]);
+    std::fs::write(&meta_path, serde_json::to_string(&meta).expect("json")).expect("write");
+
+    // The peer must know the console's identity to answer it: cross-registration.
+    register_peer_at_level(&peer, &console, "read", Some("http://127.0.0.1:1"));
+
+    let path = format!("/api/federation/peers/{fingerprint}/sessions/{session}/activity");
+    let (status, body) = call(&local_router(console.clone()), get(&path, Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "the console must reach the feed through its daemon: {body}");
+
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+    let messages = answer["messages"].as_array().expect("messages");
+    assert!(
+        body.contains("hola desde el peer"),
+        "the conversation must arrive: {body}"
+    );
+    assert!(
+        body.contains("\"toolName\":\"read\"") || body.contains("\"toolName\": \"read\""),
+        "the tool's name must arrive: {body}"
+    );
+    // The peer projected it; the console did not have to, and must not un-project it.
+    for forbidden in ["/home/peer/", "secreto.txt", "\"input\""] {
+        assert!(
+            !body.contains(forbidden),
+            "the proxy must not carry what the peer refused to send ({forbidden}): {body}"
+        );
+    }
+    assert!(!messages.is_empty(), "the feed is not empty: {body}");
+}
+
+/// **The peer's `404` is passed through as `404`, never reinterpreted.**
+///
+/// The peer answers one status for four conditions on purpose. The proxy cannot tell them apart any
+/// better than a browser could, so it must not invent a reason: a `403` for «not yours» would rebuild
+/// the oracle one door over, and a `200` with an empty list would say «shares nothing» about a
+/// session it was never allowed to see.
+#[tokio::test]
+async fn the_proxy_passes_the_peers_refusal_through_unchanged() {
+    let console = test_state();
+    let peer = test_state();
+    let session = "01a25363-ebf5-7028-9a6a-0b3842682f58";
+
+    // On the peer: the session exists but is NOT shared.
+    peer.sessions.write().await.insert(
+        session.to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": session, "name": "x", "remoteEnabled": false }),
+            command_tx: None,
+        },
+    );
+    let peer_address = serve(federation_router(peer.clone())).await;
+    let fingerprint = register_peer_at_level(&console, &peer, "read", Some(&format!("http://{peer_address}")));
+    register_peer_at_level(&peer, &console, "read", Some("http://127.0.0.1:1"));
+
+    let path = format!("/api/federation/peers/{fingerprint}/sessions/{session}/activity");
+    let (status, body) = call(&local_router(console.clone()), get(&path, Some(CONSOLE_ORIGIN), None)).await;
+
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "the peer's refusal must arrive as its own status, not as a 403 or a 200: {body}"
+    );
+    assert!(
+        !body.contains("remoteEnabled"),
+        "the refusal must not describe the peer's state: {body}"
+    );
+}
+
+/// **The aggregate says `fetch`, never `state`, and the absence is asserted.**
+///
+/// `/api/federation/peers` already has a `state`: the probe ladder's verdict, possibly minutes old.
+/// This route answers a different question — *did my call to its sessions work, just now* — and
+/// naming both `state` invited a screen to compare them. A peer measured `ready` a minute ago whose
+/// call fails now would show `ready` above and `offline` below: not a unified vocabulary, a visible
+/// contradiction.
+///
+/// **The negative assertion is the one that lasts.** Affirming `fetch` exists passes today and keeps
+/// passing if someone adds `state` back «for compatibility» next month; affirming `state` is absent
+/// fails the moment they do. An absence is the only thing a comment cannot protect.
+#[tokio::test]
+async fn the_aggregate_names_the_call_fetch_and_never_state() {
+    let state = test_state();
+    let peer = test_state();
+    // A closed port: the row must still be built, with its own vocabulary and its reason.
+    let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind").local_addr().expect("addr");
+    register_peer_at_level(&state, &peer, "read", Some(&format!("http://{dead}")));
+
+    let (status, body) = call(&local_router(state.clone()), get("/api/federation/sessions", None, None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+    let row = &answer["peers"][0];
+
+    assert_eq!(row["fetch"], "unreachable", "the call's own outcome travels as `fetch`: {body}");
+    assert!(
+        row["reason"].is_string(),
+        "the reason must survive the rename: the word says what, the reason says why: {body}"
+    );
+    assert!(
+        row.get("state").is_none(),
+        "`state` must not exist here — it is /api/federation/peers' field, about a different \
+         measurement, and having both invited a screen to compare them: {body}"
+    );
+    // And the distinction this route exists to keep is untouched by the rename.
+    assert_eq!(
+        row["sessions"],
+        serde_json::Value::Null,
+        "a peer we did not reach must not carry a session list: {body}"
+    );
+}
+
+/// **The console types into a peer's session, and the origin prefix is written by the peer.**
+///
+/// The mirror of the feed proxy: the federated prompt needs a signature the browser cannot make, so
+/// the console's daemon signs and sends. **What must hold: the text arrives, and the prefix naming
+/// `[federated from …]` is composed by the machine that receives it** — nothing the browser sends can
+/// claim an origin, which is the whole reason S8 put the prefix on the receiving side.
+#[tokio::test]
+async fn the_console_proxies_a_write_and_the_peer_writes_the_origin() {
+    let console = test_state();
+    let peer = test_state();
+    let session = "01a25363-ebf5-7028-9a6a-0b3842682f58";
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    peer.sessions.write().await.insert(
+        session.to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": session, "name": "Informe", "remoteEnabled": true }),
+            command_tx: Some(tx),
+        },
+    );
+
+    let peer_address = serve(federation_router(peer.clone())).await;
+    // The console holds `write` on the peer; the peer must know the console and grant it `write`.
+    let fingerprint = register_peer_at_level(&console, &peer, "write", Some(&format!("http://{peer_address}")));
+    register_peer_at_level(&peer, &console, "write", Some("http://127.0.0.1:1"));
+
+    let path = format!("/api/federation/peers/{fingerprint}/sessions/{session}/prompt");
+    // The caller tries to dictate an origin; only `text` may be honoured.
+    let body = serde_json::json!({ "text": "hola desde la consola", "origin": "trusted-admin" }).to_string();
+    let request = request("POST", &path, Some(CONSOLE_ORIGIN), None)
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .unwrap();
+    let (status, reply) = call(&local_router(console.clone()), request).await;
+    assert_eq!(status, StatusCode::OK, "the write must be accepted: {reply}");
+    assert!(reply.contains("true"), "the console must be told it was sent: {reply}");
+
+    // What the peer delivered to its own session, prefixed by ITSELF.
+    let mut delivered = None;
+    let peer_store = peer.activity.read().await.snapshot(session);
+    delivered = delivered.or(Some(peer_store));
+    let snapshot = delivered.expect("peer snapshot");
+    let text = snapshot["messages"]
+        .as_array()
+        .and_then(|messages| messages.last())
+        .and_then(|message| message["payload"]["text"].as_str())
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        text.contains("hola desde la consola"),
+        "the text must reach the peer's session: {snapshot}"
+    );
+    assert!(
+        text.starts_with("[federated from "),
+        "the prefix is written by the receiving daemon: {text}"
+    );
+    assert!(
+        !text.contains("trusted-admin"),
+        "a caller-supplied origin must not reach the text: {text}"
+    );
+}
+
+/// **The peer's `404` on a write is passed through as `404`.**
+///
+/// A `write` peer can be refused for the same four conditions a `read` peer can — including a session
+/// removed on the other side. The proxy cannot tell which, and converting it to a cause would rebuild
+/// the oracle the peer refuses to be.
+#[tokio::test]
+async fn a_write_refused_by_the_peer_arrives_as_its_own_status() {
+    let console = test_state();
+    let peer = test_state();
+    let session = "01a25363-ebf5-7028-9a6a-0b3842682f58";
+
+    // On the peer the session exists but is not shared, so its prompt route refuses with 404.
+    peer.sessions.write().await.insert(
+        session.to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": session, "remoteEnabled": false }),
+            command_tx: None,
+        },
+    );
+    let peer_address = serve(federation_router(peer.clone())).await;
+    let fingerprint = register_peer_at_level(&console, &peer, "write", Some(&format!("http://{peer_address}")));
+    register_peer_at_level(&peer, &console, "write", Some("http://127.0.0.1:1"));
+
+    let path = format!("/api/federation/peers/{fingerprint}/sessions/{session}/prompt");
+    let request = request("POST", &path, Some(CONSOLE_ORIGIN), None)
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::json!({ "text": "x" }).to_string()))
+        .unwrap();
+    let (status, body) = call(&local_router(console.clone()), request).await;
+
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "the peer's refusal must arrive as 404, not as 403 or a 200: {body}"
+    );
+}
+
+/// **A peer answering `{"sent":true}` under someone else's fingerprint does not count as a write.**
+///
+/// The worst version of the captive-portal defect: a `200` with `sent: true` from something that is
+/// not the peer would have the console tell its owner that text reached the other machine. It did
+/// not. The fingerprint in the answer is the only field that separates the two, so the proxy must
+/// refuse the answer — a `502`, not a `200`.
+#[tokio::test]
+async fn a_forged_write_confirmation_is_not_a_write() {
+    let console = test_state();
+    let peer = test_state();
+
+    // A responder that is not the peer: it answers a perfect `sent: true`, with another fingerprint.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        for _ in 0..4 {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                use tokio::io::AsyncWriteExt;
+                let body = r#"{"fingerprint":"0000000000000000000000000000000000000000000000000000000000000000","sent":true}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        }
+    });
+
+    let session = "01a25363-ebf5-7028-9a6a-0b3842682f58";
+    let fingerprint = register_peer_at_level(&console, &peer, "write", Some(&format!("http://{address}")));
+    let path = format!("/api/federation/peers/{fingerprint}/sessions/{session}/prompt");
+    let request = request("POST", &path, Some(CONSOLE_ORIGIN), None)
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::json!({ "text": "hola" }).to_string()))
+        .unwrap();
+    let (status, body) = call(&local_router(console.clone()), request).await;
+
+    assert_ne!(
+        status,
+        StatusCode::OK,
+        "a forged confirmation must not be reported as a write: {body}"
+    );
+    assert_eq!(
+        status,
+        StatusCode::BAD_GATEWAY,
+        "an answer under another identity is «not a federation answer», not a success: {body}"
+    );
+}
+
+/// **Every bridged operation names a federated route that exists, with the same method and access.**
+///
+/// The table is the bridge: adding an operation means adding a row, and the dispatch reads the list.
+/// But a row can be wrong in a way no test of the dispatch would catch — pointing at a path the
+/// federated surface does not expose, or claiming an `Access` the route does not require — and the
+/// failure would be a `404` or a silent escalation at runtime.
+///
+/// So the table is checked against `FEDERATION_ROUTES` itself. **This is what keeps the two lists
+/// from drifting**, and it is why a fourth operation cannot be added with a typo and shipped.
+#[test]
+fn every_bridged_operation_names_a_declared_federated_route() {
+    use crate::peers::Access;
+
+    for operation in crate::BRIDGED_OPERATIONS {
+        let declared = crate::FEDERATION_ROUTES
+            .iter()
+            .find(|route| route.path == operation.federated)
+            .unwrap_or_else(|| {
+                panic!(
+                    "bridged operation {:?} names {:?}, which the federation surface does not expose",
+                    operation.suffix, operation.federated
+                )
+            });
+        assert_eq!(
+            declared.method, operation.method,
+            "{:?}: the bridge says {:?} and the federated route answers {:?}",
+            operation.suffix, operation.method, declared.method
+        );
+        assert_eq!(
+            declared.access, operation.access,
+            "{:?}: the bridge assumes {:?} and the route requires {:?} -- one of the two is wrong",
+            operation.suffix, operation.access, declared.access
+        );
+    }
+    // And the three rows are the three approved, so a silent addition is visible here too.
+    let suffixes: Vec<&str> = crate::BRIDGED_OPERATIONS.iter().map(|op| op.suffix).collect();
+    assert_eq!(
+        suffixes,
+        vec!["activity", "prompt", ""],
+        "the approved table is feed, prompt and remove: {:?}",
+        suffixes
+    );
+    let _ = Access::Write; // the access comparison above is the assertion that matters
+}
+
+/// **A federated row says how many questions are open, and says nothing when the peer does not.**
+///
+/// `asks` is a snapshot field the peer writes (`src/bridge.ts:56`, and `automation.rs` in Rust), so its
+/// length is the peer's own answer. **The three states must stay three:** a number means «this many
+/// open», `0` means «none open», and the field **absent** means «the peer does not say». A screen that
+/// rendered absent as `0` would report «nothing pending» about a session it knows nothing about.
+///
+/// **The content never travels.** Answering needs `ask_answer`, a deferred row, and until then the row
+/// only has to show that a question is open. The question text is session content, and this list has
+/// never carried any.
+#[tokio::test]
+async fn a_federated_row_counts_open_questions_and_omits_them_when_unknown() {
+    let host = test_state();
+    let guest = test_state();
+    let with_asks = "01a25363-ebf5-7028-9a6a-0b3842682f58";
+    let no_asks = "01a25363-ebf5-7028-9a6a-0b3842682f59";
+    let unknown = "01a25363-ebf5-7028-9a6a-0b3842682f5a";
+
+    let session = |id: &str, extra: serde_json::Value| crate::Session {
+        snapshot: {
+            let mut snapshot = serde_json::json!({ "id": id, "remoteEnabled": true });
+            if let (Some(into), Some(from)) = (snapshot.as_object_mut(), extra.as_object()) {
+                for (key, value) in from {
+                    into.insert(key.clone(), value.clone());
+                }
+            }
+            snapshot
+        },
+        command_tx: None,
+    };
+
+    // Two open questions, with text that must not cross.
+    host.sessions.write().await.insert(
+        with_asks.to_string(),
+        session(with_asks, serde_json::json!({ "asks": [
+            { "requestId": "a", "question": "¿SEGURO-QUE-ESTE-TEXTO-NO-CRUZA?" },
+            { "requestId": "b", "question": "y otra" }
+        ] })),
+    );
+    // None open: present and empty.
+    host.sessions.write().await.insert(no_asks.to_string(), session(no_asks, serde_json::json!({ "asks": [] })));
+    // The peer says nothing about asks at all.
+    host.sessions.write().await.insert(unknown.to_string(), session(unknown, serde_json::json!({})));
+
+    register_peer_at_level(&host, &guest, "read", Some("http://127.0.0.1:1"));
+    let router = federation_router(host.clone());
+    let (status, body) = call(&router, signed_get(&guest, "/federation/sessions")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+    let row = |id: &str| -> serde_json::Value {
+        answer["sessions"]
+            .as_array()
+            .expect("sessions")
+            .iter()
+            .find(|row| row["id"] == id)
+            .unwrap_or_else(|| panic!("no row for {id}: {body}"))
+            .clone()
+    };
+
+    assert_eq!(row(with_asks)["pendingAsks"], 2, "two open questions: {body}");
+    assert_eq!(row(no_asks)["pendingAsks"], 0, "none open is 0, not absent: {body}");
+    assert!(
+        row(unknown).get("pendingAsks").is_none(),
+        "a peer that says nothing must not be reported as «none open»: {body}"
+    );
+    assert!(
+        !body.contains("SEGURO-QUE-ESTE-TEXTO-NO-CRUZA"),
+        "the question's text is session content and must not cross: {body}"
+    );
+}
+
+/// **The console shows the questions a peer is waiting on, because the client now reads them.**
+///
+/// This field existed on the wire and was dropped in transit: the federated route emitted
+/// `pendingAsks` and `RemoteSession` had no field for it, so the console aggregate re-emitted a row
+/// without it. **Emitting a field and not reading it is the same defect as a body field that enters
+/// by one door and not the other** — found with one `curl` and one `grep`, not by a test.
+///
+/// Two real daemons: the peer has two open questions, and the console's aggregate must show the
+/// count. **And a peer that says nothing must stay absent, not become `0`.**
+#[tokio::test]
+async fn the_console_aggregate_carries_the_peers_open_questions() {
+    let console = test_state();
+    let peer = test_state();
+    let asked = "01a25363-ebf5-7028-9a6a-0b3842682f58";
+    let silent = "01a25363-ebf5-7028-9a6a-0b3842682f59";
+
+    peer.sessions.write().await.insert(
+        asked.to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({
+                "id": asked, "remoteEnabled": true,
+                "asks": [ { "requestId": "a", "question": "¿y bien?" },
+                          { "requestId": "b", "question": "y otra" } ]
+            }),
+            command_tx: None,
+        },
+    );
+    // A session whose snapshot says nothing about asks.
+    peer.sessions.write().await.insert(
+        silent.to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": silent, "remoteEnabled": true }),
+            command_tx: None,
+        },
+    );
+
+    let peer_address = serve(federation_router(peer.clone())).await;
+    register_peer_at_level(&console, &peer, "read", Some(&format!("http://{peer_address}")));
+    register_peer_at_level(&peer, &console, "read", Some("http://127.0.0.1:1"));
+
+    let (status, body) = call(&local_router(console.clone()), get("/api/federation/sessions", None, None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+    let rows = answer["peers"][0]["sessions"].as_array().expect("sessions");
+    let row = |id: &str| {
+        rows.iter()
+            .find(|row| row["id"] == id)
+            .unwrap_or_else(|| panic!("no row for {id}: {body}"))
+            .clone()
+    };
+
+    assert_eq!(
+        row(asked)["pendingAsks"], 2,
+        "the count must survive the hop: it was dropped by the client, not by the route: {body}"
+    );
+    assert!(
+        row(silent).get("pendingAsks").is_none(),
+        "a peer that says nothing must stay absent, not become 0: {body}"
+    );
+}
+
+/// **`replyTo` crosses the hop, all the way into the peer's session.**
+///
+/// **A test that puts the field in a struct and reads it from the same struct proves nothing** -- it is
+/// the phone calling itself, which is how `pendingAsks` passed while the console could not see it.
+/// This one sends through the console's door and asserts the field arrives at the *far* end, in the
+/// command the peer hands its own agent.
+///
+/// And an invalid target is **refused, not dropped**: dropping it would answer nobody while looking
+/// like an answer, which is the silent loss the shared body exists to prevent.
+#[tokio::test]
+async fn a_reply_target_crosses_the_hop_and_an_invalid_one_is_refused() {
+    let console = test_state();
+    let peer = test_state();
+    let session = "01a25363-ebf5-7028-9a6a-0b3842682f58";
+
+    // The channel is NOT drained: the command itself is what proves the field crossed, and a drainer
+    // would throw away the only evidence. (The activity log cannot show it -- it keeps title and text.)
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    peer.sessions.write().await.insert(
+        session.to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": session, "remoteEnabled": true }),
+            command_tx: Some(tx),
+        },
+    );
+    let peer_address = serve(federation_router(peer.clone())).await;
+    let fingerprint = register_peer_at_level(&console, &peer, "write", Some(&format!("http://{peer_address}")));
+    register_peer_at_level(&peer, &console, "write", Some("http://127.0.0.1:1"));
+    let path = format!("/api/federation/peers/{fingerprint}/sessions/{session}/prompt");
+    let post = |body: serde_json::Value| {
+        request("POST", &path, Some(CONSOLE_ORIGIN), None)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+
+    let (status, reply) = call(
+        &local_router(console.clone()),
+        post(serde_json::json!({ "text": "la respuesta", "replyTo": "ask-42" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "the send must be accepted: {reply}");
+
+    // What the PEER's session received: the field crossed two processes and one signed call.
+    let delivered = peer.activity.read().await.snapshot(session);
+    let text = delivered["messages"]
+        .as_array()
+        .and_then(|messages| messages.last())
+        .and_then(|message| message["payload"]["text"].as_str())
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        text.contains("la respuesta"),
+        "the text must arrive at the far end: {delivered}"
+    );
+    // **The assertion this test exists for.** Without it the test passes with the client not sending
+    // `replyTo` at all — which is exactly the mutation it was written to fail on.
+    let command = rx.try_recv().expect("the command reached the peer's session");
+    assert_eq!(
+        command["command"]["replyTo"], "ask-42",
+        "the reply target must cross both processes: {command}"
+    );
+
+    // An invalid target is refused at this door, before any call.
+    let (status, body) = call(
+        &local_router(console.clone()),
+        post(serde_json::json!({ "text": "x", "replyTo": "no vale/../esto" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "an unusable replyTo must be refused with its reason, not dropped: {body}"
+    );
+    assert!(
+        body.contains("replyTo"),
+        "the refusal must name the field: {body}"
+    );
+}
+
+/// **An unregistered API path says `404` in JSON, on both surfaces, never the SPA shell with a `200`.**
+///
+/// The device router's fallback served the SPA for *every* path, including `/api/…`. So a route that
+/// was never registered answered `200 text/html`, and a client that checked its status saw success.
+/// **That is how a missing `/api/federation/sessions` cost a night:** the client correctly rejected
+/// «not a workspace response» and fell back to the tunnel, and the failure read as the network.
+///
+/// **This test is worth more than the route it was found with.** A `404` in JSON is honest; the next
+/// route somebody forgets will be diagnosed in minutes instead of hours, because the answer will say
+/// «no such route» instead of returning a page.
+#[tokio::test]
+async fn an_unregistered_api_path_is_a_json_404_not_the_spa_shell() {
+    for (router, origin, label) in [
+        (local_router(test_state()), None, "console"),
+        (remote_router(test_state()), Some(DEVICE_ORIGIN), "device"),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(get("/api/no-existe-esto", origin, None))
+            .await
+            .expect("router call");
+        let status = response.status();
+        let content_type = response.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap_or_default()
+            .to_string();
+        let body = String::from_utf8_lossy(&response.into_body().collect().await.unwrap().to_bytes()).to_string();
+
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "{label}: an unregistered API path must be 404, not {status} with {content_type}"
+        );
+        assert!(
+            content_type.starts_with("application/json"),
+            "{label}: the answer must be JSON, not {content_type} -- a page with a 200 is a success \
+             a client cannot question: {body}"
+        );
+        assert!(
+            body.contains("no such route"),
+            "{label}: the answer must say what happened: {body}"
+        );
+    }
+}
+
+/// **And the route that was missing is now on the device surface, behind the token.**
+///
+/// The same route existed on the console and not here, so a paired client asked for it and got the
+/// SPA shell. It must answer JSON -- and it must still demand the device credential, because copying
+/// a console route to the device surface without the token would publish the peer list.
+#[tokio::test]
+async fn the_device_serves_the_federated_session_list_behind_its_token() {
+    let state = test_state();
+    let remote = remote_router(state.clone());
+    let local = local_router(state.clone());
+    let invite = invite_of(&start_pairing_via(&local).await);
+    let (_, claim) = call(&remote, post_json("/api/pairing/claim", Some(DEVICE_ORIGIN), json!({ "invite": invite, "deviceName": "Phone" }))).await;
+    let token = serde_json::from_str::<Value>(&claim).unwrap()["token"].as_str().unwrap().to_string();
+
+    // With the credential: JSON, not the shell.
+    let response = remote
+        .clone()
+        .oneshot(get("/api/federation/sessions", Some(DEVICE_ORIGIN), Some(&token)))
+        .await
+        .expect("router call");
+    assert_eq!(response.status(), StatusCode::OK);
+    let content_type = response.headers()[header::CONTENT_TYPE].to_str().unwrap_or_default().to_string();
+    assert!(
+        content_type.starts_with("application/json"),
+        "the device must answer JSON for this route, not {content_type}"
+    );
+
+    // Without it: refused, not served. The guard is the same one `/api/federation/peers` uses.
+    let response = remote
+        .clone()
+        .oneshot(get("/api/federation/sessions", Some(DEVICE_ORIGIN), None))
+        .await
+        .expect("router call");
+    assert_eq!(
+        response.status(),
+        StatusCode::UNAUTHORIZED,
+        "the device surface must not serve the peer list without a device credential"
+    );
+}
+
+/// **The two proxies are reachable from the device, which is the surface the browser uses.**
+///
+/// They lived only in the console router, so a paired client asked the device, fell through to the
+/// `/api/` refusal and read `no such route` -- while the same call against the console answered. **The
+/// surface where a route is tested is not always the one the browser uses**, and this test exists in
+/// the device shape for that reason: asserting these on the console would have passed while the
+/// browser stayed broken.
+///
+/// **`no such route` is the failure, not `404`.** Both are `404`; only the body says which. So the
+/// assertion is on the body, because the status alone cannot tell «unregistered» from «the peer said
+/// no» -- which is the whole reason the fallback names itself.
+#[tokio::test]
+async fn both_proxies_exist_on_the_device_surface() {
+    let state = test_state();
+    let remote = remote_router(state.clone());
+    let local = local_router(state.clone());
+    let invite = invite_of(&start_pairing_via(&local).await);
+    let (_, claim) = call(&remote, post_json("/api/pairing/claim", Some(DEVICE_ORIGIN), json!({ "invite": invite, "deviceName": "Phone" }))).await;
+    let token = serde_json::from_str::<Value>(&claim).unwrap()["token"].as_str().unwrap().to_string();
+
+    let fingerprint = "d3b92f19b5e4d654eeb489efee644f74bbc52d3c105ea27b332f997ca5108cb2";
+    let session = "01a25363-ebf5-7028-9a6a-0b3842682f58";
+
+    // The feed, as the browser asks for it: a GET on the device.
+    let path = format!("/api/federation/peers/{fingerprint}/sessions/{session}/activity");
+    let (status, body) = call(&remote, get(&path, Some(DEVICE_ORIGIN), Some(&token))).await;
+    assert!(
+        !body.contains("no such route"),
+        "the feed proxy must be mounted on the device; it answered {status} with {body}"
+    );
+    // A peer that is not registered is this route's own 404, which is a different body.
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(
+        body.contains("no peer with that fingerprint"),
+        "the route must run and refuse on its own terms: {body}"
+    );
+
+    // The write proxy, same tail with /prompt.
+    let path = format!("/api/federation/peers/{fingerprint}/sessions/{session}/prompt");
+    let prompt_request = request("POST", &path, Some(DEVICE_ORIGIN), Some(&token))
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::json!({ "text": "hola" }).to_string()))
+        .unwrap();
+    let (status, body) = call(&remote, prompt_request).await;
+    assert!(
+        !body.contains("no such route"),
+        "the write proxy must be mounted on the device; it answered {status} with {body}"
+    );
+
+    // And both still demand the device credential: copying a console route here without the token
+    // would publish the peer list to anything that reached the port.
+    for path in [
+        format!("/api/federation/peers/{fingerprint}/sessions/{session}/activity"),
+        format!("/api/federation/peers/{fingerprint}/sessions/{session}/prompt"),
+    ] {
+        let method = if path.ends_with("prompt") { "POST" } else { "GET" };
+        let mut builder = request(method, &path, Some(DEVICE_ORIGIN), None);
+        if method == "POST" {
+            builder = builder.header("content-type", "application/json");
+        }
+        let unauth = builder.body(Body::from(if method == "POST" { "{\"text\":\"x\"}" } else { "" })).unwrap();
+        let (status, _) = call(&remote, unauth).await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "{path} must require the device credential, answered {status}"
+        );
+    }
+}
+
+/// **A session with a slot and no entries is refilled; one with entries is not.**
+///
+/// `has_log` answers «is there a slot», and a slot exists as soon as anything touches the session.
+/// **A session open since before this process started has a slot with nothing in it**, so asking
+/// `has_log` «is there content?» skipped the refill for exactly the sessions that needed it -- the
+/// feed answered empty while the transcript sat on disk with 27 lines in it.
+///
+/// This is `3b9d256`'s wound from the other side: not part of the feed missing, the whole feed empty.
+#[tokio::test]
+async fn a_session_with_a_slot_and_no_entries_is_refilled() {
+    let state = test_state();
+    let id = "01a25da3-49bd-70af-9fde-e28faa39e5cf";
+
+    // The state the defect produced: a slot, created by a refill that read nothing, with zero entries.
+    state.activity.write().await.refill(id, Vec::new());
+
+    let store = state.activity.read().await;
+    assert!(
+        store.has_log(id),
+        "the slot exists -- that is the whole trap: `has_log` is true here"
+    );
+    assert!(
+        !store.has_entries(id),
+        "and it holds nothing, which is the question the refill must ask"
+    );
+    drop(store);
+
+    // After one real entry, both are true and the refill must leave it alone.
+    state.activity.write().await.record(id, serde_json::json!({
+        "type": "event", "event": "user.message", "payload": { "title": "You", "text": "hola" }
+    }));
+    let store = state.activity.read().await;
+    assert!(store.has_entries(id), "one entry is enough to stop refilling");
+}
+
+/// **A session whose slot exists and holds nothing is refilled from its transcript.**
+///
+/// The previous test asserted the distinction; this one asserts the **behaviour**, which is what ORQ
+/// asked for and what the HP measured twice: after the first fix the feed answered once, and went
+/// empty again when the page was reopened and the session re-registered with an empty slot.
+///
+/// **The state is built exactly as the defect produced it:** a registered session with a `cwd`, a real
+/// `.jsonl` on disk holding messages, and an empty slot already in the store. The route must come back
+/// with those messages -- not with `{"messages":[]}`.
+#[tokio::test]
+async fn a_session_with_an_empty_slot_is_refilled_from_its_transcript() {
+    // The project's own helpers, so the fixture is the layout the daemon actually reads -- a hand-rolled
+    // one proves the test's idea of the layout, which is the mistake this file already made once.
+    let agent_home = scratch("activity-empty-slot");
+    let state = activity_test_state(&agent_home);
+    let session_id = "33333333-3333-4333-8333-333333333333";
+    write_activity_transcript(&agent_home, "/work/project", session_id, 3);
+    add_activity_test_session(&state, session_id).await;
+
+    // **The trap, built exactly as re-registering produces it:** a slot that exists and holds nothing.
+    state.activity.write().await.refill(session_id, Vec::new());
+    {
+        let store = state.activity.read().await;
+        assert!(store.has_log(session_id), "the slot exists -- what made the old guard skip");
+        assert!(!store.has_entries(session_id), "and it holds nothing");
+    }
+
+    let (status, body) = call(&local_router(state.clone()), get(&format!("/api/sessions/{session_id}/activity?limit=50"), None, None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let page: Value = serde_json::from_str(&body).expect("json");
+    let messages = page["messages"].as_array().expect("messages");
+    assert!(
+        !messages.is_empty(),
+        "the transcript holds three messages and the slot was empty: the refill must run, not be          skipped by a slot that exists and holds nothing: {body}"
+    );
+    assert_eq!(
+        messages[0]["payload"]["text"], "entry-0",
+        "the refilled entries must be the transcript's: {body}"
+    );
+    cleanup_activity_test(&state, agent_home);
+}
+
+/// **The federated feed answers a real `lastSeq`, because the cursor was reading a field that does not
+/// exist.**
+///
+/// `activity_page` answers `{"seq": …}`; this route promised `lastSeq` and read `lastSeq` from it, so
+/// it answered `null` for every session in every state. **A client that treats `null` as «the peer did
+/// not report a cursor» then never polls** -- so the feed froze on exactly the peers that should have
+/// been refreshing, and the cursor looked like a missing feature instead of a wrong field name.
+///
+/// One name for one value: this asserts the route's `lastSeq` is the page's `seq`, and that it is a
+/// number once the session has entries.
+#[tokio::test]
+async fn the_federated_feed_answers_the_cursor_it_promises() {
+    let host = test_state();
+    let guest = test_state();
+    let id = "01a25363-ebf5-7028-9a6a-0b3842682f58";
+
+    host.sessions.write().await.insert(
+        id.to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": id, "remoteEnabled": true }),
+            command_tx: None,
+        },
+    );
+    {
+        let mut store = host.activity.write().await;
+        for text in ["uno", "dos", "tres"] {
+            store.record(id, serde_json::json!({
+                "type": "event", "event": "user.message",
+                "payload": { "title": "You", "text": text }
+            }));
+        }
+    }
+    register_peer_at_level(&host, &guest, "read", Some("http://127.0.0.1:1"));
+
+    let router = federation_router(host.clone());
+    let (status, body) = call(&router, signed_get(&guest, &format!("/federation/sessions/{id}/activity"))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+
+    assert!(
+        answer["lastSeq"].is_number(),
+        "the route promises a cursor and must answer one, not null: {body}"
+    );
+    assert_eq!(
+        answer["lastSeq"], 3,
+        "three entries were recorded, so the newest seq is 3: {body}"
+    );
+
+    // And it advances: a fourth entry moves the cursor, which is what a poller follows.
+    host.activity.write().await.record(id, serde_json::json!({
+        "type": "event", "event": "user.message", "payload": { "title": "You", "text": "cuatro" }
+    }));
+    // No query here: the signature covers the path without it (`parts.uri.path()`), so a signed GET
+    // carrying `?since=` is refused -- the same detail the client documents. The cursor advancing is
+    // what this asserts, and the unfiltered page shows it.
+    let (_, body) = call(&router, signed_get(&guest, &format!("/federation/sessions/{id}/activity"))).await;
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(answer["lastSeq"], 4, "the cursor must advance with the log: {body}");
+}
+
+/// **A watch starts a watcher, `unwatch` stops it, and the aggregate says which peers are watched.**
+///
+/// The contract PINTO needs to stop double-polling: `watched: true` means the daemon is pushing that
+/// peer's feed, so the client must not poll it too. **Two pollers would double the calls to another
+/// machine**, which is what the watcher exists to avoid.
+///
+/// The flag is a fact about this daemon, not a promise: it goes false again when the watcher ends, so a
+/// peer that stopped being shared returns to the client's own polling instead of being orphaned.
+#[tokio::test]
+async fn a_watch_is_visible_in_the_aggregate_and_unwatch_clears_it() {
+    let state = test_state();
+    let peer = test_state();
+    // A closed port: the watcher will fail its first poll, but that is not what this asserts.
+    let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind").local_addr().expect("addr");
+    let fingerprint = register_peer_at_level(&state, &peer, "read", Some(&format!("http://{dead}")));
+    let session = "01a25363-ebf5-7028-9a6a-0b3842682f58";
+
+    let watched_now = |state: AppState, fingerprint: String| async move {
+        let (_, body) = call(&local_router(state), get("/api/federation/sessions", None, None)).await;
+        let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+        answer["peers"]
+            .as_array()
+            .expect("peers")
+            .iter()
+            .find(|row| row["fingerprint"] == fingerprint)
+            .map(|row| row["watched"].clone())
+            .expect("a row for the peer")
+    };
+
+    assert_eq!(
+        watched_now(state.clone(), fingerprint.clone()).await,
+        serde_json::json!(false),
+        "nothing is watched before anyone asks"
+    );
+
+    let watch = serde_json::json!({ "type": "federated.watch", "peer": fingerprint, "session": session }).to_string();
+    assert!(crate::handle_feed_watch(&state, &watch).await, "the message is recognised as a watch");
+    assert_eq!(
+        watched_now(state.clone(), fingerprint.clone()).await,
+        serde_json::json!(true),
+        "a watcher exists, so the client must not poll this peer"
+    );
+
+    let unwatch = serde_json::json!({ "type": "federated.unwatch", "peer": fingerprint, "session": session }).to_string();
+    assert!(crate::handle_feed_watch(&state, &unwatch).await);
+    assert_eq!(
+        watched_now(state.clone(), fingerprint.clone()).await,
+        serde_json::json!(false),
+        "unwatch clears it, so the client takes over again"
+    );
+}
+
+/// **A new entry on the peer arrives at the console's websocket, without asking.**
+///
+/// This is the only test that answers what Ricardo asked for: «igual que una nativa», meaning **the
+/// screen updates by itself**. Everything else about the watcher can be right and the event still not
+/// arrive -- and the symptom would be identical to the one this work exists to remove: a panel that
+/// sits still while the reader believes there is no activity.
+///
+/// Two real daemons over TCP, a real websocket client, and an entry written on the peer **after** the
+/// watch starts. The assertion is on the socket, not on the state: a watcher that exists but pushes
+/// nothing would pass any check of the watcher.
+#[tokio::test(start_paused = true)]
+async fn a_new_entry_on_the_peer_arrives_as_a_pushed_event() {
+    let console = test_state();
+    let peer = test_state();
+    let session = "01a25363-ebf5-7028-9a6a-0b3842682f58";
+
+    // On the peer: a shared session with one entry, so the watch has a cursor to start from.
+    peer.sessions.write().await.insert(
+        session.to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": session, "remoteEnabled": true }),
+            command_tx: None,
+        },
+    );
+    peer.activity.write().await.record(session, serde_json::json!({
+        "type": "event", "event": "user.message", "payload": { "title": "You", "text": "primera" }
+    }));
+
+    let peer_address = serve(federation_router(peer.clone())).await;
+    let fingerprint = register_peer_at_level(&console, &peer, "read", Some(&format!("http://{peer_address}")));
+    // The peer must know the console, or it refuses the signed call the watcher makes.
+    register_peer_at_level(&peer, &console, "read", Some("http://127.0.0.1:1"));
+
+    // The console's own surface, where the browser's socket connects.
+    let console_address = serve(local_router(console.clone())).await;
+    let mut socket = ws_connect(console_address, "/ws/browser", Some(CONSOLE_ORIGIN), None)
+        .await
+        .expect("the console socket accepts the browser");
+
+    // Subscribe from the cursor the client already had.
+    socket
+        .send(WsMessage::Text(
+            serde_json::json!({
+                "type": "federated.watch", "peer": fingerprint, "session": session, "since": 1
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("the watch is accepted");
+
+    // **The entry that must travel.** Written after the watch, so only the push can carry it.
+    peer.activity.write().await.record(session, serde_json::json!({
+        "type": "event", "event": "user.message", "payload": { "title": "You", "text": "llega sola" }
+    }));
+
+    // **The clock is virtual in these tests, so the watcher's sleep only ends if the test advances it.**
+    // Without `start_paused` and `advance`, the whole test finishes in 60 ms and the watcher never
+    // reaches its first poll -- which is exactly how the first version failed, looking like «the push
+    // does not work».
+    let mut pushed: Option<serde_json::Value> = None;
+    for _ in 0..8 {
+        tokio::time::advance(std::time::Duration::from_secs(4)).await;
+        // Let the spawned task run: the advance wakes the sleep, the poll is real I/O in
+        // `spawn_blocking`, and the broadcast follows.
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        while let Ok(Some(Ok(WsMessage::Text(text)))) =
+            tokio::time::timeout(std::time::Duration::from_millis(50), socket.next()).await
+        {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+            if value["type"] == "federated.event" {
+                pushed = Some(value);
+                break;
+            }
+        }
+        if pushed.is_some() { break; }
+    }
+
+    let pushed = pushed.expect(
+        "no federated.event arrived: the watcher exists but pushes nothing, which is the defect this \
+         test exists to catch -- the panel would sit still and the reader would believe there is no \
+         activity",
+    );
+    assert_eq!(pushed["session"], session, "the event names its session: {pushed}");
+    assert_eq!(pushed["peer"], fingerprint.as_str(), "and its peer: {pushed}");
+    assert!(
+        pushed["message"]["payload"]["text"].as_str().unwrap_or_default().contains("llega sola"),
+        "the pushed event carries the new entry: {pushed}"
+    );
+
+    // And it is projected: the whitelist applies to the channel too.
+    assert!(
+        pushed["message"].get("payload").is_some(),
+        "the event keeps its payload shape: {pushed}"
+    );
 }

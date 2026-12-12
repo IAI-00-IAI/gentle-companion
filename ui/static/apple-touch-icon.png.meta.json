@@ -1,13 +1,22 @@
 {
   "type": "Design Asset",
   "title": "Apple touch icon",
-  "description": "Transparent, with the rose enlarged to fill the area (Ricardo, 2026-11-25). He chose transparency knowingly: 'prefiero que no se vea el recuadro que implica ponerle otro fondo' — a visible box is worse than a slightly dimmer icon. MEASURED: iOS composites on black and loses only 1% of mean ink luminance (0.140 -> 0.138), because 33% of the frame is ink and 70% of that ink is already dark with the rose neon carrying the light. The earlier estimate of ~10% loss was too pessimistic. If it reads dim on device, the agreed remedy is raising the rose LUMINOSITY in this asset alone, not adding a background.",
+  "description": "Opaque on the 'cute' background (#060407, ui/src/catalogue.css) with the rose enlarged to fill the area. HISTORY: 2026-11-25 this was transparent, chosen knowingly (\"prefiero que no se vea el recuadro que implica ponerle otro fondo\") on a measurement that assumed iOS composites the icon over BLACK: 'MEASURED: iOS composites on black and loses only 1% of mean ink luminance'. That premise was FALSE and the owner saw it on an iPhone on 2026-12-07: the flower appeared on a WHITE square, because Safari fills a transparent apple-touch-icon with white, not black. The lesson is the measurement, not the colour: 1% of luminance loss against the wrong background proves nothing, and the agreed remedy at the time (brighten the ink) would have brightened a flower already sitting on white. Fixed by compositing onto the theme's real background, so the artwork is unchanged and the frame is #060407 instead of nothing.",
   "status": "active",
   "author": "Ricardo (_00_) — transparency pass 2026-11-25",
   "documented_by": "PINTO (agent, session 01a1f971)",
   "source": "gentle-companion-aesthetic/ui/static/apple-touch-icon.png",
   "generated": "2026-11-25",
-  "opaquePercent": 29.6,
-  "decision": "transparent, no background; brighten ink if needed",
-  "iosCompositeLossPercent": 1
+  "opaquePercent": 100.0,
+  "decision": "opaque, background #060407 (catalogue cute); no transparency, no visible box beyond the tile iOS draws",
+  "iosCompositeLossPercent": null,
+  "history": [
+    "2026-11-25: transparent, rose enlarged to fill the frame; chosen to avoid a visible box, on the mistaken premise that iOS composites over black.",
+    "2026-12-07: measured alfa == 0 on every border and at centre; owner reproduced it on an iPhone as a white square. Recomposited onto #060407. Artwork untouched."
+  ],
+  "measured": {
+    "source": "360x360 RGBA, alpha 0 at all four corners, at the centre and at every sampled border point",
+    "after": "360x360 RGBA, min alpha 255 across the whole image, background #060407",
+    "iosFillForTransparentTouchIcon": "white (observed by the owner on device, 2026-12-07)"
+  }
 }

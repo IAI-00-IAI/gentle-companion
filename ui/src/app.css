@@ -1,3 +1,8 @@
+/* Generated from the gentle-shell theme catalogue by tools/theme-catalogue.mjs.
+   Imported here, not in a component, so every page gets it and regenerating the
+   file needs no second edit. */
+@import './catalogue.css';
+
 /*
  * Gentle Companion design system.
  * Warm rose on plum (dark) or paper (light), matching gentle-shell.
@@ -5,15 +10,30 @@
  *   sidebar · page content · feeds/lists/code blocks inside panels.
  */
 
+/* Palettes from the gentle-shell catalogue. Generated - do not hand-edit.
+   Applied via [data-catalogue] on <html>; see lib/theme.svelte.ts.
+
+   `@import` must precede other rules, so this cannot move below :root. The
+   catalogue therefore wins on specificity instead of order: it targets
+   `[data-theme='dark'][data-catalogue='...']`, which is two attributes against
+   the theme block's one. With a single attribute they tied and the Companion
+   tokens won by document order - measured: the attribute was set and every
+   token still resolved to #1a1218. */
+@import './catalogue.css';
+
 :root,
 [data-theme='dark'] {
   color-scheme: dark;
   --bg: #1a1218;
-  /* The TEXT FIELD inside the composer (not the panel). Ricardo, choosing from
-     the captured variants: "C y C" - the field takes the tint, the panel stays
-     as it was. In dark the field sinks to near-black so there is a clear well
-     to type into: 1.41:1 against the #2a262a panel, up from 1.00:1 where the
-     field and panel were the same colour and the box was invisible. */
+  /* The TEXT FIELD inside the composer (not the panel). Ricardo chose "C y C"
+     from captured variants: the field takes the tint, the panel stays as it was.
+     In dark the field sinks to near-black so there is a clear well to type into.
+
+     Measured against the real panel token (--surface #20161e): 1.19:1.
+     An earlier version of this comment said 1.41:1 against #2a262a, a colour
+     that is not in this theme - the figure was measured against the variant I
+     had injected for comparison, not against the shipped panel. Corrected by
+     BONSAI's review; 1.19:1 is the honest number. */
   --field-bg: #000000;
   --bg-sunken: #000000;
   --surface: #20161e;
@@ -35,7 +55,12 @@
   --warning-soft: rgb(224 194 122 / 0.14);
   --accent-soft: rgb(240 149 200 / 0.12);
   --accent-line: rgb(240 149 200 / 0.38);
-  --selection: #28121E;
+  /* Selection BACKGROUND. It used to hold #28121E -- the same value as --accent-ink, which
+     is the text colour, not the fill -- so nothing consumed it: painting text with it was
+     already --accent-ink's job, and painting a background with it was invisible. It is the
+     accent here because an opaque accent clears 3:1 against the surface and 4.5:1 for the
+     text on top in every theme we ship. */
+  --selection: #F095C8;
   --tool-pending-bg: #100A0F;
   --ok: #b4e7c7;
   --ok-soft: rgb(180 231 199 / 0.14);
@@ -78,6 +103,7 @@
   --accent: #C96AA2;
   --accent-hover: #F095C8;
   --accent-ink: #28121E;
+  --selection: #A8517E;
   --accent-text: #A8517E;
   --accent-soft: rgb(201 106 162 / 0.14);
   --accent-line: rgb(201 106 162 / 0.4);
@@ -209,8 +235,29 @@ pre,
   border-radius: 6px;
 }
 
+/* Selection must be visible, not merely present. `--accent-soft` is the accent at 12%,
+   which composites to #392532 on the dark surface: 1.24:1 against the background, and
+   1.17:1 in light. Nothing is "subtle" there -- it is indistinguishable, which is why the
+   owner reported that you cannot see what is selected.
+
+   The system already carried the answer: `--selection` exists in app.css and in all three
+   catalogue blocks and nothing consumed it. Point the rule at it instead of inventing a
+   value. The value is opaque on purpose: a translucent tint cannot reach 3:1 against the
+   surface without becoming nearly opaque, and at that point opacity is the honest spelling.
+
+   Opaque means the selected text changes colour, which is what a browser does anyway; the
+   measured pairs hold at 8.23:1 (dark) and 5.07:1 (light) for the text, and above 3:1
+   against the surface for the selection itself, in every catalogue. */
 ::selection {
-  background: var(--accent-soft);
+  background: var(--selection);
+  color: var(--accent-ink);
+}
+
+/* The ink is per theme because `--accent-ink` is #28121E everywhere -- a dark ink chosen to
+   sit on the dark accent. On the light selection (#A8517E) that ink gives 3.47:1 and white
+   gives 5.07:1, so only the light theme overrides it. */
+[data-theme='light'] ::selection {
+  color: #ffffff;
 }
 
 /* ✿ petal brand glyph, placed next to the logo in the brand marks. */

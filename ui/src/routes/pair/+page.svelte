@@ -5,8 +5,9 @@
   import jsQR from 'jsqr';
   import logo from '../../assets/gentle-companion.webp';
   import Icon from '#lib/Icon.svelte';
-  import { companion } from '#lib/companion.svelte.ts';
-  import { errorMessage } from '#lib/toast.svelte.ts';
+  import { ApiError, companion } from '#lib/companion.svelte.ts';
+  import { WorkspaceConnectionError } from '#lib/workspace-connection.ts';
+  import { readClaimRefusal, type PairingRefusal } from '#lib/pairing-refusal.ts';
   import { cameraAvailability, cameraFailure, devicePermissions, openCameraStream } from '#lib/device-permissions.svelte.ts';
   import { t , langStore} from '#lib/i18n.svelte.ts';;
   import { showsPairingForm, showsRevokedNotice } from '#lib/pairing-state.ts';
@@ -19,6 +20,15 @@
   let name = $state(guessName());
   let code = $state('');
   let pairing = $state(false);
+  /**
+   * Why the claim failed, classified.
+   *
+   * The server answers a spent invitation with 401 and a sentence; the old screen showed
+   * «sin conexión», because without a token every following call also answers 401 and the cascade
+   * was summarised as an outage. An answer from the server is not a network state.
+   */
+  let refusal = $state<PairingRefusal | null>(null);
+  /** The raw failure, kept for the case where nothing answered at all. */
   let error = $state('');
   let scannerAvailable = $state(false);
   let scanning = $state(false);
@@ -77,10 +87,30 @@
       await companion.claim(source, name.trim());
       await goto('/', { replaceState: true });
     } catch (e) {
-      error = errorMessage(e);
+      // `WorkspaceConnectionError` is the only case where nothing answered: fetch threw or the
+      // deadline passed. Everything else is a response, and a response has a body worth showing.
+      const reached = !(e instanceof WorkspaceConnectionError);
+      refusal = readClaimRefusal({
+        status: e instanceof ApiError ? e.status : null,
+        body: e instanceof ApiError ? e.body : null,
+        reached
+      });
+      error = e instanceof Error ? e.message : String(e);
     } finally {
       pairing = false;
     }
+  }
+
+  /**
+   * The sentence for what the reader can DO, written out rather than built from the advice code.
+   *
+   * A built key (`'pair.refused.' + advice`) is a key no catalog scan can prove exists, and `t()`
+   * would show the key itself to a person if it did not.
+   */
+  function adviceKey(refusal: PairingRefusal): string {
+    if (refusal.advice === 'ask-for-a-new-link') return 'pair.refused.newlink';
+    if (refusal.advice === 'fix-the-address') return 'pair.refused.address';
+    return 'pair.refused.retry';
   }
 
   function handleCodeInput(event: Event) {
@@ -253,7 +283,23 @@ $effect(() => { $langStore; });
           <label for="device-name">{t('pair.name.label')}</label>
           <input id="device-name" class="input" bind:value={name} maxlength="80" required autocomplete="off" />
         </div>
-        {#if error}<p class="error" role="alert">{error}</p>{/if}
+        {#if refusal !== null}
+          <div class="error" role="alert">
+            <!-- The server's own sentence when it gave one, verbatim: it names which of the
+                 causes applied, and rewording would lose that. -->
+            <strong>{t(adviceKey(refusal))}</strong>
+            {#if refusal.serverText !== null}
+              <code class="mono backend">{refusal.serverText}</code>
+            {/if}
+            {#if refusal.advice === 'ask-for-a-new-link'}
+              <!-- The one action that works, said plainly: a spent invitation cannot be retried.
+                   The code is one use and expires, and the person has to know before spending it. -->
+              <p>{t('pair.refused.newlink.hint')}</p>
+            {/if}
+          </div>
+        {:else if error}
+          <p class="error" role="alert">{error}</p>
+        {/if}
         <button class="btn btn-primary" disabled={pairing || !name.trim() || (!invite && code.replace(/[^a-z0-9]/gi, '').length !== 8)}>{pairing ? t('pair.connecting') : t('pair.connect')}</button>
       </form>
       <p class="subtle small"><Icon name="check" size={14} />{t('pair.note')}</p>

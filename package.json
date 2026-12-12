@@ -1,6 +1,6 @@
 {
   "name": "@rgaricano/gentle-companion",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Local-first remote control for Gentle Shell sessions: live activity feed, steering, git diff, file drop and phone pairing from a single Rust daemon.",
   "keywords": [
     "pi-package",
@@ -27,6 +27,9 @@
   "author": "ygrip <yunaz.gilang@gmail.com>",
   "license": "AGPL-3.0",
   "type": "module",
+  "config": {
+    "themeCatalogueVersion": "5.1.0"
+  },
   "main": "src/index.ts",
   "files": [
     "src",

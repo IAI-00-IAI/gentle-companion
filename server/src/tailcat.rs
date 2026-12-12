@@ -57,6 +57,15 @@ pub struct TailcatManager {
     port: u16,
     running: bool,
     error: String,
+    /// The `--allow` list this process was **started with**, not the current registry.
+    ///
+    /// `tailcat serve` reads `--allow` once, at spawn. Changing the peer registry therefore does
+    /// not change who may connect, and the process keeps answering from a list that is as old as
+    /// the process. Comparing the list a restart *would* produce against this one is what makes
+    /// «restart only when it changed» possible at all; without it there is nothing to compare to.
+    ///
+    /// Empty when nothing is running, so a stopped manager never claims a list it does not have.
+    launch_allow: String,
 }
 
 /// Arguments for `tailcat serve`.
@@ -67,12 +76,46 @@ pub struct TailcatManager {
 /// own directory (rather than tailcat's global config) means it sits with the rest of the
 /// daemon's state and inherits the same permissions.
 pub(crate) fn serve_args(port: u16, data_dir: &Path) -> Vec<String> {
+    // Who may connect is decided in one place: the peer registry. `allow_for_data_dir`
+    // returns "none" for an empty or unreadable registry, so this call can never widen
+    // the tunnel by omission.
+    let allow = crate::peers::allow_for_data_dir(data_dir);
+    serve_args_with_allow(port, data_dir, Some(&allow))
+}
+
+/// Build the `tailcat serve` arguments, always closing the tunnel to undeclared clients.
+///
+/// `tailcat serve --help` is explicit: "--allow STRING ... or 'none' to allow no
+/// clients. If empty, all clients are allowed." Measured 2026-12-02: this function
+/// passed only --json, --key and the port, so every tunnel the daemon started
+/// accepted any client holding the address. The tunnel points at the device surface
+/// (`tailcat_port()` falls back to `device_port()`), which is the surface that mints
+/// pairing credentials -- so an open tunnel was not "someone can look", it was
+/// "someone can pair and stay".
+///
+/// An absent client list therefore becomes `none`, never an empty string: the empty
+/// value is the dangerous one, and a default that is only safe when someone remembers
+/// to set it is not a safe default.
+///
+/// `allow` is passed verbatim when present. Parsing or normalising a key list here
+/// would be a second source of truth for who may connect.
+pub(crate) fn serve_args_with_allow(
+    port: u16,
+    data_dir: &Path,
+    allow: Option<&str>,
+) -> Vec<String> {
     let key = data_dir.join("tailcat").join("default.private.json");
+    let allow_value = match allow {
+        Some(list) if !list.trim().is_empty() => list.trim().to_string(),
+        _ => "none".to_string(),
+    };
     vec![
         "serve".to_string(),
         "--json".to_string(),
         "--key".to_string(),
         key.to_string_lossy().into_owned(),
+        "--allow".to_string(),
+        allow_value,
         port.to_string(),
     ]
 }
@@ -85,6 +128,7 @@ impl TailcatManager {
             port: 0,
             running: false,
             error: String::new(),
+            launch_allow: String::new(),
         }
     }
 
@@ -99,9 +143,16 @@ impl TailcatManager {
         }
     }
 
-    /// Start the tailcat server on the given port. Returns the tailcat address.
+    /// Start the tailcat server on the given port, keeping the tunnel's key material in
+    /// `data_dir`. Returns the tailcat address.
     /// On failure the spawned child is killed and the error is recorded in `self.error`.
-    pub async fn start(&mut self, port: u16) -> Result<String, TailcatError> {
+    ///
+    /// The data directory is an argument, never `crate::config::data_dir()`: the daemon
+    /// passes its own (`AppState::data_dir`), and a test that enables the tunnel must write
+    /// into the directory it chose, not into the one the process happens to resolve --
+    /// measured as a real tunnel started from `~/.gentle-shell/agent/pi-companion/tailcat`
+    /// during a test run.
+    pub async fn start(&mut self, port: u16, data_dir: &Path) -> Result<String, TailcatError> {
         if self.running {
             return Err(TailcatError::AlreadyRunning);
         }
@@ -118,7 +169,7 @@ impl TailcatManager {
 
         // The key lives in our data dir; tailcat writes it on first start and reuses it
         // afterwards, which is what keeps the tunnel address stable across restarts.
-        let key_dir = crate::config::data_dir().join("tailcat");
+        let key_dir = data_dir.join("tailcat");
         if let Err(error) = std::fs::create_dir_all(&key_dir) {
             let error = TailcatError::Spawn(format!("cannot create {}: {error}", key_dir.display()));
             self.error = error.to_string();
@@ -152,11 +203,28 @@ impl TailcatManager {
                 }
             }
         }
+        // Computed once here and handed to the child, so the value recorded below is exactly the
+        // one the process is running with -- not a re-read that could disagree with it.
+        let allow = crate::peers::allow_for_data_dir(data_dir);
+        let args = serve_args_with_allow(port, data_dir, Some(&allow));
+        // A tailcat that outlives whoever started it must not hold that process's stderr: the
+        // inherited handle keeps the parent's pipe open, so anything piping our output --
+        // `cargo test ... | tail` -- waits for an EOF that arrives only when this child dies, and
+        // `timeout` does not help because it kills the test, not the tunnel. Its own log file keeps
+        // the diagnostics without lending it a descriptor that is not its to hold.
+        let serve_log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(data_dir.join("tailcat").join("serve.log"))
+            .ok();
         let mut output = Command::new(&tailcat_bin)
-            .args(serve_args(port, &crate::config::data_dir()))
+            .args(args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::inherit())
+            .stderr(match serve_log {
+                Some(file) => std::process::Stdio::from(file),
+                None => std::process::Stdio::null(),
+            })
             .spawn()
             .map_err(|e| {
                 let error = TailcatError::Spawn(e.to_string());
@@ -195,6 +263,7 @@ impl TailcatManager {
                     self.address = addr.clone();
                     self.port = port;
                     self.running = true;
+                    self.launch_allow = allow;
 
                     debug!(address = ?addr, "tailcat server started");
                     Ok(addr)
@@ -234,6 +303,8 @@ impl TailcatManager {
         self.address.clear();
         self.error.clear();
         self.running = false;
+        // Nothing is running, so nothing was launched with a list.
+        self.launch_allow.clear();
         Ok(())
     }
 
@@ -249,6 +320,11 @@ impl TailcatManager {
         self.running
     }
 
+    /// The `--allow` list the running process was launched with. Empty when nothing runs.
+    pub fn launch_allow(&self) -> &str {
+        &self.launch_allow
+    }
+
     /// Test-only: marks the manager as running with the given address, so router
     /// tests can exercise tunnel-dependent behavior without spawning a process.
     #[cfg(test)]
@@ -256,6 +332,18 @@ impl TailcatManager {
         self.address = address.to_string();
         self.port = port;
         self.running = true;
+    }
+
+    /// Test-only: marks the manager as running **with the allow list it was launched with**, so a
+    /// test can exercise the «did it change?» decision without spawning a process. A real start
+    /// needs a `tailcat` binary; the decision does not, and the decision is what decides whether a
+    /// restart happens at all.
+    #[cfg(test)]
+    pub fn set_running_with_allow_for_test(&mut self, address: &str, port: u16, allow: &str) {
+        self.address = address.to_string();
+        self.port = port;
+        self.running = true;
+        self.launch_allow = allow.to_string();
     }
 
 

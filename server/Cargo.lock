@@ -925,7 +925,7 @@ dependencies = [
 
 [[package]]
 name = "pi-companion-server"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "axum",
  "axum-server",
@@ -939,6 +939,7 @@ dependencies = [
  "mime_guess",
  "qrcode",
  "rcgen",
+ "ring",
  "rust-embed",
  "serde",
  "serde_json",

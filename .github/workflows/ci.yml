@@ -19,6 +19,14 @@ jobs:
       - run: npm install
       - run: npm run check
       - run: npm run test:extension
+      # The UI generates its catalogue CSS from gentle-shell's theme files. CI has no
+      # sibling checkout, so fetch the published package, which ships themes/ as-is.
+      - name: Provide the theme catalogue
+        run: |
+          VERSION=$(node -p "require('./package.json').config.themeCatalogueVersion")
+          npm pack "gentle-pi@$VERSION" --silent
+          tar -xzf "gentle-pi-$VERSION.tgz"
+          echo "GENTLE_PI_THEMES=$PWD/package/themes" >> "$GITHUB_ENV"
       - run: npm run ui:build
       - uses: actions/upload-artifact@v4
         with:
