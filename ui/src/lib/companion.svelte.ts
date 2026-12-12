@@ -607,6 +607,10 @@ class Companion {
   onSessionChange?: (previous: Session, next: Session) => void;
   /** Observer for tailcat tunnel status changes (live green/red/amber indicator). */
   onTailcatUpdate?: (status: TailcatStatus) => void;
+  /** Observer for one pushed federated event, already projected by the peer's daemon. */
+  onFederatedEvent?: (frame: { peer: string; session: string; message: unknown }) => void;
+  /** Observer for a federated channel that closed, with the reason the daemon gave. */
+  onFederatedClosed?: (frame: { peer: string; session: string; reason: string }) => void;
 
   private handle(message: any) {
     switch (message.type) {
@@ -662,6 +666,22 @@ class Companion {
         const status = message.status as TailcatStatus;
         if (status && typeof status.running === 'boolean') this.onTailcatUpdate?.(status);
         break;
+      case 'federated.event':
+        // The daemon watches the peer and pushes; the frame carries the same projected event the
+        // GET would have returned, so the feed's own reducer handles it.
+        this.onFederatedEvent?.({
+          peer: String(message.peer ?? ''),
+          session: String(message.session ?? ''),
+          message: message.message
+        });
+        break;
+      case 'federated.closed':
+        this.onFederatedClosed?.({
+          peer: String(message.peer ?? ''),
+          session: String(message.session ?? ''),
+          reason: String(message.reason ?? '')
+        });
+        break;
       case 'bridge.event':
         this.handleBridge(message.sessionId, message.message);
         break;
@@ -704,6 +724,18 @@ class Companion {
     this.diffs = { ...this.diffs, [sessionId]: { staged, text: '', at: Date.now(), worktree: worktree ?? previous?.worktree,
       branch: previous?.worktree === worktree ? previous?.branch : undefined, worktrees: previous?.worktrees, loading: true } };
     return true;
+  }
+
+  /**
+   * Send a control frame: a flat object, not the `{ sessionId, command }` envelope.
+   *
+   * Federated watch frames name a peer and a session of that peer, so they have no local session
+   * to address. Keeping them out of `send()` also keeps that method's read-only guard, which is
+   * about this daemon's sessions and does not apply to another machine's.
+   */
+  sendControl(payload: Record<string, unknown>): boolean {
+    if (this.connection !== 'online') return false;
+    return this.live.send(JSON.stringify(payload));
   }
 
   send(sessionId: string, command: Record<string, unknown>) {

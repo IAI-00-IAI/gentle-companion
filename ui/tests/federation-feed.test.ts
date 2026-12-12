@@ -689,3 +689,43 @@ test('the page bounds the column without scrolling it too', () => {
   assert.match(detailPage, /:global\(\.federated-feed\) \{[\s\S]*?overflow: hidden/);
   assert.doesNotMatch(detailPage, /:global\(\.federated-feed\) \{[\s\S]{0,200}?overflow-y: auto/);
 });
+
+// --- the pushed channel: watch while open, and say what closed it -----------------------
+//
+// CODY's contract, proved on the socket by his own e2e: `federated.watch` carries the cursor the
+// client already holds, because the watcher forwards it to the peer -- without it the peer starts
+// from the beginning of its log and pushes back everything already rendered.
+//
+// `federated.closed` is a sentence, not an error, and it never removes the transcript: closing a
+// channel is not losing a history.
+
+test('the watch frame carries the cursor already held', () => {
+  assert.match(feed, /type: 'federated\.watch'/, 'the frame is named as the daemon expects');
+  assert.match(feed, /\.\.\.\(lastSeq === null \? \{\} : \{ since: lastSeq \}\)/, 'since is sent, or omitted when empty');
+  assert.match(feed, /type: 'federated\.unwatch'/, 'and the channel is released when the view goes');
+});
+
+test('a watch is only sent when the daemon says it watches, and unwatch only if it left', () => {
+  assert.match(feed, /if \(!watched\) return;/, 'no watch for a peer nobody watches');
+  assert.match(feed, /if \(!sent\) return;/, 'nothing to release if the frame never left');
+});
+
+test('the pushed event goes through the same reducer and merge as the fetch', () => {
+  // A second path into the feed would be a second place for the shape to drift.
+  assert.match(feed, /reduceFederatedPage\(\{ session: sessionId, lastSeq: null, messages: \[frame\.message\] \}\)/);
+  assert.match(feed, /mergeFederatedRefresh\(lines, fresh\)/);
+});
+
+test('a closure says what happened and keeps the transcript', () => {
+  assert.match(feed, /sessions\.federated\.closed\.revoked/, 'revoked has its own sentence');
+  assert.match(feed, /sessions\.federated\.closed\.unreachable/, 'and unreachable its own');
+  assert.match(feed, /sessions\.federated\.closed\.kept/, 'and the sentence says what is still true');
+  // The transcript is not cleared: `lines` is untouched by the closed branch.
+  const closedBranch = feed.slice(feed.indexOf('onFederatedClosed'), feed.indexOf('return () => {', feed.indexOf('onFederatedClosed')));
+  assert.doesNotMatch(closedBranch, /lines = \[\]/, 'closing must not empty the feed');
+});
+
+test('polling stops while the daemon pushes', () => {
+  // Two sources for the same data is the double call to the peer that B1 exists to avoid.
+  assert.match(feed, /if \(watched\) return;\n    const timer = setInterval/);
+});
