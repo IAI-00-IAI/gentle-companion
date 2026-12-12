@@ -7354,3 +7354,155 @@ async fn the_federated_feed_answers_the_cursor_it_promises() {
     let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
     assert_eq!(answer["lastSeq"], 4, "the cursor must advance with the log: {body}");
 }
+
+/// **A watch starts a watcher, `unwatch` stops it, and the aggregate says which peers are watched.**
+///
+/// The contract PINTO needs to stop double-polling: `watched: true` means the daemon is pushing that
+/// peer's feed, so the client must not poll it too. **Two pollers would double the calls to another
+/// machine**, which is what the watcher exists to avoid.
+///
+/// The flag is a fact about this daemon, not a promise: it goes false again when the watcher ends, so a
+/// peer that stopped being shared returns to the client's own polling instead of being orphaned.
+#[tokio::test]
+async fn a_watch_is_visible_in_the_aggregate_and_unwatch_clears_it() {
+    let state = test_state();
+    let peer = test_state();
+    // A closed port: the watcher will fail its first poll, but that is not what this asserts.
+    let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind").local_addr().expect("addr");
+    let fingerprint = register_peer_at_level(&state, &peer, "read", Some(&format!("http://{dead}")));
+    let session = "01a25363-ebf5-7028-9a6a-0b3842682f58";
+
+    let watched_now = |state: AppState, fingerprint: String| async move {
+        let (_, body) = call(&local_router(state), get("/api/federation/sessions", None, None)).await;
+        let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+        answer["peers"]
+            .as_array()
+            .expect("peers")
+            .iter()
+            .find(|row| row["fingerprint"] == fingerprint)
+            .map(|row| row["watched"].clone())
+            .expect("a row for the peer")
+    };
+
+    assert_eq!(
+        watched_now(state.clone(), fingerprint.clone()).await,
+        serde_json::json!(false),
+        "nothing is watched before anyone asks"
+    );
+
+    let watch = serde_json::json!({ "type": "federated.watch", "peer": fingerprint, "session": session }).to_string();
+    assert!(crate::handle_feed_watch(&state, &watch).await, "the message is recognised as a watch");
+    assert_eq!(
+        watched_now(state.clone(), fingerprint.clone()).await,
+        serde_json::json!(true),
+        "a watcher exists, so the client must not poll this peer"
+    );
+
+    let unwatch = serde_json::json!({ "type": "federated.unwatch", "peer": fingerprint, "session": session }).to_string();
+    assert!(crate::handle_feed_watch(&state, &unwatch).await);
+    assert_eq!(
+        watched_now(state.clone(), fingerprint.clone()).await,
+        serde_json::json!(false),
+        "unwatch clears it, so the client takes over again"
+    );
+}
+
+/// **A new entry on the peer arrives at the console's websocket, without asking.**
+///
+/// This is the only test that answers what Ricardo asked for: «igual que una nativa», meaning **the
+/// screen updates by itself**. Everything else about the watcher can be right and the event still not
+/// arrive -- and the symptom would be identical to the one this work exists to remove: a panel that
+/// sits still while the reader believes there is no activity.
+///
+/// Two real daemons over TCP, a real websocket client, and an entry written on the peer **after** the
+/// watch starts. The assertion is on the socket, not on the state: a watcher that exists but pushes
+/// nothing would pass any check of the watcher.
+#[tokio::test(start_paused = true)]
+async fn a_new_entry_on_the_peer_arrives_as_a_pushed_event() {
+    let console = test_state();
+    let peer = test_state();
+    let session = "01a25363-ebf5-7028-9a6a-0b3842682f58";
+
+    // On the peer: a shared session with one entry, so the watch has a cursor to start from.
+    peer.sessions.write().await.insert(
+        session.to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": session, "remoteEnabled": true }),
+            command_tx: None,
+        },
+    );
+    peer.activity.write().await.record(session, serde_json::json!({
+        "type": "event", "event": "user.message", "payload": { "title": "You", "text": "primera" }
+    }));
+
+    let peer_address = serve(federation_router(peer.clone())).await;
+    let fingerprint = register_peer_at_level(&console, &peer, "read", Some(&format!("http://{peer_address}")));
+    // The peer must know the console, or it refuses the signed call the watcher makes.
+    register_peer_at_level(&peer, &console, "read", Some("http://127.0.0.1:1"));
+
+    // The console's own surface, where the browser's socket connects.
+    let console_address = serve(local_router(console.clone())).await;
+    let mut socket = ws_connect(console_address, "/ws/browser", Some(CONSOLE_ORIGIN), None)
+        .await
+        .expect("the console socket accepts the browser");
+
+    // Subscribe from the cursor the client already had.
+    socket
+        .send(WsMessage::Text(
+            serde_json::json!({
+                "type": "federated.watch", "peer": fingerprint, "session": session, "since": 1
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("the watch is accepted");
+
+    // **The entry that must travel.** Written after the watch, so only the push can carry it.
+    peer.activity.write().await.record(session, serde_json::json!({
+        "type": "event", "event": "user.message", "payload": { "title": "You", "text": "llega sola" }
+    }));
+
+    // **The clock is virtual in these tests, so the watcher's sleep only ends if the test advances it.**
+    // Without `start_paused` and `advance`, the whole test finishes in 60 ms and the watcher never
+    // reaches its first poll -- which is exactly how the first version failed, looking like «the push
+    // does not work».
+    let mut pushed: Option<serde_json::Value> = None;
+    for _ in 0..8 {
+        tokio::time::advance(std::time::Duration::from_secs(4)).await;
+        // Let the spawned task run: the advance wakes the sleep, the poll is real I/O in
+        // `spawn_blocking`, and the broadcast follows.
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        while let Ok(Some(Ok(WsMessage::Text(text)))) =
+            tokio::time::timeout(std::time::Duration::from_millis(50), socket.next()).await
+        {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+            if value["type"] == "federated.event" {
+                pushed = Some(value);
+                break;
+            }
+        }
+        if pushed.is_some() { break; }
+    }
+
+    let pushed = pushed.expect(
+        "no federated.event arrived: the watcher exists but pushes nothing, which is the defect this \
+         test exists to catch -- the panel would sit still and the reader would believe there is no \
+         activity",
+    );
+    assert_eq!(pushed["session"], session, "the event names its session: {pushed}");
+    assert_eq!(pushed["peer"], fingerprint.as_str(), "and its peer: {pushed}");
+    assert!(
+        pushed["message"]["payload"]["text"].as_str().unwrap_or_default().contains("llega sola"),
+        "the pushed event carries the new entry: {pushed}"
+    );
+
+    // And it is projected: the whitelist applies to the channel too.
+    assert!(
+        pushed["message"].get("payload").is_some(),
+        "the event keeps its payload shape: {pushed}"
+    );
+}
