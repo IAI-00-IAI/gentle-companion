@@ -21,7 +21,10 @@
     emptyFeedReason,
     mergeFederatedDeltas,
     mergeFederatedPages,
+    mergeFederatedRefresh,
     olderCursor,
+    FEED_REFRESH_MS,
+    shouldRefreshFeed,
     reduceFederatedPage,
     type FederatedFeedLine,
     type FederatedFeedPage
@@ -175,6 +178,50 @@
     }
   }
 
+  /** The newest seq the peer reported, and the newest one rendered: the `since` cursor. */
+  let lastSeq = $state<number | null>(null);
+
+  /**
+   * Ask for what arrived after what is rendered.
+   *
+   * No channel exists for a federated session, so "synchronised" can only mean asking again. The
+   * rules that keep it cheap live in `shouldRefreshFeed`; this only supplies the state.
+   */
+  async function refresh(): Promise<void> {
+    const newest = lines.length === 0 ? null : lines[lines.length - 1].seq;
+    const skip = shouldRefreshFeed({
+      visible: typeof document === 'undefined' ? true : document.visibilityState === 'visible',
+      inError: failure !== null,
+      inFlight: loadingOlder || loading,
+      lastSeq,
+      newestRendered: newest
+    });
+    if (skip !== null) return;
+    if (lastSeq === null) return;
+    try {
+      const page = await companion.request<FederatedFeedPage>(
+        '/api/federation/peers/' + encodeURIComponent(fingerprint) +
+          '/sessions/' + encodeURIComponent(sessionId) +
+          '/activity?since=' + lastSeq + '&limit=' + PAGE
+      );
+      const fresh = reduceFederatedPage(page);
+      if (typeof page.lastSeq === 'number') lastSeq = page.lastSeq;
+      if (fresh.length === 0) return;
+      lines = mergeFederatedDeltas(mergeFederatedRefresh(lines, fresh));
+    } catch {
+      // A failed refresh keeps what is rendered: the reader loses nothing, and the next tick tries
+      // again. Surfacing an error here would replace a readable feed with a banner every few
+      // seconds on a flaky tunnel.
+    }
+  }
+
+  $effect(() => {
+    // Polling is a browser concern: no document means no visibility and no timer.
+    if (typeof document === 'undefined') return;
+    const timer = setInterval(() => void refresh(), FEED_REFRESH_MS);
+    return () => clearInterval(timer);
+  });
+
   /** True while an older page is in flight, so one gesture cannot ask twice. */
   let loadingOlder = $state(false);
   /** Whether the peer said there is anything before what is rendered. */
@@ -248,6 +295,7 @@
           '/activity?limit=' + PAGE
       );
       lastPage = page;
+      if (typeof page.lastSeq === 'number') lastSeq = page.lastSeq;
       lines = mergeFederatedDeltas(reduceFederatedPage(page));
       // The first page tells us whether there is anything before it.
       hasOlder = olderCursor(lines) !== null;
