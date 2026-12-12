@@ -61,7 +61,7 @@
 
   let lines = $state<FederatedFeedLine[]>([]);
   /** The scrolling container, for jumping and for measuring the rail marks. */
-  let listEl = $state<HTMLOListElement | null>(null);
+  let listEl = $state<HTMLDivElement | null>(null);
 
   /**
    * Whether the reader is at the newest line.
@@ -433,8 +433,8 @@
         </button>
       </div>
     {/if}
-    <div class="list-wrap">
-    <ol class="feed-lines" bind:this={listEl} onscroll={onFeedScroll}>
+    <div class="list-wrap" bind:this={listEl} onscroll={onFeedScroll}>
+    <ol class="feed-lines">
       {#each lines as line (line.seq)}
         <li
           class="feed-line"
@@ -504,8 +504,14 @@
 
 <style>
   .federated-feed {
-    display: grid;
+    /* A column, and the transcript is its only scroller. The band, the head and the composer are
+       `flex: none`, so they stay put while the reader walks the feed -- the composer travelling
+       with the content was the missing subpanel. */
+    display: flex;
+    flex-direction: column;
     gap: 10px;
+    min-height: 0;
+    overflow: hidden;
     padding: 12px;
     /* The same well an own session's feed sits in (`--code-bg`), so the transcript reads like a
        transcript. The panel's identity comes from the band, never from the fill. */
@@ -520,6 +526,7 @@
   /* The band: a solid accent edge on the left, because nothing softer is visible in this palette,
      and a surface one step up so the block reads before the feed does. */
   .node-band {
+    flex: none;
     display: grid;
     gap: 6px;
     padding: 10px 12px;
@@ -565,6 +572,7 @@
   }
 
   .feed-head {
+    flex: none;
     display: flex;
     align-items: flex-start;
     justify-content: space-between;
@@ -603,7 +611,12 @@
   }
 
   .list-wrap {
+    /* The scroller. `min-height: 0` is what lets it shrink inside the column instead of pushing
+       the composer off the bottom. */
     position: relative;
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
   }
 
   .rail {
@@ -625,10 +638,8 @@
   }
 
   .feed-lines {
-    /* The transcript is the scroller, so the panel bounds the page and this bounds the transcript.
-       `overflow-y: auto` is also what makes `onscroll` fire here instead of on the document. */
-    overflow-y: auto;
-    min-height: 0;
+    /* No scroll of its own: the wrapper is the scroller, and two nested scrollers make a wheel
+       gesture ambiguous. */
     display: grid;
     gap: 6px;
     margin: 0;
@@ -665,6 +676,7 @@
   }
 
   .composer {
+    flex: none;
     display: grid;
     gap: 8px;
     margin-top: 6px;

@@ -157,9 +157,11 @@
   }
 
   .federated-detail :global(.federated-feed) {
+    /* The component scrolls its own transcript; the page must not scroll it too, or the composer
+       travels with the content instead of staying under it. */
     flex: 1;
     min-height: 0;
-    overflow-y: auto;
+    overflow: hidden;
   }
 
   /* The frame is the page frame every list screen uses; the feed keeps its own surface below it.
