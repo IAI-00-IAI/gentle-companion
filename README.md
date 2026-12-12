@@ -4,6 +4,8 @@ Lightweight, local-first remote control for Gentle Shell sessions.
 
 [Leer en español](README_es-ES.md)
 
+**New in 0.9.0:** **federation between Companion servers.** Two daemons pair with an invitation, and each side decides what the other may do — per peer, and per session. A session shared at `write` appears and is operated like one of your own; at `read` it is visible and nothing else. See [Federation](#federation).
+
 **New in 0.8.0:** a collapsible sidebar toggled by the title, a plum/rose palette with an opaque icon set, bridge previews opened in one click in the browser, and a message held while the agent answers — recalled with Alt+Left.
 
 **In 0.7.0:** optional HTTPS, so the client can be installed as an app, and a public static host to serve it. A complete i18n surface, and the accounting dashboard.
@@ -262,6 +264,47 @@ Paired devices (name, browser user agent, pairing and last-seen times, credentia
 A phone pairs once with the daemon. Individual Gentle Shell sessions opt in using `/remote-control`. This choice is saved in Gentle Shell session history: resuming that same session restores sharing unless you used `/remote-control off`. New sessions and forks do not inherit another session's opt-in. After upgrading from 0.3.6 or earlier, enable sharing once to save this choice; older versions did not record it.
 
 Network loss and daemon restarts reconnect automatically with bounded backoff. Heartbeats detect silent connections, and returning to the foreground or restoring network access retries immediately. Pairing credentials and unsent drafts survive outages; session snapshots, pending questions, and previously loaded upload lists refresh on reconnect. Recent activity is replayed from the daemon’s bounded log, but prompts/answers are never automatically resent. A deliberate **Disconnect** waits for the device’s explicit retry; **Revoke** removes access and requires pairing again.
+
+## Federation
+
+![Two Companion daemons, each with its own sessions, paired and exchanging a shared one](docs/federation.webp)
+
+Two Companion daemons can talk to each other. Each stays the owner of its own sessions; federation is
+a way to share some of them, not a way to merge the two machines.
+
+**Pairing is an invitation.** One side issues it, the other imports it, and the trust runs one way at a
+time — each side records what it allows the other. There is no symmetric "we are now one system".
+
+**Two levels, and the narrower one wins.** A peer has a level (`read` or `write`), and a single session
+can be narrowed below it. A peer holding `write` on your daemon that you narrowed to `read` on one
+session **cannot type into that session**: the effective permission is the intersection, never the
+union. The narrowing is the owner's decision, made at the console — a peer cannot raise it, and a
+session the owner did not share is invisible no matter what the grant says.
+
+**A shared session is operated like one of your own.** At `write`, it appears beside your own sessions
+and the same actions apply. At `read` it is listed and its feed is readable. What the peer shares is
+declared in a table of operations — `activity`, `prompt`, and `remove` today — so a fourth is a row
+rather than a new route, and a test checks every row against the federated route it names.
+
+**What crosses is projected.** The federated feed sends what happened, never where or with what: tool
+arguments, tool output, file paths and the working directory do not leave the machine that owns the
+session. The whitelist is per event and per key, so a field added tomorrow does not leak by being
+unknown.
+
+**Updates are pushed.** The console socket carries `federated.event` for a watched feed, so a shared
+session updates by itself the way a local one does. The daemon polls the peer underneath, adapting its
+interval to what a poll costs; the client's own polling remains as the fallback for peers that are not
+watched. When a peer stops sharing, the channel closes and says so — the text on screen stays, because
+closing a channel is not the same as losing what was read.
+
+**Measured, and stated as measured:** federation works between two real machines, and the pushed feed
+is tested end to end between two daemons in one process. **The pushed feed has not been exercised
+between two separate machines writing to each other** — that is the remaining proof, and it is written
+here rather than implied by a green test.
+
+**To set it up, follow [Federating two Companion daemons](docs/federating-nodes.md)** — the steps that
+were actually executed, each command with the output to expect, and the four traps that each cost a
+night. [Leer en español](docs/federating-nodes_es-ES.md).
 
 ## Tailcat tunnel
 
