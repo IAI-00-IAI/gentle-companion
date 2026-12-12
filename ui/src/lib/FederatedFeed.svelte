@@ -52,9 +52,18 @@
      * thing, one after the other, is noise for a reader and a duplicate landmark for a screen
      * reader. The section keeps its accessible name either way.
      */
-    showHeading = true
+    showHeading = true,
+    /**
+     * Whether the daemon holds a live watcher for this peer.
+     *
+     * `true` means it pushes `federated.event`, so polling here would be the second call to the
+     * peer that B1 exists to avoid. Defaults to `false`: absent keeps polling, because a feed that
+     * polls when it need not is noise, while one that stops when nobody watches is blank.
+     */
+    watched = false
   }: {
-    fingerprint: string; sessionId: string; name: string; peer: string; canWrite?: boolean; showHeading?: boolean;
+    fingerprint: string; sessionId: string; name: string; peer: string;
+    canWrite?: boolean; showHeading?: boolean; watched?: boolean;
   } = $props();
 
   const PAGE = 50;
@@ -181,6 +190,9 @@
   /** The newest seq the peer reported, and the newest one rendered: the `since` cursor. */
   let lastSeq = $state<number | null>(null);
 
+  /** Why the pushed channel ended, if it did. The transcript stays; the sentence explains. */
+  let closed = $state<'revoked' | 'unreachable' | null>(null);
+
   /**
    * Ask for what arrived after what is rendered.
    *
@@ -225,8 +237,67 @@
   $effect(() => {
     // Polling is a browser concern: no document means no visibility and no timer.
     if (typeof document === 'undefined') return;
+    // A watched peer is pushed by the daemon, so polling it would be the second call B1 exists to
+    // avoid. `shouldRefreshFeed` refuses in that case; this only skips the timer.
+    if (watched) return;
     const timer = setInterval(() => void refresh(), FEED_REFRESH_MS);
     return () => clearInterval(timer);
+  });
+
+  /**
+   * Watch the peer's channel while this feed is on screen.
+   *
+   * `since` is the cursor already held, because the watcher forwards it to the peer: without it the
+   * peer starts from the beginning of its log and pushes back everything already rendered.
+   * `lastSeq === null` means an empty feed, and then the cursor is omitted on purpose so the first
+   * page arrives whole.
+   */
+  $effect(() => {
+    if (!watched) return;
+    const sent = companion.sendControl({
+      type: 'federated.watch',
+      peer: fingerprint,
+      session: sessionId,
+      ...(lastSeq === null ? {} : { since: lastSeq })
+    });
+    // Nothing to unwatch if the frame never left: the daemon holds no watcher for us.
+    if (!sent) return;
+    return () => {
+      companion.sendControl({ type: 'federated.unwatch', peer: fingerprint, session: sessionId });
+    };
+  });
+
+  /**
+   * Take a pushed event, and close honestly when the channel ends.
+   *
+   * The frame carries the same projected event a GET would return, so it goes through the same
+   * reducer and the same refresh merge -- a second path into the feed would be a second place for
+   * the shape to drift.
+   */
+  $effect(() => {
+    const mine = (frame: { peer: string; session: string }) =>
+      frame.peer === fingerprint && frame.session === sessionId;
+
+    companion.onFederatedEvent = (frame) => {
+      if (!mine(frame)) return;
+      const fresh = reduceFederatedPage({ session: sessionId, lastSeq: null, messages: [frame.message] });
+      if (fresh.length === 0) return;
+      lines = mergeFederatedDeltas(mergeFederatedRefresh(lines, fresh));
+      const newest = lines[lines.length - 1]?.seq;
+      if (typeof newest === 'number') lastSeq = newest;
+    };
+
+    companion.onFederatedClosed = (frame) => {
+      if (!mine(frame)) return;
+      // What is on screen stays: closing a channel is not losing a history, and the sentence says
+      // what happened while the transcript above it remains readable.
+      closed = frame.reason === 'revoked' ? 'revoked' : 'unreachable';
+    };
+
+    return () => {
+      companion.onFederatedEvent = undefined;
+      companion.onFederatedClosed = undefined;
+    };
   });
 
   /** True while an older page is in flight, so one gesture cannot ask twice. */
@@ -395,6 +466,15 @@
       {loading ? t('federation.sessions.asking') : t('federation.sessions.refresh')}
     </button>
   </header>
+
+  {#if closed !== null}
+    <div class="closed-note" role="status">
+      <!-- Two facts, two sentences, and neither says «error»: a reader who sees «error» cannot
+           tell whether what is above is real. This one says what happened and what is still true. -->
+      <strong>{t(closed === 'revoked' ? 'sessions.federated.closed.revoked' : 'sessions.federated.closed.unreachable')}</strong>
+      <p>{t('sessions.federated.closed.kept')}</p>
+    </div>
+  {/if}
 
   {#if failure !== null}
     <div class="blocked" role={failure.kind === 'no-endpoint' ? 'status' : 'alert'}>
@@ -602,6 +682,27 @@
   .projection-note {
     margin: 0;
     font-size: 0.8125rem;
+    color: var(--text-2);
+  }
+
+  .closed-note {
+    flex: none;
+    padding: 8px 10px;
+    border: 1px solid var(--border-strong);
+    border-left: 3px solid var(--warning);
+    border-radius: var(--radius-md);
+    background: var(--surface-3);
+  }
+
+  .closed-note strong {
+    display: block;
+    font-size: 0.84rem;
+    color: var(--text);
+  }
+
+  .closed-note p {
+    margin: 4px 0 0;
+    font-size: 0.79rem;
     color: var(--text-2);
   }
 
