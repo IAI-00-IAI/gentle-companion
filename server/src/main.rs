@@ -370,6 +370,18 @@ struct AppState {
     /// from yesterday read as today is the whole failure this design avoids; a daemon that
     /// just started has measured nothing, and saying so is the honest answer.
     measurements: Arc<Mutex<HashMap<String, Measurement>>>,
+    /// Live feed watchers, keyed by `(peer fingerprint, session id)`. The value is the cancel flag.
+    ///
+    /// **A watcher is this daemon polling a peer and pushing what it finds down the console's
+    /// websocket**, so the browser receives events instead of asking. It exists because the federated
+    /// feed is a `GET` on demand while a native feed is fed by the bridge socket -- the asymmetry that
+    /// made a federated panel only update when someone pressed a button.
+    ///
+    /// **Between daemons this is still a `GET` every few seconds.** That is deliberate: a federated
+    /// websocket would need a signed handshake, renewal and revocation, and the event contract is what
+    /// has to be fixed first. When the tunnel makes polling expensive, the transport is replaced here
+    /// and nothing above this line changes.
+    watchers: Arc<Mutex<HashMap<(String, String), Arc<std::sync::atomic::AtomicBool>>>>,
 }
 
 impl AppState {
@@ -424,6 +436,7 @@ impl AppState {
             identity,
             federation_listening: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             measurements: Arc::new(Mutex::new(HashMap::new())),
+            watchers: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -2617,10 +2630,20 @@ async fn api_federated_sessions(axum::extract::State(state): axum::extract::Stat
 
     let mut rows = Vec::with_capacity(registry.len());
     for peer in registry {
+        // **Whether this daemon is pushing this peer's feed.** The client must not poll a peer the
+        // daemon is already polling: that would double the calls to another machine, which is the whole
+        // reason the watcher exists. The producer says, the client obeys -- no race.
+        let watched = state
+            .watchers
+            .lock()
+            .await
+            .keys()
+            .any(|(watched_peer, _)| watched_peer == &peer.fingerprint);
         let base = serde_json::json!({
             "fingerprint": peer.fingerprint,
             "label": peer.meta.label,
             "level": peer.meta.level,
+            "watched": watched,
         });
         let (Some(endpoint), Some(identity)) = (peer.meta.endpoint.clone(), identity.clone()) else {
             // No endpoint is not a failure: it is a peer this daemon never learned how to reach.
@@ -5472,7 +5495,11 @@ async fn browser_socket(socket: WebSocket, state: AppState, device_id: Option<St
             message = receiver.next() => match message {
                 Some(Ok(Message::Text(text))) => {
                     last_received = tokio::time::Instant::now();
-                    forward_browser_command(&state, &text, remote).await;
+                    // A watch is not a session command: it carries no `sessionId` and never reaches a
+                    // command channel. Intercepted here, before the envelope parse that would drop it.
+                    if !handle_feed_watch(&state, &text).await {
+                        forward_browser_command(&state, &text, remote).await;
+                    }
                 }
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                 Some(Ok(_)) => { last_received = tokio::time::Instant::now(); }
@@ -5495,6 +5522,147 @@ async fn browser_socket(socket: WebSocket, state: AppState, device_id: Option<St
     send_task.abort();
     if let Some(id) = &device_id {
         set_device_connection(&state, id, -1).await;
+    }
+}
+
+/// **Handle `federated.watch` / `federated.unwatch`. Returns whether the message was one of ours.**
+///
+/// A watch is a subscription to a peer's feed: this daemon polls that peer and pushes what it finds
+/// down the socket the browser already listens on. **The browser does not learn a second pattern** --
+/// a federated panel then behaves like a native one, which is what was asked for.
+///
+/// **The watch does not validate the level locally.** This daemon's registry says what *we* allow that
+/// peer to do to *us* -- the opposite direction. The peer decides, and it says so with the `404` the
+/// watcher turns into a `revoked`. Checking here would refuse reads the peer would have allowed, the
+/// same theatre as enforcing a level on `--allow`.
+async fn handle_feed_watch(state: &AppState, text: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else { return false };
+    let kind = value.get("type").and_then(serde_json::Value::as_str).unwrap_or_default();
+    let (Some(peer), Some(session)) = (
+        value.get("peer").and_then(serde_json::Value::as_str),
+        value.get("session").and_then(serde_json::Value::as_str),
+    ) else {
+        return kind == "federated.watch" || kind == "federated.unwatch";
+    };
+    let since = value.get("since").and_then(serde_json::Value::as_u64);
+
+    match kind {
+        "federated.watch" => {
+            if !is_fingerprint(peer) || !valid_session_id(session) { return true; }
+            let key = (peer.to_string(), session.to_string());
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut watchers = state.watchers.lock().await;
+            // One watcher per (peer, session): a second panel on the same feed must not double the
+            // calls to the peer. The existing one is cancelled and replaced, so the newest `since`
+            // wins.
+            if let Some(previous) = watchers.insert(key, cancel.clone()) {
+                previous.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            drop(watchers);
+            let state = state.clone();
+            let peer = peer.to_string();
+            let session = session.to_string();
+            tokio::spawn(async move { federated_watch_loop(state, peer, session, since, cancel).await });
+            true
+        }
+        "federated.unwatch" => {
+            let key = (peer.to_string(), session.to_string());
+            if let Some(cancel) = state.watchers.lock().await.remove(&key) {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// **Poll one peer's feed and push what is new, until the peer says stop or stops answering.**
+///
+/// The interval adapts to what the poll itself costs, because a fixed one has to know the worst case
+/// before it is written -- and the worst case is the tunnel, which cannot be measured from here.
+/// Measured on LAN: 3-6 ms of round trip, 114 ms for the first because it opens the connection.
+///
+/// **A poll that takes more than 800 ms is not a slow tunnel, it is a peer that is not answering.** So
+/// five of those in a row end the watcher and say so: **a channel that degrades in silence reads as
+/// «nothing new»**, which is the worst thing an update channel can say.
+async fn federated_watch_loop(
+    state: AppState,
+    peer: String,
+    session: String,
+    since: Option<u64>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::sync::atomic::Ordering;
+    let mut cursor = since;
+    let mut interval = Duration::from_secs(3);
+    let mut slow_streak = 0u32;
+
+    loop {
+        tokio::time::sleep(interval).await;
+        if cancel.load(Ordering::Relaxed) { return; }
+
+        // Resolve the peer each round: an endpoint or an identity that changed must not be served from
+        // a stale copy, and a peer removed from the registry ends the watcher the same way a `404` does.
+        let Ok(registry) = peers::list_peers(&state.data_dir.join("peers")) else { return };
+        let Some(record) = registry.into_iter().find(|candidate| candidate.fingerprint == peer) else {
+            broadcast(&state, serde_json::json!({
+                "type": "federated.closed", "peer": peer, "session": session, "reason": "revoked"
+            }));
+            return;
+        };
+        let (Some(endpoint), Some(identity)) = (record.meta.endpoint.clone(), state.identity.clone()) else { return };
+
+        let query = match cursor {
+            Some(seq) => format!("since={seq}"),
+            None => String::new(),
+        };
+        let started = tokio::time::Instant::now();
+        let expected = record.fingerprint.clone();
+        let session_for_call = session.clone();
+        let answer = tokio::task::spawn_blocking(move || {
+            federation_client::sessions_activity(&endpoint, &identity, &expected, &session_for_call, &query, FEDERATION_PROBE_TIMEOUT)
+        })
+        .await;
+        let elapsed = started.elapsed();
+
+        match answer {
+            Ok(Ok(answer)) => {
+                slow_streak = 0;
+                interval = if elapsed < Duration::from_millis(200) {
+                    Duration::from_secs(3)
+                } else if elapsed < Duration::from_millis(800) {
+                    Duration::from_secs(8)
+                } else {
+                    Duration::from_secs(20)
+                };
+                for message in answer.messages {
+                    broadcast(&state, serde_json::json!({
+                        "type": "federated.event", "peer": peer, "session": session, "message": message
+                    }));
+                }
+                cursor = answer.last_seq.or(cursor);
+            }
+            // **The peer answered, and the answer is «not this one».** A watcher was already reading,
+            // so «does not exist» and «invalid name» are ruled out by construction: what is left is
+            // that it stopped being shared. That is a fact worth naming, not a silence.
+            Ok(Err(federation_client::CallFailure::Refused(status))) if status == 404 => {
+                broadcast(&state, serde_json::json!({
+                    "type": "federated.closed", "peer": peer, "session": session, "reason": "revoked"
+                }));
+                return;
+            }
+            // Anything else: slow or failing. Five in a row is a peer that is not there.
+            _ => {
+                slow_streak += 1;
+                if slow_streak >= 5 {
+                    broadcast(&state, serde_json::json!({
+                        "type": "federated.closed", "peer": peer, "session": session, "reason": "unreachable"
+                    }));
+                    return;
+                }
+                interval = Duration::from_secs(20);
+            }
+        }
     }
 }
 

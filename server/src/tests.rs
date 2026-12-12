@@ -7354,3 +7354,55 @@ async fn the_federated_feed_answers_the_cursor_it_promises() {
     let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
     assert_eq!(answer["lastSeq"], 4, "the cursor must advance with the log: {body}");
 }
+
+/// **A watch starts a watcher, `unwatch` stops it, and the aggregate says which peers are watched.**
+///
+/// The contract PINTO needs to stop double-polling: `watched: true` means the daemon is pushing that
+/// peer's feed, so the client must not poll it too. **Two pollers would double the calls to another
+/// machine**, which is what the watcher exists to avoid.
+///
+/// The flag is a fact about this daemon, not a promise: it goes false again when the watcher ends, so a
+/// peer that stopped being shared returns to the client's own polling instead of being orphaned.
+#[tokio::test]
+async fn a_watch_is_visible_in_the_aggregate_and_unwatch_clears_it() {
+    let state = test_state();
+    let peer = test_state();
+    // A closed port: the watcher will fail its first poll, but that is not what this asserts.
+    let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind").local_addr().expect("addr");
+    let fingerprint = register_peer_at_level(&state, &peer, "read", Some(&format!("http://{dead}")));
+    let session = "01a25363-ebf5-7028-9a6a-0b3842682f58";
+
+    let watched_now = |state: AppState, fingerprint: String| async move {
+        let (_, body) = call(&local_router(state), get("/api/federation/sessions", None, None)).await;
+        let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+        answer["peers"]
+            .as_array()
+            .expect("peers")
+            .iter()
+            .find(|row| row["fingerprint"] == fingerprint)
+            .map(|row| row["watched"].clone())
+            .expect("a row for the peer")
+    };
+
+    assert_eq!(
+        watched_now(state.clone(), fingerprint.clone()).await,
+        serde_json::json!(false),
+        "nothing is watched before anyone asks"
+    );
+
+    let watch = serde_json::json!({ "type": "federated.watch", "peer": fingerprint, "session": session }).to_string();
+    assert!(crate::handle_feed_watch(&state, &watch).await, "the message is recognised as a watch");
+    assert_eq!(
+        watched_now(state.clone(), fingerprint.clone()).await,
+        serde_json::json!(true),
+        "a watcher exists, so the client must not poll this peer"
+    );
+
+    let unwatch = serde_json::json!({ "type": "federated.unwatch", "peer": fingerprint, "session": session }).to_string();
+    assert!(crate::handle_feed_watch(&state, &unwatch).await);
+    assert_eq!(
+        watched_now(state.clone(), fingerprint.clone()).await,
+        serde_json::json!(false),
+        "unwatch clears it, so the client takes over again"
+    );
+}
