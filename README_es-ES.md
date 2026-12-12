@@ -4,6 +4,8 @@ Control remoto ligero, centrado en lo local, para sesiones de Gentle Shell.
 
 [Leer en inglés](README.md)
 
+**Nuevo en 0.9.0:** **federación entre servidores Companion.** Dos daemons se emparejan con una invitación, y cada lado decide qué puede hacer el otro — por peer y por sesión. Una sesión compartida con `write` aparece y se opera como una propia; con `read` se ve y nada más. Ver [Federación](#federación).
+
 **Nuevo en 0.8.0:** una barra lateral colapsable que se abre desde el título, una paleta plum/rose con un juego de iconos opacos, las previsualizaciones del bridge abiertas en el navegador con un clic, y un mensaje retenido mientras el agente responde — recuperable con Alt+Izquierda.
 
 **En 0.7.0:** HTTPS opcional, para que el cliente se pueda instalar como aplicación, y un host estático público donde servirlo. La superficie i18n completa y el panel de contabilidad.
@@ -262,6 +264,47 @@ Los dispositivos asociados (nombre, agente de usuario del navegador, horas de as
 Un teléfono se asocia una vez con el daemon. Las sesiones individuales de Gentle Shell hacen opt-in usando `/remote-control`. Esta elección se guarda en el historial de sesiones de Gentle Shell: reanudar esa misma sesión restaura el compartir a menos que hayas usado `/remote-control off`. Las sesiones nuevas y los forks no heredan el opt-in de otra sesión. Después de actualizar desde 0.3.6 o versiones anteriores, habilita el compartir una vez para guardar esta elección; las versiones más antiguas no la registraban.
 
 La pérdida de red y los reinicios del daemon se reconectan automáticamente con retrocedimiento acotado. Los latidos (heartbeats) detectan conexiones silenciosas, y volver al primer plano o restaurar el acceso a la red reintentan de inmediato. Las credenciales de asociación y los borradores no enviados sobreviven a los cortes; las capturas de sesión, las preguntas pendientes y las listas de subidas cargadas previamente se refrescan al reconectar. La actividad reciente se reproduce desde el registro acotado del daemon, pero las peticiones/respuestas nunca se reenvían automáticamente. Un **Desconectar** deliberado espera el reintento explícito del dispositivo; **Revocar** elimina el acceso y requiere la asociación otra vez.
+
+## Federación
+
+![Dos daemons de Companion, cada uno con sus sesiones, emparejados e intercambiando una compartida](docs/federation.webp)
+
+Dos daemons de Companion pueden hablar entre ellos. Cada uno sigue siendo dueño de sus sesiones: la
+federación sirve para compartir algunas, no para fusionar las dos máquinas.
+
+**Emparejar es una invitación.** Un lado la emite, el otro la importa, y la confianza va en un sentido
+cada vez: cada lado anota qué le permite al otro. No hay un «ahora somos un solo sistema» simétrico.
+
+**Dos niveles, y gana el más restrictivo.** Un peer tiene un nivel (`read` o `write`) y una sesión
+concreta se puede acotar por debajo. Un peer con `write` sobre tu daemon al que acotaste a `read` en una
+sesión **no puede escribir en esa sesión**: el permiso efectivo es la intersección, nunca la unión. El
+acotado lo decide el dueño en su consola — un peer no puede subírselo, y una sesión que el dueño no
+compartió es invisible diga lo que diga el grant.
+
+**Una sesión compartida se opera como una propia.** Con `write` aparece junto a tus sesiones y las mismas
+acciones valen. Con `read` se lista y su feed se puede leer. Lo que el peer comparte se declara en una
+tabla de operaciones — hoy `activity`, `prompt` y `remove` —, así que una cuarta es una fila y no una
+ruta nueva, y un test comprueba cada fila contra la ruta federada que nombra.
+
+**Lo que cruza está proyectado.** El feed federado manda qué pasó, nunca dónde ni con qué: los
+argumentos de herramienta, su salida, las rutas de fichero y el directorio de trabajo no salen de la
+máquina dueña de la sesión. La lista blanca es por evento y por clave, así que un campo añadido mañana no
+se escapa por ser desconocido.
+
+**Las actualizaciones se empujan.** El socket de la consola lleva `federated.event` para un feed
+vigilado, así que una sesión compartida se actualiza sola como una local. Por debajo el daemon sondea al
+peer y adapta el intervalo a lo que cuesta un sondeo; el sondeo propio del cliente queda como red para
+los peers que no están vigilados. Cuando un peer deja de compartir, el canal se cierra y lo dice — el
+texto en pantalla se queda, porque cerrar un canal no es perder lo leído.
+
+**Medido, y dicho como medido:** la federación funciona entre dos máquinas reales, y el feed empujado
+está probado de punta a punta entre dos daemons en un proceso. **El feed empujado no se ha ejercitado
+entre dos máquinas distintas escribiéndose** — esa es la prueba que falta, y está aquí escrita en vez de
+insinuada por un test verde.
+
+**Para montarlo, sigue [Federar dos daemons de Companion](docs/federating-nodes_es-ES.md)** — los pasos
+que se ejecutaron de verdad, cada comando con la salida que hay que esperar, y las cuatro trampas que
+costaron una noche cada una. [Read in English](docs/federating-nodes.md).
 
 ## Túnel Tailcat
 
