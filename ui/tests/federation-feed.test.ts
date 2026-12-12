@@ -538,10 +538,13 @@ test('the detail column is bounded to the viewport', () => {
   assert.match(detailPage, /\.federated-detail \{[\s\S]*?overflow: hidden/, 'and does not grow past it');
 });
 
-test('the feed inside it is the scroller', () => {
+test('the feed inside it takes the free height and does not scroll there', () => {
+  // This assertion used to require `overflow-y: auto` HERE. That was the defect: the page scrolled
+  // the whole component, so the composer travelled with the content. The component now owns the
+  // scroller (see "the transcript is the only scroller"), and the page only bounds it.
   assert.match(detailPage, /:global\(\.federated-feed\) \{[\s\S]*?flex: 1/, 'it takes the free height');
   assert.match(detailPage, /:global\(\.federated-feed\) \{[\s\S]*?min-height: 0/, 'and may shrink below its content');
-  assert.match(detailPage, /:global\(\.federated-feed\) \{[\s\S]*?overflow-y: auto/, 'with its own scrollbar');
+  assert.match(detailPage, /:global\(\.federated-feed\) \{[\s\S]*?overflow: hidden/, 'bounded, not scrolled');
 });
 
 test('reaching the top asks for the older page, and the button stays', () => {
@@ -649,4 +652,40 @@ test('an empty feed with no cursor keeps asking; one with lines and no cursor do
   // `since=` is only built in the branch where the cursor is a number; the ternary is what makes
   // the empty case ask for the initial page instead of sending `since=null` as text.
   assert.match(feed, /lastSeq === null \? \(lines\.length === 0 \? '' : null\) : 'since=' \+ lastSeq/);
+});
+
+// --- the feed is a subpanel: transcript scrolls, composer stays put ----------------------
+//
+// Ricardo: «que el feed entre en pantalla con paginación y barra de desplazamiento, que en las
+// sesiones con permisos write se vea el panel del feed con barras de desplazamiento, y debajo el
+// cuadro para enviar prompt».
+//
+// Before this, the page scrolled the WHOLE component, so the composer travelled with the content.
+// The component is now a column: band and head fixed, one scroller, composer pinned below it.
+
+test('the transcript is the only scroller, and the wrapper owns it', () => {
+  assert.match(feed, /\.list-wrap \{[\s\S]*?overflow-y: auto/, 'the wrapper scrolls');
+  assert.match(feed, /\.feed-lines \{[\s\S]*?display: grid/, 'the list itself does not');
+  assert.doesNotMatch(feed, /\.feed-lines \{[\s\S]{0,200}?overflow-y: auto/, 'two nested scrollers make a wheel gesture ambiguous');
+});
+
+test('the scroll listener watches the element that actually scrolls', () => {
+  // `onscroll` and `scrollTop` on the wrong node would leave the paging gesture dead.
+  assert.match(feed, /class="list-wrap" bind:this=\{listEl\} onscroll=\{onFeedScroll\}/);
+  assert.doesNotMatch(feed, /class="feed-lines" bind:this=\{listEl\}/);
+});
+
+test('the composer is pinned below the transcript, not inside it', () => {
+  const listOpen = feed.indexOf('class="list-wrap"');
+  const composer = feed.indexOf('{#if canWrite}');
+  const listClose = feed.indexOf('</div>', feed.indexOf('</ol>'));
+  assert.ok(listOpen > 0 && composer > 0, 'both exist');
+  assert.ok(composer > listClose, 'the composer comes after the scroller closes');
+  assert.match(feed, /\.composer \{[\s\S]*?flex: none/, 'and it does not shrink');
+});
+
+test('the page bounds the column without scrolling it too', () => {
+  // Two scrollers is what put the composer in the wrong place.
+  assert.match(detailPage, /:global\(\.federated-feed\) \{[\s\S]*?overflow: hidden/);
+  assert.doesNotMatch(detailPage, /:global\(\.federated-feed\) \{[\s\S]{0,200}?overflow-y: auto/);
 });
