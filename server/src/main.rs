@@ -1960,8 +1960,14 @@ async fn federation_session_activity(
             .unwrap_or_default(),
         "session": name,
         "messages": messages,
-        // The cursor a caller pages forward with, taken from the page it just received.
-        "lastSeq": page.get("lastSeq").cloned().unwrap_or(serde_json::Value::Null),
+        // **The page calls it `seq`; this route promises `lastSeq`, and the two names cost a cursor.**
+        // `activity_page` answers `{"seq": …}` -- the store's newest stamped seq -- and reading
+        // `lastSeq` from it always found nothing, so this route answered `lastSeq: null` for every
+        // session regardless of state. A client that treats null as «the peer did not report a
+        // cursor» then never polls, and the feed stays frozen on exactly the peers it should refresh.
+        //
+        // One name for one value, taken from the field that exists.
+        "lastSeq": page.get("seq").cloned().unwrap_or(serde_json::Value::Null),
     }))
     .into_response()
 }

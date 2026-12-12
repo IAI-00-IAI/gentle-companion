@@ -7294,3 +7294,63 @@ async fn a_session_with_an_empty_slot_is_refilled_from_its_transcript() {
     );
     cleanup_activity_test(&state, agent_home);
 }
+
+/// **The federated feed answers a real `lastSeq`, because the cursor was reading a field that does not
+/// exist.**
+///
+/// `activity_page` answers `{"seq": …}`; this route promised `lastSeq` and read `lastSeq` from it, so
+/// it answered `null` for every session in every state. **A client that treats `null` as «the peer did
+/// not report a cursor» then never polls** -- so the feed froze on exactly the peers that should have
+/// been refreshing, and the cursor looked like a missing feature instead of a wrong field name.
+///
+/// One name for one value: this asserts the route's `lastSeq` is the page's `seq`, and that it is a
+/// number once the session has entries.
+#[tokio::test]
+async fn the_federated_feed_answers_the_cursor_it_promises() {
+    let host = test_state();
+    let guest = test_state();
+    let id = "01a25363-ebf5-7028-9a6a-0b3842682f58";
+
+    host.sessions.write().await.insert(
+        id.to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": id, "remoteEnabled": true }),
+            command_tx: None,
+        },
+    );
+    {
+        let mut store = host.activity.write().await;
+        for text in ["uno", "dos", "tres"] {
+            store.record(id, serde_json::json!({
+                "type": "event", "event": "user.message",
+                "payload": { "title": "You", "text": text }
+            }));
+        }
+    }
+    register_peer_at_level(&host, &guest, "read", Some("http://127.0.0.1:1"));
+
+    let router = federation_router(host.clone());
+    let (status, body) = call(&router, signed_get(&guest, &format!("/federation/sessions/{id}/activity"))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+
+    assert!(
+        answer["lastSeq"].is_number(),
+        "the route promises a cursor and must answer one, not null: {body}"
+    );
+    assert_eq!(
+        answer["lastSeq"], 3,
+        "three entries were recorded, so the newest seq is 3: {body}"
+    );
+
+    // And it advances: a fourth entry moves the cursor, which is what a poller follows.
+    host.activity.write().await.record(id, serde_json::json!({
+        "type": "event", "event": "user.message", "payload": { "title": "You", "text": "cuatro" }
+    }));
+    // No query here: the signature covers the path without it (`parts.uri.path()`), so a signed GET
+    // carrying `?since=` is refused -- the same detail the client documents. The cursor advancing is
+    // what this asserts, and the unfiltered page shows it.
+    let (_, body) = call(&router, signed_get(&guest, &format!("/federation/sessions/{id}/activity"))).await;
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(answer["lastSeq"], 4, "the cursor must advance with the log: {body}");
+}
