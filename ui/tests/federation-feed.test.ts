@@ -729,3 +729,26 @@ test('polling stops while the daemon pushes', () => {
   // Two sources for the same data is the double call to the peer that B1 exists to avoid.
   assert.match(feed, /if \(watched\) return;\n    const timer = setInterval/);
 });
+
+// --- the wiring, not just the component ----------------------------------------------------
+//
+// The component had the `watched` prop and nothing filled it, so it was always `false` and the
+// channel never activated. Every test above still passed, because they read the component: a prop
+// that exists proves the component accepts it, not that anything sends it.
+//
+// This is the same mirror-test defect in its other form, and it is why these assertions walk the
+// whole chain instead of one link.
+
+test('the chain that makes `watched` true is connected end to end', () => {
+  // 1. the aggregate's reader turns the field into a boolean, by presence
+  const reader = readFileSync(new URL('../src/lib/federation-sessions.ts', import.meta.url), 'utf8');
+  assert.match(reader, /watched: record\.watched === true/, 'the reader reads it');
+
+  // 2. the decision refuses to poll a watched peer
+  const decision = readFileSync(new URL('../src/lib/federation-feed.ts', import.meta.url), 'utf8');
+  assert.match(decision, /if \(input\.watched === true\) return 'watched'/, 'the decision honours it');
+
+  // 3. the page fills the prop from the peer row
+  assert.match(detailPage, /watched = row\.watched === true/, 'the page reads it from the row');
+  assert.match(detailPage, /watched=\{watched\}/, 'and passes it down');
+});

@@ -49,6 +49,14 @@ export interface FederatedPeerRow {
   sessions: PeerSession[] | null;
   /** Only meaningful when `sessions` is not null. */
   narrowed: boolean | null;
+  /**
+   * Whether the daemon has a live watcher for this peer, so the console must not poll it.
+   *
+   * Read by presence: absent means "does not watch", and that keeps polling -- the safe direction,
+   * because a feed that polls when it need not is noise, while one that stops when nobody watches
+   * is blank.
+   */
+  watched: boolean;
 }
 
 /**
@@ -132,7 +140,8 @@ export function readFederatedPeer(entry: unknown): FederatedPeerRow | null {
     fetch: state,
     reason: typeof record.reason === 'string' ? record.reason : null,
     sessions,
-    narrowed
+    narrowed,
+    watched: record.watched === true
   };
 }
 
