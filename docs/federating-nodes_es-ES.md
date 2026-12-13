@@ -174,14 +174,31 @@ receptor**, que es el que sabe por dónde se alcanza al otro.
 **Un campo en blanco en el formulario de importación significa «no contesté», no «la dirección está
 vacía»** — así que un campo sin tocar ya no descarta un endpoint que la invitación traiga. Eso era un
 defecto: un campo en blanco ganaba a la dirección del documento y luego se tiraba, y el peer quedaba sin
-nada.
+nada. **En una ruta que crea un peer no existe «borrar la dirección», así que un blanco tiene que
+significar lo mismo que un campo ausente.** Medido, cuatro casos, contra un daemon real:
 
-**Y si el peer ya está registrado sin dirección, no hay ruta que le añada una.** Reimportar la misma
-invitación se rechaza, porque la huella ya está en el registro y volver a darla de alta sería un cambio de
-confianza silencioso. **El remedio es borrar el peer e importar la invitación otra vez con la dirección por
-la que esta máquina lo alcanza** — el mismo bucle que la ruta del nivel existe para terminar con los
-niveles. **Está escrito aquí porque es el caso con el que se tropieza un operador**, y porque un camino que
-sólo existe en un informe de fallo no está documentado.
+```
+el documento trae dirección  · campo ausente  ->  se guarda la del documento
+el documento no trae         · campo ausente  ->  se guarda sin ninguna     (es el estado de arriba)
+el documento trae dirección  · campo presente ->  gana la del campo
+el documento trae dirección  · campo ""       ->  se guarda la del documento
+```
+
+**La última línea guardaba ninguna.** Si llamas a la API a mano con `"endpoint": ""`, es de esto de lo que
+habla este párrafo.
+
+**Aquí hay dos estados, y sólo uno tiene cura.**
+
+**Un peer que estás a punto de registrar:** pon la dirección en el campo de importación cuando la
+invitación no la traiga. **Ese es el estado que ya no tiene por qué ocurrir** — la consola pide la
+dirección, y en cuanto el formulario la exija, un peer nuevo no puede caer aquí desde la pantalla.
+
+**Un peer ya registrado sin dirección:** no hay ruta que le añada una. Reimportar la misma invitación se
+rechaza, porque la huella ya está en el registro y volver a darla de alta sería un cambio de confianza
+silencioso. **El remedio es borrar el peer e importar la invitación otra vez con la dirección por la que
+esta máquina lo alcanza** — el mismo bucle que la ruta del nivel existe para terminar con los niveles, **y
+hoy es el único estado que lo necesita.** **Está escrito aquí porque es el caso con el que se tropieza un
+operador**, y porque un camino que sólo existe en un informe de fallo no está documentado.
 
 ---
 

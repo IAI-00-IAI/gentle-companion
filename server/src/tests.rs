@@ -8039,3 +8039,49 @@ async fn an_invitation_with_no_endpoint_anywhere_is_registered_and_says_it_is_tu
         "and the warning names what is missing rather than leaving it to be inferred: {body}"
     );
 }
+
+/// **The caller's address wins over the document's, and that half of the contract is asserted too.**
+///
+/// The import body exists because the emitter cannot know how it is reached — so when both sides name an
+/// address, the one typed by the operator at the receiving machine is the one that is true from there.
+/// **The mirror of the blank-field defect:** a fix that only proved «blank falls back to the document»
+/// would leave open the question of what a real value does.
+#[tokio::test]
+async fn a_concrete_endpoint_in_the_body_wins_over_the_documents() {
+    let console = test_state();
+    let peer = test_state();
+    let document = serde_json::json!({
+        "kind": "gentle-companion/invite",
+        "label": "from-HP",
+        "signingPublicKey": peer.identity.as_ref().expect("identity").public_hex(),
+        "transportKey": format!("nodekey:{}", "c".repeat(64)),
+        "address": "tcpGFwWCDexampleTunnel",
+        "endpoint": "http://10.0.0.1:43724",
+        "fingerprint": peer.identity.as_ref().expect("identity").fingerprint(),
+        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "expiresInHours": 24,
+        "version": 1,
+    });
+
+    let (status, body) = call(
+        &local_router(console.clone()),
+        post_json("/api/federation/invite", None, serde_json::json!({
+            "invitation": document,
+            "endpoint": "http://192.168.2.20:43724",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "the import is accepted: {body}");
+
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+    let reported = answer.get("peer").unwrap_or(&answer);
+    let fingerprint = reported["fingerprint"].as_str().expect("fingerprint");
+    let stored = crate::peers::get(&console.data_dir.join("peers"), fingerprint)
+        .expect("registry")
+        .expect("the peer is on disk");
+    assert_eq!(
+        stored.meta.endpoint.as_deref(),
+        Some("http://192.168.2.20:43724"),
+        "the operator's address wins: it is the one that is true from here"
+    );
+}
