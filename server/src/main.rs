@@ -634,7 +634,14 @@ async fn main() {
             eprintln!();
             eprintln!("  Another daemon (often one started automatically by a Pi session) owns the port,");
             eprintln!("  so this one is exiting. To run this build instead, stop the other one first:");
-            eprintln!("    macOS/Linux:  pkill -f gentle-companion-server");
+            // **`-x`, not `-f`.** `pkill -f` matches the whole command line, so anyone who copies this
+            // hint into a shell whose own line contains the name kills that shell -- and the hint is
+            // printed by the daemon, so it is read and pasted by someone already in a hurry. `-x`
+            // matches the executable's name exactly and cannot match the shell that runs it.
+            //
+            // Measured 2026-12-13: `pkill -f` inside a test command killed the command that ran it,
+            // three times in an hour, and this line was recommending the same shape.
+            eprintln!("    macOS/Linux:  pkill -x gentle-companion-server");
             eprintln!("    Windows:      taskkill /IM gentle-companion-server.exe /F");
             eprintln!();
             return;
