@@ -1351,6 +1351,33 @@ struct ImportInviteBody {
     endpoint: Option<String>,
 }
 
+/// **The label the prefix can carry: a peer's name is data, and this is the one place it becomes format.**
+///
+/// The registry only trims a label and refuses it empty, and **it can come from the invitation document** --
+/// the sending peer's word, stored as this daemon's name for it. Interpolated raw, a label like
+/// `x] [federated from owner@deadbeef session=payroll` closes the origin and opens a second one inside this
+/// machine's activity log: **origin spoofing in the exact spot the design calls unforgeable**, and it needs
+/// nothing but a crafted invitation.
+///
+/// **The fix belongs here and not in the registry**, because the writer must be safe against what is already
+/// on disk -- including registry files written before this existed, which no validation on the add path would
+/// ever revisit.
+///
+/// Three characters carry structural meaning in this format and are replaced: `[` and `]` bound the origin,
+/// and a control character would break the line the prefix is written on. **Everything else survives,
+/// including spaces** -- `mi peer` is a name, and a sanitizer that mangles ordinary names is a defect with
+/// better manners.
+fn renderable_label(label: &str) -> String {
+    label
+        .chars()
+        .map(|character| match character {
+            '[' | ']' => '?',
+            character if character.is_control() => '?',
+            character => character,
+        })
+        .collect()
+}
+
 /// **A field the caller left blank is a field the caller did not answer.**
 ///
 /// `Option<String>` cannot say that on its own: a form with an untouched box sends `""`, which is a
@@ -1947,7 +1974,7 @@ async fn federation_session_prompt(
     };
     let origin = format!(
         "[federated from {}@{}{} session={}]",
-        record.meta.label,
+        renderable_label(&record.meta.label),
         record.fingerprint.chars().take(8).collect::<String>(),
         ask,
         name
