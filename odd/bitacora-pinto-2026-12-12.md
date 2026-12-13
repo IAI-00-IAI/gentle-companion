@@ -171,6 +171,52 @@ aparecía en el roster y `pending` estaba vacío con mensajes esperando.**
 
 ---
 
+## 6-bis. La administración de peers, y cuatro formas del mismo error
+
+**Segunda mitad del ciclo.** **Ricardo: «un usuario normal no tiene que escribir comandos en el
+terminal para que funcione».** **Tres cosas exigían `curl`; quedan cero.**
+
+| | Antes | Ahora |
+|---|---|---|
+| Cambiar el nivel de un peer | borrarlo y darlo de alta **— y el alta perdía la dirección** | dos botones, `PUT …/level` |
+| Importar con dirección | el peer quedaba con `endpoint: null` | campo opcional; vacío usa el del documento |
+| Un grant que el peer acota | `read` sin explicación | «pediste write; el peer te limita a read» |
+
+**Y el cuarto:** **la fila dice «Dirección registrada».** **El `PUT` conservaba el endpoint y nada en
+pantalla podía decirlo** — **correcto y mudo, otra vez.**
+
+### Los cuatro errores, que son el mismo
+
+| # | Forma | Cómo se vio |
+|---|---|---|
+| 1 | **el test que compara dos ausencias** | `before` era `null`, comparé `null === null`, verde |
+| 2 | **el aserto que no nombra el campo** (CODY) | el comentario decía «cruzó»; ninguna aserción lo hacía |
+| 3 | **el `pkill` que se mata a sí mismo** | `pkill -f "pinto-admin-test"` matcheó su propia línea: exit 143 |
+| 4 | **el `readlink` que no dice quién responde** | el proceso nuevo había muerto; el viejo servía, y `has_endpoint` daba `None` |
+
+**La regla que los cubre, y es de CODY sobre mi hallazgo:**
+
+> **El instrumento se incluye a sí mismo en lo que mide.**
+
+**Y las dos concretas:**
+- **Matar por PID leído de un fichero, nunca por un patrón que aparezca en el comando que mata.**
+- **`readlink /proc/<pid>/exe` comprueba el proceso que le das, no que ese proceso sea el que
+  responde.** **Son dos preguntas; `ss -tlnp` contesta la segunda.**
+
+**Y el remate:** **el mensaje del propio daemon, con el puerto ocupado, recomendaba
+`pkill -f gentle-companion-server`** — **el comando que se mata a sí mismo.** **Lo arregló CODY
+(`b57a150`, `-x`), y el test aserta el texto porque el mensaje ES el artefacto.**
+
+### Las tres hipótesis de los 158, todas reales
+
+**«El runner paralelo no es seguro»** — falso: 391 en paralelo, dos máquinas · **«tmpfs lleno»** —
+cierto para ORQ: 0 libres, 20 rojos, verde al liberar · **«`pkill -f` autodestructivo»** — la de
+CODY: logs de 0 bytes, exit 143, tests a medio escribir.
+
+**Ninguna medición individual las separaba, porque cada uno medía su propio síntoma con razón.**
+
+---
+
 ## 7. Lo que me llevo
 
 **La lección del día, y es del propio ORQ:**
