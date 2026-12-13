@@ -545,6 +545,9 @@ const messages: Record<Locale, MessageSet> = {
     'federation.invite.endpoint.placeholder': 'http://192.168.2.20:43724',
     'federation.invite.endpoint.hint':
       'The invitation carries the address its sender believes it has, and on two machines of one host that is often one you cannot reach. Leave it empty to use the one in the document.',
+    'federation.invite.endpoint.missing':
+      'The node that issued this invitation listens on 127.0.0.1, so it does not know the address you reach it at. Type it here: without one there is nowhere to ask, and the peer cannot be measured.',
+    'federation.invite.endpoint.carried': 'The invitation carries {endpoint}. Leave this empty to use it.',
     'federation.invite.accept.action': 'Accept and register',
     'federation.invite.accept.pending': 'Registering…',
     'federation.invite.cancel': 'Cancel',
@@ -1906,6 +1909,9 @@ const messages: Record<Locale, MessageSet> = {
     'federation.invite.endpoint.placeholder': 'http://192.168.2.20:43724',
     'federation.invite.endpoint.hint':
       'La invitación trae la dirección que su emisor cree tener, y en dos máquinas de un mismo host suele ser una a la que no llegas. Déjala vacía para usar la del documento.',
+    'federation.invite.endpoint.missing':
+      'El nodo que emitió esta invitación escucha en 127.0.0.1, así que no conoce la dirección a la que lo alcanzas. Escríbela aquí: sin ella no hay a dónde preguntar y el peer no se puede medir.',
+    'federation.invite.endpoint.carried': 'La invitación trae {endpoint}. Déjala vacía para usarla.',
     'federation.invite.accept.action': 'Aceptar y registrar',
     'federation.invite.accept.pending': 'Registrando…',
     'federation.invite.cancel': 'Cancelar',

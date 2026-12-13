@@ -19,6 +19,7 @@ import {
   INVITE_VERSION,
   inviteExpiry,
   parseInviteText,
+  needsEndpoint,
   readInviteValue,
   refusalFamily,
   refusalField,
@@ -352,4 +353,49 @@ test('both languages say what the box is for', () => {
   const i18n = readFileSync(new URL('../src/lib/i18n.svelte.ts', import.meta.url), 'utf8');
   assert.equal(i18n.match(/'federation\.invite\.endpoint\.label'/g)?.length, 2, 'label in en and es');
   assert.equal(i18n.match(/'federation\.invite\.endpoint\.hint'/g)?.length, 2, 'hint in en and es');
+});
+
+// --- S31, second half: the requirement follows the document -----------------------------
+//
+// The sender omits `endpoint` when it listens on loopback, because it does not know the address
+// the other side reaches it at. So the receiver sometimes is the only source -- and the screen used
+// to accept an empty box silently, which produced a peer with nowhere to ask. The rule is
+// conditional rather than general: a peer reachable only through a tunnel is legitimate and is not
+// refused, which is why this asks only when the document carries nothing.
+
+const invitation = (endpoint: string | null) => ({
+  kind: INVITE_KIND,
+  version: INVITE_VERSION,
+  label: 'HP',
+  signingPublicKey: 'ab'.repeat(32),
+  transportKey: 'nodekey:' + 'cd'.repeat(32),
+  address: null,
+  endpoint,
+  issuedAt: '2026-12-13T00:00:00Z',
+  expiresInHours: 1,
+  fingerprint: 'ef'.repeat(32)
+});
+
+test('an invitation with no address makes the receiver the only source', () => {
+  assert.equal(needsEndpoint(invitation(null)), true, 'null: the sender said nothing');
+});
+
+test('an empty or blank address counts as none, because a box of spaces is not an address', () => {
+  assert.equal(needsEndpoint(invitation('')), true, 'empty string');
+  assert.equal(needsEndpoint(invitation('   ')), true, 'whitespace');
+});
+
+test('an invitation that carries an address leaves the field optional', () => {
+  assert.equal(needsEndpoint(invitation('http://192.168.2.20:43724')), false, 'carried');
+});
+
+test('the whole chain asks: reader, guard, and the words that explain why', () => {
+  // A rule that exists in the pure function and is not called is the `watched` prop again.
+  assert.match(acceptSheet, /const endpointRequired = \$derived\(pasted\?\.ok === true && needsEndpoint\(pasted\.invite\)\)/, 'the sheet derives it');
+  assert.match(acceptSheet, /if \(needsEndpoint\(parsed\.invite\) && endpoint === ''\)/, 'and refuses to send without it');
+  assert.match(acceptSheet, /endpointRefusal = t\('federation\.invite\.endpoint\.missing'\)/, 'with a sentence, not a reproach');
+  assert.match(acceptSheet, /aria-required=\{endpointRequired\}/, 'announced to a screen reader');
+  const i18n = readFileSync(new URL('../src/lib/i18n.svelte.ts', import.meta.url), 'utf8');
+  assert.equal(i18n.match(/'federation\.invite\.endpoint\.missing'/g)?.length, 2, 'both languages');
+  assert.equal(i18n.match(/'federation\.invite\.endpoint\.carried'/g)?.length, 2, 'and the other direction');
 });
