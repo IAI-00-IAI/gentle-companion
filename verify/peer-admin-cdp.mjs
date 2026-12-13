@@ -121,6 +121,7 @@ try {
       const endpoint = [...row.querySelectorAll('code, .mono, .endpoint')]
         .map((node) => node.textContent.trim())
         .find((text) => /^https?:\\/\\//.test(text)) ?? null;
+      const endpointFact = row.querySelector('[data-testid="has-endpoint"]')?.textContent.trim() ?? null;
       const switchGroup = row.querySelector('.level-switch');
       const pressed = switchGroup
         ? [...switchGroup.querySelectorAll('button')].find((button) => button.getAttribute('aria-pressed') === 'true')
@@ -129,6 +130,7 @@ try {
         ok: true,
         endpoint,
         level: pressed ? pressed.textContent.trim() : null,
+        endpointFact,
         hasSwitch: switchGroup !== null
       };
     })()
@@ -138,7 +140,7 @@ try {
   if (!found?.ok) throw new Error('row not found; nothing further can be checked');
 
   check('the row carries a level switch', found.hasSwitch === true, 'the control this change adds');
-  console.log(`        level now: ${found.level} · endpoint now: ${found.endpoint}`);
+  console.log(`        level now: ${found.level} · endpoint now: ${found.endpoint} · says: ${found.endpointFact}`);
 
   const before = found.endpoint ?? storedEndpoint();
   const wanted = found.level === 'Write' || found.level === 'Escritura' ? 'Read' : 'Write';
@@ -179,7 +181,8 @@ try {
         const endpoint = [...row.querySelectorAll('code, .mono, .endpoint')]
           .map((node) => node.textContent.trim())
           .find((text) => /^https?:\\/\\//.test(text)) ?? null;
-        return { busy, level: active ? active.textContent.trim() : null, endpoint };
+        const endpointFact = row.querySelector('[data-testid="has-endpoint"]')?.textContent.trim() ?? null;
+        return { busy, level: active ? active.textContent.trim() : null, endpoint, endpointFact };
       })()
     `);
     if (settled && settled.busy === false && settled.level === wanted) break;
@@ -191,6 +194,15 @@ try {
   // the endpoint, a screen-only check would see `null` on both sides and call it survival. So the
   // record is consulted when the screen cannot answer, and an unknown before is a failure rather
   // than a pass.
+  // The screen can now answer on its own: `has_endpoint` is a boolean the daemon sends precisely
+  // so the console does not have to stay silent about an address it cannot show. This is the
+  // check the record-based one was standing in for.
+  check(
+    'step 3a: the row says an address is registered, before and after',
+    found.endpointFact !== null && found.endpointFact === settled?.endpointFact,
+    `before ${found.endpointFact} · after ${settled?.endpointFact}`
+  );
+
   const after = settled?.endpoint ?? storedEndpoint();
   check(
     'step 3: the endpoint survived the level change',

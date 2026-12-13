@@ -55,3 +55,16 @@ test('both languages label the switch', () => {
   const i18n = readFileSync(new URL('../src/lib/i18n.svelte.ts', import.meta.url), 'utf8');
   assert.equal(i18n.match(/'federation\.level\.switch'/g)?.length, 2, 'label in en and es');
 });
+
+test('the row says whether an address is registered, because the address itself is a secret', () => {
+  // The route preserved the endpoint and the report could not mention it, so raising a level
+  // looked exactly like losing an address: nothing on screen changed. A boolean is what makes the
+  // difference visible without shipping the value.
+  const peers = readFileSync(new URL('../src/lib/federation-peers.ts', import.meta.url), 'utf8');
+  assert.match(peers, /has_endpoint: boolean/, 'the type carries the fact');
+  assert.match(page, /peer\.has_endpoint/, 'and the row reads it');
+  assert.match(page, /data-testid="has-endpoint"/, 'in an element the harness can find');
+  const i18n = readFileSync(new URL('../src/lib/i18n.svelte.ts', import.meta.url), 'utf8');
+  assert.equal(i18n.match(/'federation\.endpoint\.present'/g)?.length, 2, 'both languages say it');
+  assert.equal(i18n.match(/'federation\.endpoint\.absent'/g)?.length, 2, 'both directions');
+});
