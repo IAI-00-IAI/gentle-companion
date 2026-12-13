@@ -32,6 +32,15 @@ export interface Peer {
    * called `has_address` would have to be renamed with clients against it.
    */
   tunnel_route: boolean;
+  /**
+   * Whether a direct endpoint is registered, as a fact rather than a value.
+   *
+   * The endpoint can be a tunnel secret, so the daemon sends its presence and not its text --
+   * the same reasoning as `tunnel_route` above. It exists because the console could not tell
+   * whether a level change kept the address: the route preserves it and the row had nothing to
+   * say, so an operator who once lost an address had no way to see that this time it survived.
+   */
+  has_endpoint: boolean;
 }
 
 export type GroupId = 'all' | 'action' | 'ready' | 'unanswered' | 'unmeasured';

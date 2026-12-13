@@ -791,6 +791,17 @@
                     {t('federation.route.direct')}
                   {/if}
                 </p>
+                <p class="route subtle" data-testid="has-endpoint">
+                  <!-- The fact, not the address: the endpoint can be a tunnel secret, so the
+                       daemon sends a boolean. It is here because changing a level used to be
+                       able to lose the address, and nothing on screen could say whether it
+                       survived -- an operator with no signal cannot tell a fix from a repeat. -->
+                  {#if peer.has_endpoint}
+                    {t('federation.endpoint.present')}
+                  {:else}
+                    {t('federation.endpoint.absent')}
+                  {/if}
+                </p>
                 <p class="level">
                   <span class="level-label subtle" title={t('federation.level.inverse')}>{t('federation.level')}</span>
                   {#if peer.level === null}
