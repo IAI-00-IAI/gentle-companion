@@ -33,7 +33,16 @@ export function terminalSpans(line: string): TerminalSpan[] {
         }
       }
     } else {
-      const text = token.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '').replace(/\x1b(?:\[[0-?]*[ -/]*[@-~]|[ -/]*[@-~])/g, '').replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '');
+      // Control strings go first, whole. Pi 1.2 wraps the focused cell in an APC pair --
+      // ESC _ pi:fc BEL ... ESC _ pi:/fc BEL -- and APC is introduced by ESC _ , which the
+      // two-character rule below also matches. Stripping in the other order eats the introducer and
+      // leaves the payload, so the console showed `pi:fc` where a cursor belongs: a half-erased
+      // control sequence is worse than an ignored one, because the leftovers are text.
+      const text = token
+        .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+        .replace(/\x1b_[^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+        .replace(/\x1b(?:\[[0-?]*[ -/]*[@-~]|[ -/]*[@-~])/g, '')
+        .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '');
       if (text) spans.push({ text, ...state });
     }
   }
