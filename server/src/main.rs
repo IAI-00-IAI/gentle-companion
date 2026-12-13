@@ -1330,9 +1330,20 @@ struct ImportInviteBody {
     ///
     /// It usually does not: the emitter refuses to publish a loopback bind, because on the receiver
     /// that address would name the receiver. So the sender cannot know how it is reached and the
-    /// receiver can -- and the import was the one place that could not say so. An invitation imported
-    /// without this landed with a tunnel route and nowhere to ask, and the only remedy was deleting
-    /// the peer and registering it by hand.
+    /// receiver can -- and the import was the one place that could not say so.
+    ///
+    /// **A peer with no address has two forms, and each has its own cure:**
+    ///
+    /// - **A peer about to be registered.** The console asks for the address, and once the field is
+    ///   required a new peer cannot land there from the screen. **This body field is the route behind
+    ///   that form**, and it is what makes the answer reachable without a hand-edited registry.
+    /// - **A peer already registered without one.** No route adds an address to an existing peer, so the
+    ///   remedy is still to delete it and import the invitation again. **That is the only state left
+    ///   that needs the loop**, and the operator guide says so rather than leaving it to be discovered.
+    ///
+    /// An invitation imported before this field existed landed in the second form, with a tunnel route
+    /// and nowhere to ask -- **which is the history this field closes for new peers, not a claim about
+    /// the ones already in a registry.**
     ///
     /// **When present it wins over the document's value.** The receiver is the authority on how it
     /// reaches the sender; the document's `endpoint` is the sender's guess about its own reachability.
