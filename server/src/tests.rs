@@ -7775,3 +7775,79 @@ async fn raising_a_peer_and_reading_its_session_survives_the_whole_flow() {
         "and it carries the peer's entry: {body}"
     );
 }
+
+/// **An invitation imported with an address reaches `ready`, which is what S31 is for.**
+///
+/// The point of accepting an address at import is not that the field is stored — it is that the peer
+/// becomes **reachable and measurable**. Without it the import lands with `endpoint: null`, the peer is
+/// listed, and every measure answers «nowhere to ask»: the state two machines on one host fell into,
+/// where the emitter correctly refuses to publish its loopback bind.
+///
+/// This drives the whole thing: a document the emitter would render (`endpoint: null`), the import with
+/// the address the receiver reaches it at, and then the measure that must say `ready` with the peer's own
+/// fingerprint. **A test that stopped at «the field was stored» would pass while the peer stayed
+/// unreachable** — the field is the means, not the end.
+#[tokio::test]
+async fn an_invitation_imported_with_an_address_reaches_ready() {
+    let console = test_state();
+    let peer = test_state();
+    let session = "01a25da3-49bd-70af-9fde-e28faa39e5cf";
+
+    // The peer answers as itself, sharing one session.
+    peer.sessions.write().await.insert(
+        session.to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": session, "remoteEnabled": true }),
+            command_tx: None,
+        },
+    );
+    let peer_address = serve(federation_router(peer.clone())).await;
+
+    // The document the emitter renders: no endpoint, because its bind is loopback.
+    let document = serde_json::json!({
+        "kind": "gentle-companion/invite",
+        "label": "from-HP",
+        "signingPublicKey": peer.identity.as_ref().expect("identity").public_hex(),
+        "transportKey": format!("nodekey:{}", "a".repeat(64)),
+        "address": "tcpGFwWCDexampleTunnel",
+        "endpoint": null,
+        "fingerprint": peer.identity.as_ref().expect("identity").fingerprint(),
+        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "expiresInHours": 24,
+        "version": 1,
+    });
+
+    // 1. Imported with the address this side reaches the sender at.
+    let (status, body) = call(
+        &local_router(console.clone()),
+        post_json("/api/federation/invite", None, serde_json::json!({
+            "invitation": document,
+            "endpoint": format!("http://{peer_address}"),
+            "label": "HP",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "the import is accepted: {body}");
+    let imported: serde_json::Value = serde_json::from_str(&body).expect("json");
+    let fingerprint = imported["fingerprint"].as_str().expect("a fingerprint").to_string();
+
+    // The peer must know the console, or the signed measure is refused.
+    register_peer_at_level(&peer, &console, "read", Some("http://127.0.0.1:1"));
+
+    // 2. And the measure reaches it. **This is the assertion that makes the address worth accepting.**
+    let (status, body) = call(
+        &local_router(console.clone()),
+        post_json(&format!("/api/federation/peers/{fingerprint}/measure"), None, serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let measured: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(
+        measured["state"], "ready",
+        "the imported address must make the peer measurable, not merely stored: {body}"
+    );
+    assert_eq!(
+        measured["seen_fingerprint"], fingerprint.as_str(),
+        "and it answered as the machine the invitation described: {body}"
+    );
+}
