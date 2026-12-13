@@ -7851,3 +7851,45 @@ async fn an_invitation_imported_with_an_address_reaches_ready() {
         "and it answered as the machine the invitation described: {body}"
     );
 }
+
+/// **The report says whether a peer has an address, and never what it is.**
+///
+/// `address` is already reduced to `tunnel_route` for exactly this reason: it is a secret and the
+/// console has no use for its value. **The endpoint was not given the same treatment**, so a peer with
+/// an address and one without were indistinguishable — and an operator who lost a direction in the old
+/// delete-and-register loop could not tell «it was kept» from «it was lost» without reading the disk.
+///
+/// **A route that preserves the endpoint and a report that cannot say so is the channel built and
+/// unplugged.** This asserts both halves: the fact is present, and the value is not.
+#[tokio::test]
+async fn the_report_says_whether_a_peer_has_an_endpoint_without_naming_it() {
+    let state = test_state();
+    let with = test_state();
+    let without = test_state();
+    let endpoint = "http://192.168.2.20:43724";
+    let with_fp = register_peer_at_level(&state, &with, "read", Some(endpoint));
+    let without_fp = register_peer_at_level(&state, &without, "read", None);
+
+    let (status, body) = call(&local_router(state.clone()), get("/api/federation/peers", None, None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+    let row = |fingerprint: &str| -> serde_json::Value {
+        answer["peers"]
+            .as_array()
+            .expect("peers")
+            .iter()
+            .find(|row| row["fingerprint"] == fingerprint)
+            .unwrap_or_else(|| panic!("no row for {fingerprint}: {body}"))
+            .clone()
+    };
+
+    assert_eq!(row(&with_fp)["has_endpoint"], true, "the fact is reported: {body}");
+    assert_eq!(row(&without_fp)["has_endpoint"], false, "and its absence too: {body}");
+
+    // **The value must not travel.** A console needs to know whether there is somewhere to ask, not
+    // where — the same rule `tunnel_route` already follows for the tunnel address.
+    assert!(
+        !body.contains("192.168.2.20"),
+        "the endpoint itself is not the console's business: {body}"
+    );
+}
