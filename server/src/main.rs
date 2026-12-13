@@ -1319,6 +1319,18 @@ struct ImportInviteBody {
     /// The label this side chooses, which is not necessarily the one the sender wrote.
     #[serde(default)]
     label: Option<String>,
+    /// **The address this side reaches the sender at, when the invitation does not carry one.**
+    ///
+    /// It usually does not: the emitter refuses to publish a loopback bind, because on the receiver
+    /// that address would name the receiver. So the sender cannot know how it is reached and the
+    /// receiver can -- and the import was the one place that could not say so. An invitation imported
+    /// without this landed with a tunnel route and nowhere to ask, and the only remedy was deleting
+    /// the peer and registering it by hand.
+    ///
+    /// **When present it wins over the document's value.** The receiver is the authority on how it
+    /// reaches the sender; the document's `endpoint` is the sender's guess about its own reachability.
+    #[serde(default)]
+    endpoint: Option<String>,
 }
 
 /// Registers the peer an invitation describes, after checking everything checkable.
@@ -1349,13 +1361,31 @@ async fn api_federation_import(
         label,
         signing_key: invite.signing_key,
         transport_key: invite.transport_key,
-        endpoint: invite.endpoint,
+        // The caller's address wins: it is the one that is true from here.
+        endpoint: body.endpoint.clone().or(invite.endpoint),
         address: invite.address,
         level: state.settings.read().await.federation_default_level.clone(),
     };
+    // **An invitation with no endpoint is imported, and the caller is told it cannot be measured.**
+    // The emitter does not publish a loopback bind, so this is the normal case when both machines share
+    // a host -- and a peer that appears in the list but cannot be probed is exactly the state that reads
+    // as «not measured yet» forever. The receiver has to supply the address it can actually reach.
+    let no_endpoint = request.endpoint.is_none();
     match peers::add_peer(&state.data_dir.join("peers"), &request) {
         Ok(peer) => {
-            let report = peer_report(&peer, None, NOT_MEASURED_REASON);
+            let reason = why_not_measured(&peer, state.identity.is_some());
+            let report = peer_report(&peer, None, reason);
+            if no_endpoint {
+                return (
+                    axum::http::StatusCode::CREATED,
+                    axum::Json(serde_json::json!({
+                        "peer": report,
+                        "warning": "this peer was registered without an endpoint, so it cannot be measured \
+                                    or asked for its feed. Register it again with the address you reach it at."
+                    })),
+                )
+                    .into_response();
+            }
             // The registry changed, so the running tunnel may be answering from an older list.
             // A failure here is reported beside the peer, not swallowed: `201 Created` while the
             // tunnel still refuses the new peer is a status claiming what the daemon does not do.
@@ -1409,7 +1439,31 @@ const FEDERATION_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_
 /// A fact about the registry, not a failed measurement: it is reported with a reason and no
 /// state. `offline` would name a cause nobody observed, because nothing was asked.
 const NO_ENDPOINT_REASON: &str =
-    "no endpoint recorded for this peer, or this daemon has no identity";
+    "no endpoint recorded for this peer: there is nowhere to ask";
+
+/// The other half, which used to share the sentence above.
+///
+/// **Two causes in one message is a diagnosis nobody can act on.** An operator who reads «no endpoint,
+/// or no identity» cannot tell which to fix, and the two have different remedies: one is a field in the
+/// peer's record, the other is a setting on this daemon. Reported separately, each names what to do.
+const NO_IDENTITY_FOR_MEASURE_REASON: &str =
+    "this daemon has no federation identity, so it cannot sign a probe";
+
+/// Which of the two absences is in the way, or neither.
+///
+/// A peer with a tunnel address and no endpoint is the case that produced this: the invitation carried
+/// `null` because the emitter does not publish a loopback bind, the importer copied it faithfully, and
+/// the peer then had a route but no place to ask. **`not measured yet` reads as «press measure», which
+/// is the wrong instruction** -- pressing it cannot work until the endpoint exists.
+fn why_not_measured(peer: &peers::Peer, has_identity: bool) -> &'static str {
+    match (peer.meta.endpoint.is_some(), has_identity) {
+        (true, true) => NOT_MEASURED_REASON,
+        (false, true) => NO_ENDPOINT_REASON,
+        (true, false) => NO_IDENTITY_FOR_MEASURE_REASON,
+        // Both missing: the endpoint is the one the operator can fix from the console, so it leads.
+        (false, false) => NO_ENDPOINT_REASON,
+    }
+}
 
 /// Why there is no identity to report, on the console route and the federation surface alike.
 ///
@@ -1635,6 +1689,19 @@ async fn federation_sessions(
         .into_iter()
         .map(|(id, level)| {
             let alias = aliases.get(&id).cloned();
+            // **What the grant asked for, when the peer's own level makes it unreachable.**
+            // The effective level is the intersection, so a session granted `write` under a peer held
+            // at `read` arrives as `read` -- correct, and silent. A screen showing only `read` cannot
+            // tell «the owner granted me read» from «the owner granted me write and the peer caps it»,
+            // and those two have different fixes. Emitted only when the grant is the wider of the two,
+            // so a normal row carries nothing extra.
+            let asked = record
+                .meta
+                .sessions
+                .as_ref()
+                .and_then(|grants| grants.iter().find(|grant| grant.id == id))
+                .map(|grant| grant.level.clone())
+                .filter(|granted| granted != level);
             // Present when the peer said, absent when it did not: `0` is «none open», missing is
             // «no lo sé», and a screen that showed them the same would say «nada pendiente» about a
             // session it knows nothing about.
@@ -1642,6 +1709,11 @@ async fn federation_sessions(
             let mut row = serde_json::json!({ "id": id, "alias": alias, "level": level });
             if let Some(pending) = pending {
                 row["pendingAsks"] = pending;
+            }
+            if let Some(asked) = asked {
+                // Named `granted`, not `asked`: it is what the grant says, and it is only here when it
+                // differs from what applies.
+                row["granted"] = serde_json::json!(asked);
             }
             row
         })
@@ -2228,6 +2300,11 @@ async fn api_federation_peers(
     let measurements = state.measurements.lock().await;
     let reports: Vec<serde_json::Value> = registry
         .iter()
+        // **`not measured yet` here, and precisely why in the measure route.** The list answers «has
+        // anyone asked?»; whether the peer has an address to ask at is a different fact, reported
+        // beside it as `tunnel_route`. Folding one into the other would make a single sentence answer
+        // two questions, and the operator would fix whichever it is not. The measure is where the
+        // precise reason belongs, because that is the request that just failed to happen.
         .map(|peer| peer_report(peer, measurements.get(&peer.fingerprint), NOT_MEASURED_REASON))
         .collect();
     axum::Json(serde_json::json!({ "peers": reports })).into_response()
@@ -2712,6 +2789,58 @@ async fn api_federated_sessions(axum::extract::State(state): axum::extract::Stat
     axum::Json(serde_json::json!({ "peers": rows })).into_response()
 }
 
+/// **`PUT /api/federation/peers/{fingerprint}/level` — the owner raises or lowers a peer.**
+///
+/// Console only, like the grant: this is the owner deciding what a peer may do. **It exists so that
+/// changing a permission does not cost an enlistment** — the previous remedy was delete-and-register,
+/// which dropped the endpoint and left the peer unmeasurable.
+///
+/// It answers the same peer report the other console routes do, so a screen can update one row from the
+/// response instead of re-reading the list.
+async fn api_federation_set_level(state: AppState, fingerprint: &str, body: axum::body::Bytes) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    if !is_fingerprint(fingerprint) {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "a fingerprint is 64 lowercase hex characters" })),
+        )
+            .into_response();
+    }
+    #[derive(serde::Deserialize)]
+    struct LevelBody {
+        level: String,
+    }
+    let level: LevelBody = match serde_json::from_slice(&body) {
+        Ok(level) => level,
+        Err(error) => {
+            return (axum::http::StatusCode::BAD_REQUEST, format!("invalid body: {error}")).into_response()
+        }
+    };
+
+    match peers::set_peer_level(&state.data_dir.join("peers"), fingerprint, &level.level) {
+        Ok(peer) => {
+            let reason = why_not_measured(&peer, state.identity.is_some());
+            (axum::http::StatusCode::OK, axum::Json(peer_report(&peer, None, reason))).into_response()
+        }
+        Err(peers::SetGrantsError::Absent { .. }) => (
+            axum::http::StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({ "error": "no peer with that fingerprint is registered" })),
+        )
+            .into_response(),
+        Err(error @ peers::SetGrantsError::Invalid { .. }) => (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+        Err(error) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 /// **`PUT /api/federation/peers/{fingerprint}/sessions` — the owner narrows a peer.**
 ///
 /// Console only: it lives in `local_router`, behind `require_console_origin`, and is **not** in
@@ -2734,6 +2863,13 @@ async fn api_federation_set_sessions(
     body: axum::body::Bytes,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
+
+    // `PUT .../{fingerprint}/level` — changing a peer's level without removing it. The level used to be
+    // settable only at enlistment, so raising a peer meant deleting it, and the re-registration lost the
+    // endpoint: an operator had to destroy the address to change the permission.
+    if let Some(fingerprint) = tail.strip_suffix("/level") {
+        return api_federation_set_level(state, fingerprint, body).await;
+    }
 
     let Some(fingerprint) = tail.strip_suffix("/sessions") else {
         return (
@@ -2871,7 +3007,9 @@ async fn api_federation_measure(
     };
 
     let Some(measurement) = measurement else {
-        return axum::Json(peer_report(&peer, None, NO_ENDPOINT_REASON)).into_response();
+        // Named precisely: the operator has to know whether to add an endpoint or an identity.
+        let reason = why_not_measured(&peer, state.identity.is_some());
+        return axum::Json(peer_report(&peer, None, reason)).into_response();
     };
 
     state.measurements.lock().await.insert(peer.fingerprint.clone(), measurement.clone());
