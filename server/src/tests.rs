@@ -7929,3 +7929,113 @@ fn the_already_running_hint_does_not_recommend_a_self_killing_command() {
         "the printed hint must never go back to -f: it kills the shell that runs it"
     );
 }
+
+/// **A blank field in the body must not shadow the endpoint the document carries.**
+///
+/// `endpoint: body.endpoint.clone().or(invite.endpoint)` looks like «the caller's address wins», and it
+/// is — **including when the caller's address is a blank string the form sent because nobody filled the
+/// box.** `Some("")` is a value, so `.or()` never reaches the document's endpoint; then `add_peer` trims
+/// and drops it, and the peer is registered with **no endpoint at all**, having thrown away the one that
+/// was there.
+///
+/// That is the reported production case read from the other side: an operator re-imported an invitation
+/// and the peer came out tunnelled with nowhere to ask, while the document did carry an address.
+///
+/// **The distinction the import already gets right for an empty invitation** — «blank means omitted»,
+/// not «blank registers a blank» — was missing for this field.
+#[tokio::test]
+async fn a_blank_endpoint_in_the_body_does_not_discard_the_documents_endpoint() {
+    let console = test_state();
+    let peer = test_state();
+    let document = serde_json::json!({
+        "kind": "gentle-companion/invite",
+        "label": "from-HP",
+        "signingPublicKey": peer.identity.as_ref().expect("identity").public_hex(),
+        "transportKey": format!("nodekey:{}", "a".repeat(64)),
+        "address": "tcpGFwWCDexampleTunnel",
+        "endpoint": "http://192.168.2.20:43724",
+        "fingerprint": peer.identity.as_ref().expect("identity").fingerprint(),
+        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "expiresInHours": 24,
+        "version": 1,
+    });
+
+    // The form sent the field empty, which is what an untouched box does.
+    let (status, body) = call(
+        &local_router(console.clone()),
+        post_json("/api/federation/invite", None, serde_json::json!({
+            "invitation": document,
+            "endpoint": "",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "the import is accepted: {body}");
+
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+    // The report is flat; the `{peer, warning}` envelope appears only when there is something to warn
+    // about. Both shapes are read, so the assertion is about the fact and not about the wrapper.
+    let reported = answer.get("peer").unwrap_or(&answer);
+    assert_eq!(
+        reported["has_endpoint"], true,
+        "the document's endpoint survives a blank field: {body}"
+    );
+    assert!(
+        answer.get("warning").is_none(),
+        "and there is nothing to warn about: {body}"
+    );
+
+    // **And the value on disk, not only the report**: a report that says «has one» over a file that has
+    // none would be the same lie in the other direction.
+    let peer_dir = console.data_dir.join("peers");
+    let fingerprint = reported["fingerprint"].as_str().expect("fingerprint");
+    let stored = crate::peers::get(&peer_dir, fingerprint)
+        .expect("registry")
+        .expect("the peer is on disk");
+    assert_eq!(
+        stored.meta.endpoint.as_deref(),
+        Some("http://192.168.2.20:43724"),
+        "the endpoint the document carried is what landed"
+    );
+}
+
+/// **An invitation with no endpoint anywhere is registered, and the record says so instead of implying it.**
+///
+/// The emitter omits a loopback bind on purpose, so this is the normal case when both machines share a
+/// host — **and a peer that cannot be probed reads as «not measured yet» forever, which is the sentence
+/// that sent an operator looking for a network fault.** The import must be allowed (a tunnel-only peer is
+/// a legitimate state, reached over `ssh -L` or `socat`), and it must say what it is.
+#[tokio::test]
+async fn an_invitation_with_no_endpoint_anywhere_is_registered_and_says_it_is_tunnel_only() {
+    let console = test_state();
+    let peer = test_state();
+    let document = serde_json::json!({
+        "kind": "gentle-companion/invite",
+        "label": "from-HP",
+        "signingPublicKey": peer.identity.as_ref().expect("identity").public_hex(),
+        "transportKey": format!("nodekey:{}", "b".repeat(64)),
+        "address": "tcpGFwWCDexampleTunnel",
+        "endpoint": null,
+        "fingerprint": peer.identity.as_ref().expect("identity").fingerprint(),
+        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "expiresInHours": 24,
+        "version": 1,
+    });
+
+    // Neither the document nor the body carries an address.
+    let (status, body) = call(
+        &local_router(console.clone()),
+        post_json("/api/federation/invite", None, serde_json::json!({
+            "invitation": document,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "a tunnel-only peer is legitimate: {body}");
+
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(answer["peer"]["has_endpoint"], false, "the fact says so: {body}");
+    assert_eq!(answer["peer"]["tunnel_route"], true, "and it has a tunnel to use: {body}");
+    assert!(
+        answer["warning"].as_str().is_some_and(|warning| warning.contains("endpoint")),
+        "and the warning names what is missing rather than leaving it to be inferred: {body}"
+    );
+}

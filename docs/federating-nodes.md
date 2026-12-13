@@ -153,6 +153,37 @@ before the restart re-registers into the process that is about to be replaced.
 
 ---
 
+## A peer registered without an endpoint
+
+**Read this before you go looking for a network fault.** `GET /api/federation/peers` answers this peer
+with `has_endpoint: false`, `tunnel_route: true`, and the reason:
+
+```
+no endpoint recorded for this peer: there is nowhere to ask
+```
+
+**That is not a failure to connect. It is a peer with no address to connect to**, and the tunnel is the
+route it was enrolled with. **A tunnel-only peer is legitimate** — a machine that listens on
+`127.0.0.1:43724` and is reached over `ssh -L` or `socat` is enrolled correctly, and it simply cannot be
+probed by the daemon.
+
+**It usually comes from an invitation with no endpoint, which is normal:** the emitter refuses to publish
+a loopback bind, because on the receiver that address would name the receiver. **The receiver supplies the
+address**, and it is the one that knows it.
+
+**A blank box in the import form means «I did not answer», not «the address is empty»** — so an untouched
+field no longer discards an endpoint the invitation carries. That was a defect: a blank field won over the
+document's address and was then dropped, and the peer landed with nothing.
+
+**And if the peer is already registered without an address, there is no route that adds one.** Re-importing
+the same invitation is refused, because the fingerprint is already in the registry and re-registering it
+would be a silent trust change. **The remedy is to delete the peer and import the invitation again with
+the address this machine reaches it at** — the same loop the level route exists to end for levels. **It is
+stated here because it is the case an operator walks into**, and because a code path that only exists in a
+bug report is not documented.
+
+---
+
 ## What is measured, and what is not
 
 **Measured between two real machines:** pairing with an invitation, the two levels, the narrowing, the

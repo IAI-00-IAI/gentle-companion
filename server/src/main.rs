@@ -1340,6 +1340,15 @@ struct ImportInviteBody {
     endpoint: Option<String>,
 }
 
+/// **A field the caller left blank is a field the caller did not answer.**
+///
+/// `Option<String>` cannot say that on its own: a form with an untouched box sends `""`, which is a
+/// value. Everything below this point treats an empty address as absent -- `add_peer` trims and drops
+/// it -- so a blank that reaches `Option::or` is a blank that wins a race it should have lost.
+fn blank_to_none(value: Option<String>) -> Option<String> {
+    value.map(|value| value.trim().to_string()).filter(|value| !value.is_empty())
+}
+
 /// Registers the peer an invitation describes, after checking everything checkable.
 ///
 /// The writing goes through `peers::add_peer` — the single writer — so its refusals still apply and
@@ -1369,7 +1378,16 @@ async fn api_federation_import(
         signing_key: invite.signing_key,
         transport_key: invite.transport_key,
         // The caller's address wins: it is the one that is true from here.
-        endpoint: body.endpoint.clone().or(invite.endpoint),
+        //
+        // **`Some("")` is not «no address», and `.or()` cannot tell them apart.** A form that leaves the
+        // box untouched sends a blank string, which won the race against the document's endpoint and was
+        // then dropped by `add_peer`'s trim -- so the peer landed with **nothing**, having discarded the
+        // one the document carried. Measured: the operator's report read «no endpoint recorded for this
+        // peer: there is nowhere to ask» while the invitation named an address.
+        //
+        // The import already treats a blank invitation as «omitted» rather than «a blank one»; this field
+        // needed the same distinction.
+        endpoint: blank_to_none(body.endpoint.clone()).or(invite.endpoint),
         address: invite.address,
         level: state.settings.read().await.federation_default_level.clone(),
     };
