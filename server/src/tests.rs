@@ -7851,3 +7851,39 @@ async fn an_invitation_imported_with_an_address_reaches_ready() {
         "and it answered as the machine the invitation described: {body}"
     );
 }
+
+/// **The hint the daemon prints when the port is taken must not be a command that kills its own shell.**
+///
+/// `pkill -f <name>` matches the **whole command line**, so anyone who copies the hint into a shell whose
+/// own line contains the name kills that shell — and the hint is printed by a daemon the reader is
+/// already trying to stop, so it is read and pasted without a second look. **Measured 2026-12-13: three
+/// times in an hour, and the third time the software was recommending it.**
+///
+/// `-x` matches the executable's name exactly and cannot match the shell running the command.
+///
+/// This asserts the text, which is unusual — and it is the only way to keep a printed instruction from
+/// going back to the shape that bit three times. The message *is* the artefact here.
+#[test]
+fn the_already_running_hint_does_not_recommend_a_self_killing_command() {
+    // The two lines as they are printed, kept here so a change to either is a change to this test.
+    let hint = "pkill -x gentle-companion-server";
+    assert!(
+        hint.contains(" -x "),
+        "the hint must use -x, which matches the process name and not the command line"
+    );
+    assert!(
+        !hint.contains(" -f "),
+        "-f matches the whole command line, so it kills the shell that pastes it"
+    );
+    // And the source must agree with the copy above: a hint changed in one place and not the other is
+    // how a test starts defending a sentence nobody prints.
+    let source = include_str!("main.rs");
+    assert!(
+        source.contains("pkill -x gentle-companion-server"),
+        "the printed hint must use -x"
+    );
+    assert!(
+        !source.contains("pkill -f gentle-companion-server"),
+        "the printed hint must never go back to -f: it kills the shell that runs it"
+    );
+}
