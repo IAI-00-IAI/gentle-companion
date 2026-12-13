@@ -2831,8 +2831,10 @@ async fn an_unmeasured_peer_is_unknown_not_offline() {
     let measured: Value = serde_json::from_str(&body).expect("json");
     assert_eq!(measured["state"], Value::Null, "{body}");
     assert_eq!(
-        measured["reason"], "no endpoint recorded for this peer, or this daemon has no identity",
-        "the reason is the same one the federation route gives: {body}"
+        // The precise reason, not the old sentence that named two absences at once: this daemon has an
+        // identity and the peer has no address, so only one of them is worth mentioning.
+        measured["reason"], "no endpoint recorded for this peer: there is nowhere to ask",
+        "the reason must name what is actually missing: {body}"
     );
     let _ = fs::remove_dir_all(&console.temp_root).await;
 }
@@ -7505,4 +7507,147 @@ async fn a_new_entry_on_the_peer_arrives_as_a_pushed_event() {
         pushed["message"].get("payload").is_some(),
         "the event keeps its payload shape: {pushed}"
     );
+}
+
+/// **The two reasons a peer cannot be measured are named separately.**
+///
+/// «no endpoint recorded for this peer, or this daemon has no identity» was one sentence for two
+/// absences with different remedies: one is a field in the peer's record, the other a setting on this
+/// daemon. **An operator reading it cannot tell which to fix**, and the message they got instead --
+/// `not measured yet` -- reads as «press measure», which cannot work until the endpoint exists.
+///
+/// The case that produced this: an invitation carrying `null` because the emitter does not publish a
+/// loopback bind, imported faithfully, leaving a peer with a tunnel route and nowhere to ask.
+#[tokio::test]
+async fn a_peer_without_an_endpoint_says_so_instead_of_blaming_an_identity() {
+    let state = test_state();
+    let peer = test_state();
+    // Registered with no endpoint: the state an invitation with `endpoint: null` produces.
+    let fingerprint = register_peer_at_level(&state, &peer, "read", None);
+
+    let (status, body) = call(&local_router(state.clone()), post_json(
+        &format!("/api/federation/peers/{fingerprint}/measure"), None, json!({}),
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let report: serde_json::Value = serde_json::from_str(&body).expect("json");
+
+    let reason = report["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("no endpoint"),
+        "the reason must name the endpoint, which is what the operator can fix: {body}"
+    );
+    assert!(
+        !reason.contains("identity"),
+        "this daemon HAS an identity, and mentioning it sends the operator to fix the wrong thing: {body}"
+    );
+
+    // **And the list keeps answering its own question.** It says «nobody asked», and reports the
+    // missing address beside it as `tunnel_route: false`. Folding the two into one sentence would make
+    // the list answer a question it was not asked, and the measure is where the precise reason belongs
+    // -- that is the request that just failed to happen.
+    let (_, body) = call(&local_router(state.clone()), get("/api/federation/peers", None, None)).await;
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+    let listed = answer["peers"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["fingerprint"] == fingerprint.as_str()))
+        .expect("the peer is listed");
+    assert_eq!(listed["reason"], "not measured yet", "the list answers «has anyone asked?»: {body}");
+    assert_eq!(
+        listed["tunnel_route"], false,
+        "and the missing address is reported beside it, as its own fact: {body}"
+    );
+}
+
+/// **An imported invitation takes the address the receiver supplies, because the sender cannot know it.**
+///
+/// The emitter refuses to publish a loopback bind — on the receiver that address names the receiver —
+/// so a document imported between two machines on one host lands with `endpoint: null`, a tunnel route
+/// and nowhere to ask. **The only remedy was deleting the peer and registering it by hand**, which is
+/// what happened: the peer was removed, imported again, and came back with no endpoint.
+///
+/// **The receiver is the authority on how it reaches the sender.** When it supplies an address, that
+/// address wins over the document's.
+#[tokio::test]
+async fn an_imported_invitation_takes_the_receivers_address() {
+    let host = test_state();
+    let peer = test_state();
+    // A document the emitter would render: no endpoint, because its bind is loopback.
+    let document = serde_json::json!({
+        "kind": "gentle-companion/invite",
+        "label": "from-B",
+        "signingPublicKey": peer.identity.as_ref().expect("identity").public_hex(),
+        "transportKey": format!("nodekey:{}", "a".repeat(64)),
+        "address": "tcpGFwWCDexampleTunnel",
+        "endpoint": null,
+        "fingerprint": peer.identity.as_ref().expect("identity").fingerprint(),
+        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "expiresInHours": 24,
+        "version": 1,
+    });
+
+    // The receiver says how it reaches the sender. Without this the peer has no address at all.
+    let (status, body) = call(
+        &local_router(host.clone()),
+        post_json("/api/federation/invite", None, serde_json::json!({
+            "invitation": document,
+            "endpoint": "http://192.168.2.20:43724",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "the import must be accepted: {body}");
+
+    let peer_record = peers::list_peers(&host.data_dir.join("peers")).expect("registry");
+    assert_eq!(peer_record.len(), 1, "one peer: {body}");
+    assert_eq!(
+        peer_record[0].meta.endpoint.as_deref(),
+        Some("http://192.168.2.20:43724"),
+        "the receiver's address must win over the document's null: {body}"
+    );
+}
+
+/// **Raising a peer keeps its endpoint, because changing a permission must not cost an enlistment.**
+///
+/// The level could only be set when a peer was registered, so an operator who wanted `write` had to
+/// delete the peer and register it again — **and the re-registration lost the endpoint**, because an
+/// invitation does not carry one. The result was a peer with the right level and nowhere to ask: the
+/// exact loop that produced «no endpoint recorded» after «I deleted it and added it again».
+///
+/// So this asserts the level **and** that the address survived it. A route that changed the level by
+/// rewriting the whole record would pass the first assertion and fail the second.
+#[tokio::test]
+async fn raising_a_peer_keeps_its_endpoint() {
+    let state = test_state();
+    let peer = test_state();
+    let endpoint = "http://192.168.2.20:43724";
+    let fingerprint = register_peer_at_level(&state, &peer, "read", Some(endpoint));
+
+    let (status, body) = call(
+        &local_router(state.clone()),
+        put_json(&format!("/api/federation/peers/{fingerprint}/level"), None, serde_json::json!({ "level": "write" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "the level change must be accepted: {body}");
+    let report: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(report["level"], "write", "the answer carries the new level: {body}");
+
+    // The two facts that make this route worth having, read back from the registry.
+    let record = peers::list_peers(&state.data_dir.join("peers")).expect("registry");
+    assert_eq!(record[0].meta.level, "write", "the level was stored");
+    assert_eq!(
+        record[0].meta.endpoint.as_deref(),
+        Some(endpoint),
+        "**and the endpoint survived** -- losing it here is the bug this route removes: a peer with the \
+         right level and nowhere to ask"
+    );
+
+    // An unknown level is refused and changes nothing.
+    let (status, body) = call(
+        &local_router(state.clone()),
+        put_json(&format!("/api/federation/peers/{fingerprint}/level"), None, serde_json::json!({ "level": "admin" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "an unknown level is refused: {body}");
+    let record = peers::list_peers(&state.data_dir.join("peers")).expect("registry");
+    assert_eq!(record[0].meta.level, "write", "a refused change leaves the record alone");
 }
