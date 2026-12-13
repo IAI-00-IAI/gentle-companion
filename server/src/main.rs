@@ -1933,10 +1933,23 @@ async fn federation_session_prompt(
     // eight hex are from the fingerprint the guard verified. Eight and not sixty-four: it fits on a
     // line, and a collision would need a preimage. The full fingerprint goes in the structured
     // event, which is the machine-readable half of the same fact.
+    //
+    // **The correlation id goes before `session=`, not after.** `session=` is the field whose value runs
+    // to the closing bracket today — `tests.rs` anchors on `session=work]`, and a reader that captures
+    // `session=([^\]]+)` would swallow anything appended after it. Placing `ask=` earlier leaves every
+    // existing tail exactly as it was, so this addition is additive for parsers that already exist.
+    //
+    // **`ask=` only when there is one.** A message that answers nothing does not invent the field: an
+    // `ask=none` would be a third state invented by the writer and read as data by the reader.
+    let ask = match reply_to {
+        Some(id) => format!(" ask={id}"),
+        None => String::new(),
+    };
     let origin = format!(
-        "[federated from {}@{} session={}]",
+        "[federated from {}@{}{} session={}]",
         record.meta.label,
         record.fingerprint.chars().take(8).collect::<String>(),
+        ask,
         name
     );
     let text = format!("{origin} {}", prompt.text);

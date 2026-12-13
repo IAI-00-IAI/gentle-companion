@@ -8085,3 +8085,151 @@ async fn a_concrete_endpoint_in_the_body_wins_over_the_documents() {
         "the operator's address wins: it is the one that is true from here"
     );
 }
+
+/// **The correlation id lands in the prefix, and only when there is one.**
+///
+/// The prefix is written by the machine that **receives** the prompt, from the payload it has just
+/// verified — so the id is not forgeable: a client cannot put one there, it can only answer an ask that
+/// was carried in a signed body. That is why the text is the right place and a new field is not: the
+/// prefix is the only spot where the message and the extension meet, and the agent reading the text sees
+/// both without knowing anything about the transport.
+///
+/// **`ask=` sits before `session=` on purpose.** `session=` is the field whose value runs to the closing
+/// bracket, and a reader capturing `session=([^\]]+)` would swallow anything appended after it. Before it,
+/// the change is additive for parsers that already exist.
+#[tokio::test]
+async fn a_federated_prompt_that_answers_an_ask_carries_the_id_in_its_prefix() {
+    let host = test_state();
+    let guest = test_state();
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    host.sessions.write().await.insert(
+        "work".to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": "work", "remoteEnabled": true }),
+            command_tx: Some(tx),
+        },
+    );
+    register_peer_at_level(&host, &guest, "write", Some("http://127.0.0.1:1"));
+    let router = federation_router(host.clone());
+
+    let body = serde_json::json!({ "text": "la respuesta", "replyTo": "ask-42" }).to_string();
+    let (status, reply) = call(&router, signed_post(&guest, "/federation/sessions/work/prompt", &body)).await;
+    assert_eq!(status, StatusCode::OK, "the write must be accepted: {reply}");
+
+    let delivered = rx.try_recv().expect("the command reached the session");
+    let text = delivered["command"]["text"].as_str().expect("text");
+    assert!(
+        text.ends_with(" ask=ask-42 session=work] la respuesta"),
+        "the id that came is the id that is written, and the message is untouched after it: {text}"
+    );
+    assert!(
+        text.starts_with("[federated from peer@"),
+        "the origin still comes first, so what parses it today keeps parsing it: {text}"
+    );
+    // **The parser-shaped assertion, because the placement is the claim.** A reader that captures
+    // `session=([^\]]+)` must still get the name and nothing else; if `ask=` were appended after it, that
+    // capture would return `work ask=ask-42` and the reader would look for a session that does not exist.
+    let session_value = text
+        .split("session=")
+        .nth(1)
+        .and_then(|rest| rest.split(']').next())
+        .expect("the session field is still there");
+    assert_eq!(
+        session_value, "work",
+        "a reader capturing session= up to the bracket gets the name alone: {text}"
+    );
+
+    // The structured half is unchanged: the text is derived from it, not the other way round.
+    assert_eq!(delivered["command"]["replyTo"], "ask-42");
+}
+
+/// **A prompt that answers nothing is byte-for-byte what it was before this field existed.**
+///
+/// Not `ask=` empty, not `ask=none`: the absence of an ask is the absence of the field. A placeholder would
+/// be a third state that the writer invented and the reader would take as data.
+#[tokio::test]
+async fn a_federated_prompt_without_an_ask_has_no_ask_field_at_all() {
+    let host = test_state();
+    let guest = test_state();
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    host.sessions.write().await.insert(
+        "work".to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": "work", "remoteEnabled": true }),
+            command_tx: Some(tx),
+        },
+    );
+    register_peer_at_level(&host, &guest, "write", Some("http://127.0.0.1:1"));
+    let router = federation_router(host.clone());
+
+    let body = serde_json::json!({ "text": "hola" }).to_string();
+    let (status, reply) = call(&router, signed_post(&guest, "/federation/sessions/work/prompt", &body)).await;
+    assert_eq!(status, StatusCode::OK, "the write must be accepted: {reply}");
+
+    let delivered = rx.try_recv().expect("the command reached the session");
+    let text = delivered["command"]["text"].as_str().expect("text");
+    assert!(
+        !text.contains("ask="),
+        "no ask, no field -- not even empty: {text}"
+    );
+    assert!(
+        text.ends_with("session=work] hola"),
+        "the tail is exactly what it was: {text}"
+    );
+    assert!(
+        delivered["command"].get("replyTo").is_none(),
+        "and nothing is carried in the structured half either"
+    );
+}
+
+/// **The alphabet is the guarantee that a correlation id cannot break the prefix, and it is asserted.**
+///
+/// `[A-Za-z0-9_-]` excludes the three characters that would change what the prefix means: a space would
+/// split a field, `]` would end the origin early, and `@` would look like the peer separator. The prefix
+/// parser relies on that. **A test that only checks «it is refused» would pass if the alphabet were
+/// widened later**, so this asserts the documented set, character by character.
+#[tokio::test]
+async fn an_ask_id_outside_the_alphabet_never_reaches_the_prefix() {
+    let host = test_state();
+    let guest = test_state();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    host.sessions.write().await.insert(
+        "work".to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": "work", "remoteEnabled": true }),
+            command_tx: Some(tx),
+        },
+    );
+    register_peer_at_level(&host, &guest, "write", Some("http://127.0.0.1:1"));
+    let router = federation_router(host.clone());
+
+    for hostile in ["with space", "closes]here", "peer@label", "x".repeat(65).as_str()] {
+        let body = serde_json::json!({ "text": "x", "replyTo": hostile }).to_string();
+        let (status, reply) = call(&router, signed_post(&guest, "/federation/sessions/work/prompt", &body)).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{hostile:?} must be refused, not written into the prefix: {reply}"
+        );
+        assert!(
+            reply.contains("replyTo") && reply.contains("[A-Za-z0-9_-]"),
+            "the refusal names the field and the alphabet, so a caller can fix it: {reply}"
+        );
+    }
+
+    // And the alphabet is what the code promises: no space, no bracket, no at-sign.
+    for allowed in ["a", "Z", "0", "-", "_"] {
+        assert!(
+            crate::valid_reply_target(allowed),
+            "{allowed:?} is inside the documented alphabet"
+        );
+    }
+    for refused in [" ", "]", "@", ".", "/", "\n"] {
+        assert!(
+            !crate::valid_reply_target(refused),
+            "{refused:?} would change what the prefix means and must stay out"
+        );
+    }
+}
