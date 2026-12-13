@@ -90,7 +90,7 @@
   // same row can carry a refusal about measuring or about removing and the reader has to
   // know which one the sentence answers.
   let refusals = $state<
-    Record<string, { status: number; message: string; action: 'measure' | 'remove' }>
+    Record<string, { status: number; message: string; action: 'measure' | 'remove' | 'level' }>
   >({});
 
   // All the grouping rules live in `federation-peers.ts` and are covered by its tests.
@@ -190,7 +190,7 @@
   /** This row's refusal, or `null` when its last request was not refused. */
   function refusalOf(
     fingerprint: string
-  ): { status: number; message: string; action: 'measure' | 'remove' } | null {
+  ): { status: number; message: string; action: 'measure' | 'remove' | 'level' } | null {
     return refusals[fingerprint] ?? null;
   }
 
@@ -210,6 +210,47 @@
       if (typeof text === 'string' && text.trim() !== '') return text;
     } catch { /* not JSON: the text is all the daemon gave, so it is what is shown */ }
     return message;
+  }
+
+  /** The row whose level is being changed right now, keyed by fingerprint. */
+  let levelling = $state<Record<string, boolean>>({});
+  function isLevelling(fingerprint: string): boolean {
+    return levelling[fingerprint] === true;
+  }
+
+  /**
+   * Change one peer's level in place, without deleting it first (spec S30).
+   *
+   * It used to be impossible: the level was only settable when registering, so raising a peer
+   * meant removing it -- and the new registration lost the `endpoint`, so the address had to be
+   * retyped. `PUT …/level` names the single field it touches, and answers with the peer report
+   * in the same shape as a row, so the row is replaced wholesale and cannot disagree with what
+   * the backend stored.
+   */
+  async function setLevel(peer: Peer, level: 'read' | 'write') {
+    const fingerprint = peer.fingerprint;
+    // Asking for the level it already has is not a request: it would rewrite the record for
+    // nothing and, on a peer whose level was capped, look like the change took effect.
+    if (isLevelling(fingerprint) || peer.level === level) return;
+    levelling[fingerprint] = true;
+    delete refusals[fingerprint];
+    try {
+      const updated = await companion.request<Peer>(
+        '/api/federation/peers/' + encodeURIComponent(fingerprint) + '/level',
+        { method: 'PUT', body: JSON.stringify({ level }) }
+      );
+      peers = peers.map((current) => (current.fingerprint === fingerprint ? updated : current));
+    } catch (cause) {
+      // The row keeps describing what the backend last said about it; the refusal sits beside
+      // it, verbatim, so a 404 (no such peer) is not mistaken for a failed edit.
+      refusals[fingerprint] = {
+        status: cause instanceof ApiError ? cause.status : 0,
+        message: backendText(errorMessage(cause)),
+        action: 'level'
+      };
+    } finally {
+      delete levelling[fingerprint];
+    }
   }
 
   /**
@@ -767,6 +808,22 @@
                    directory (spec S28). One place, everywhere, so nobody has to guess
                    where an action lives. -->
               <div class="peer-actions">
+                <!-- The level is the one field that could only be set at registration, so
+                     raising a peer meant deleting it and losing the address (spec S30). Two
+                     buttons rather than a select: the state is visible without opening
+                     anything, and `aria-pressed` says which one is current. -->
+                <span class="level-switch" role="group" aria-label={t('federation.level.switch')}>
+                  {#each ['read', 'write'] as const as option (option)}
+                    <button
+                      type="button"
+                      class="btn level-option"
+                      class:active={peer.level === option}
+                      aria-pressed={peer.level === option}
+                      disabled={pending || removalPending || isLevelling(peer.fingerprint)}
+                      onclick={() => void setLevel(peer, option)}
+                    >{levelText(option)}</button>
+                  {/each}
+                </span>
                 <button
                   class="btn measure"
                   disabled={pending || removalPending}

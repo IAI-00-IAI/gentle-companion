@@ -366,6 +366,7 @@ const messages: Record<Locale, MessageSet> = {
     'federation.level': 'Their access here',
     'federation.level.inverse': 'What I may do on their side is not visible from here',
     'federation.level.read': 'Read',
+    'federation.level.switch': 'How much this peer may do here',
     'federation.level.write': 'Write',
     'federation.level.none': '—',
     // The level of a session on ANOTHER machine, which is not the level of a peer. `read` is the
@@ -374,6 +375,9 @@ const messages: Record<Locale, MessageSet> = {
     // side executes.
     'federation.session.level.label': 'What I may do in it',
     'federation.session.level.read': 'Read only',
+    'federation.session.granted': 'You asked for {asked}; the peer limits you to {got}',
+    'federation.session.granted.hint':
+      'The level shown is what applies here, which is the lower of what you asked for and what the peer allows. This says which half was the cap.',
     'federation.session.level.read.hint': 'I can open it and see what happened. Nothing I do there runs anything.',
     'federation.session.level.write': 'Runs on {peer}',
     'federation.session.level.write.hint': 'Anything I send runs on that machine, under its owner\u2019s session. It is not a write to my own.',
@@ -535,6 +539,10 @@ const messages: Record<Locale, MessageSet> = {
     'federation.invite.label.label': 'Label for this peer (optional)',
     'federation.invite.label.placeholder': 'Same as the invitation',
     'federation.invite.label.hint': 'What you will call this node here, which is not necessarily what it calls itself. Leave it empty to keep the sender\u2019s.',
+    'federation.invite.endpoint.label': 'Address this side reaches it at (optional)',
+    'federation.invite.endpoint.placeholder': 'http://192.168.2.20:43724',
+    'federation.invite.endpoint.hint':
+      'The invitation carries the address its sender believes it has, and on two machines of one host that is often one you cannot reach. Leave it empty to use the one in the document.',
     'federation.invite.accept.action': 'Accept and register',
     'federation.invite.accept.pending': 'Registering…',
     'federation.invite.cancel': 'Cancel',
@@ -1724,10 +1732,14 @@ const messages: Record<Locale, MessageSet> = {
     'federation.level': 'Su acceso aquí',
     'federation.level.inverse': 'Lo que yo puedo hacer en su lado no se ve desde aquí',
     'federation.level.read': 'Lectura',
+    'federation.level.switch': 'Cuánto puede hacer este peer aquí',
     'federation.level.write': 'Escritura',
     'federation.level.none': '—',
     'federation.session.level.label': 'Lo que puedo hacer en ella',
     'federation.session.level.read': 'Sólo lectura',
+    'federation.session.granted': 'Pediste {asked}; el peer te limita a {got}',
+    'federation.session.granted.hint':
+      'El nivel que se muestra es el que aplica aquí, que es el menor entre lo que pediste y lo que el peer permite. Esto dice cuál de los dos fue el tope.',
     'federation.session.level.read.hint': 'Puedo abrirla y ver qué pasó. Nada de lo que haga ahí ejecuta nada.',
     'federation.session.level.write': 'Ejecuta en {peer}',
     'federation.session.level.write.hint': 'Lo que envíe se ejecuta en esa máquina, en la sesión de su dueño. No es una escritura en la mía.',
@@ -1886,6 +1898,10 @@ const messages: Record<Locale, MessageSet> = {
     'federation.invite.label.label': 'Etiqueta para este peer (opcional)',
     'federation.invite.label.placeholder': 'La misma que la invitación',
     'federation.invite.label.hint': 'Cómo vas a llamar a este nodo aquí, que no tiene por qué ser como se llama él. Déjala vacía para conservar la del que la emitió.',
+    'federation.invite.endpoint.label': 'Dirección a la que lo alcanzas desde aquí (opcional)',
+    'federation.invite.endpoint.placeholder': 'http://192.168.2.20:43724',
+    'federation.invite.endpoint.hint':
+      'La invitación trae la dirección que su emisor cree tener, y en dos máquinas de un mismo host suele ser una a la que no llegas. Déjala vacía para usar la del documento.',
     'federation.invite.accept.action': 'Aceptar y registrar',
     'federation.invite.accept.pending': 'Registrando…',
     'federation.invite.cancel': 'Cancelar',

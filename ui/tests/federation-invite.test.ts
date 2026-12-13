@@ -13,6 +13,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
   INVITE_KIND,
   INVITE_VERSION,
@@ -318,4 +319,37 @@ test('a code is needed only for a write from a remote console', () => {
   // dialog, and they will skip it on the device too.
   assert.equal(needsAuthorizationCode(true), true);
   assert.equal(needsAuthorizationCode(false), false);
+});
+
+// --- S31: the import sends the address the receiver knows -------------------------------
+//
+// Structural, and said out loud: this component cannot be mounted under `node --test`, so these
+// assertions read the source. That is weaker than a behavioural test and it is exactly how the
+// federated channel shipped disconnected -- so each one names a link in the chain that has to
+// exist, not the component's opinion of itself.
+
+const acceptSheet = readFileSync(new URL('../src/lib/FederationInvite.svelte', import.meta.url), 'utf8');
+
+test('the accept step has a box for the address, and it is optional', () => {
+  assert.match(acceptSheet, /let acceptEndpoint = \$state\(''\)/, 'the box has state');
+  assert.match(acceptSheet, /id="federation-invite-endpoint"/, 'and an input');
+  assert.match(acceptSheet, /bind:value=\{acceptEndpoint\}/, 'wired to that state');
+});
+
+test('an empty box omits the field instead of sending an empty address', () => {
+  // `endpoint: ""` would tell the daemon to register nothing; omitting it says "use the
+  // document's". Only the second is what an empty box means.
+  assert.match(acceptSheet, /if \(endpoint !== ''\) payload\.endpoint = endpoint/, 'guarded by emptiness');
+  assert.match(acceptSheet, /const payload: Record<string, unknown> = \{ invitation: parsed\.invite \}/, 'built field by field');
+  assert.match(acceptSheet, /body: JSON\.stringify\(payload\)/, 'and that payload is what is sent');
+});
+
+test('the address field is cleared with the rest, so it cannot leak into the next peer', () => {
+  assert.match(acceptSheet, /acceptEndpoint = ''/, 'reset on close');
+});
+
+test('both languages say what the box is for', () => {
+  const i18n = readFileSync(new URL('../src/lib/i18n.svelte.ts', import.meta.url), 'utf8');
+  assert.equal(i18n.match(/'federation\.invite\.endpoint\.label'/g)?.length, 2, 'label in en and es');
+  assert.equal(i18n.match(/'federation\.invite\.endpoint\.hint'/g)?.length, 2, 'hint in en and es');
 });

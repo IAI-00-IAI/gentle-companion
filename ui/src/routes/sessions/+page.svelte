@@ -60,7 +60,8 @@
         fingerprint: row.fingerprint,
         id: session.id,
         level: session.level,
-        pendingAsks: session.pendingAsks
+        pendingAsks: session.pendingAsks,
+        granted: session.granted
       }))
     )
   );
@@ -137,6 +138,7 @@ $effect(() => { $langStore; });
               localName={isLocalAlias(null, aliases, entry.fingerprint, entry.id)}
               fingerprint={entry.fingerprint}
               pendingAsks={entry.pendingAsks}
+              granted={entry.granted}
             />
           </li>
         {/each}
