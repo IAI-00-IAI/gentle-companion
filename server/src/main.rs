@@ -2230,6 +2230,15 @@ fn peer_report(
         // for the shape of the record: the registry could one day hold the address elsewhere, and
         // a field called  would have to change with it while this one need not.
         "tunnel_route": tunnel_route,
+        // **The same rule the tunnel address already follows: the fact, never the value.**
+        //
+        // `address` is reduced to `tunnel_route` because it is a secret and the console has no use for
+        // it. The endpoint was not given the same treatment, so a peer with an address and a peer
+        // without one were indistinguishable in the report -- and the operator who lost a direction in
+        // the old delete-and-register loop had no way to tell «it was kept» from «it was lost» except by
+        // reading the disk. **A route that preserves the endpoint and a report that cannot say so is the
+        // channel built and unplugged.**
+        "has_endpoint": peer.meta.endpoint.as_deref().is_some_and(|endpoint| !endpoint.is_empty()),
         // **`null` and `[]` are two different answers and are serialised as they are.**
         // `null` means «not narrowed»: the peer's `level` applies to every shared session, which is
         // what every registry written before this field existed says. `[]` means «narrowed to
