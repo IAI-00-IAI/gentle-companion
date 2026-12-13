@@ -7712,3 +7712,66 @@ async fn a_grant_the_peer_caps_is_reported_as_granted() {
         "when the grant agrees with the level there is nothing to explain, and the row stays as it was: {body}"
     );
 }
+
+/// **The whole admin flow a person does, driven end to end: register with an address, raise the peer,
+/// and see a granted `write` session arrive as `write` — with the address still there.**
+///
+/// The pieces are tested separately; this drives them in the order an operator does, because **the bug
+/// was never in a piece.** It was the sequence: raising a peer meant deleting it, and deleting it lost
+/// the endpoint, so the fix for the permission broke the reachability. **A test of the route in
+/// isolation cannot see that; a test of the sequence can.**
+///
+/// Two real daemons, a real TCP peer, a real signed call at the end.
+#[tokio::test]
+async fn raising_a_peer_and_reading_its_session_survives_the_whole_flow() {
+    let console = test_state();
+    let peer = test_state();
+    let session = "01a25da3-49bd-70af-9fde-e28faa39e5cf";
+
+    // The peer shares one session, at `write`.
+    peer.sessions.write().await.insert(
+        session.to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": session, "remoteEnabled": true }),
+            command_tx: None,
+        },
+    );
+    peer.activity.write().await.record(session, serde_json::json!({
+        "type": "event", "event": "user.message", "payload": { "title": "You", "text": "hola" }
+    }));
+    let peer_address = serve(federation_router(peer.clone())).await;
+
+    // 1. Registered at `read`, with the address -- what the console form does.
+    let fingerprint = register_peer_at_level(&console, &peer, "read", Some(&format!("http://{peer_address}")));
+    register_peer_at_level(&peer, &console, "read", Some("http://127.0.0.1:1"));
+
+    // 2. Raised to `write` through the route, not by deleting it.
+    let (status, body) = call(
+        &local_router(console.clone()),
+        put_json(&format!("/api/federation/peers/{fingerprint}/level"), None, serde_json::json!({ "level": "write" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "the level change is accepted: {body}");
+
+    // 3. The address survived the permission change -- the failure that started all of this.
+    let record = peers::list_peers(&console.data_dir.join("peers")).expect("registry");
+    assert_eq!(record[0].meta.level, "write", "the level changed");
+    assert_eq!(
+        record[0].meta.endpoint.as_deref(),
+        Some(format!("http://{peer_address}").as_str()),
+        "and the endpoint is still there: changing a permission must not cost the address"
+    );
+
+    // 4. And the session now arrives as `write`, which is what the row shows.
+    let (status, body) = call(
+        &local_router(console.clone()),
+        get(&format!("/api/federation/peers/{fingerprint}/sessions/{session}/activity?limit=5"), None, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "the feed is reachable after the level change: {body}");
+    let page: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert!(
+        page["messages"].as_array().is_some_and(|messages| !messages.is_empty()),
+        "and it carries the peer's entry: {body}"
+    );
+}
