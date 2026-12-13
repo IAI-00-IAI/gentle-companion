@@ -173,14 +173,32 @@ address**, and it is the one that knows it.
 
 **A blank box in the import form means «I did not answer», not «the address is empty»** — so an untouched
 field no longer discards an endpoint the invitation carries. That was a defect: a blank field won over the
-document's address and was then dropped, and the peer landed with nothing.
+document's address and was then dropped, and the peer landed with nothing. **In a route that creates a peer
+there is no «clear the address», so a blank has to mean what an absent field means.** Measured, four
+cases, against a real daemon:
 
-**And if the peer is already registered without an address, there is no route that adds one.** Re-importing
-the same invitation is refused, because the fingerprint is already in the registry and re-registering it
-would be a silent trust change. **The remedy is to delete the peer and import the invitation again with
-the address this machine reaches it at** — the same loop the level route exists to end for levels. **It is
-stated here because it is the case an operator walks into**, and because a code path that only exists in a
-bug report is not documented.
+```
+document has an address   · field absent  ->  the document's address is stored
+document has no address   · field absent  ->  stored with none          (this is the state above)
+document has an address   · field present ->  the field's address wins
+document has an address   · field ""      ->  the document's address is stored
+```
+
+**The last line used to store none.** If you call the API by hand with `"endpoint": ""`, that is what this
+paragraph is about.
+
+**There are two states here, and only one of them has a cure.**
+
+**A peer you are about to register:** supply the address in the import field when the invitation does not
+carry one. **That is the state that no longer has to happen** — the console asks for the address, and once
+the form requires it, a new peer cannot land here through the screen at all.
+
+**A peer already registered without an address:** there is no route that adds one. Re-importing the same
+invitation is refused, because the fingerprint is already in the registry and re-registering it would be a
+silent trust change. **The remedy is to delete the peer and import the invitation again with the address
+this machine reaches it at** — the same loop the level route exists to end for levels, **and today it is the
+only state left that needs it.** **It is stated here because it is the case an operator walks into**, and
+because a code path that only exists in a bug report is not documented.
 
 ---
 
