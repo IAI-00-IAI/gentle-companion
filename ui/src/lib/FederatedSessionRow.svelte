@@ -42,9 +42,16 @@
      * Not defaulted to `0`: «nothing pending» and «this console cannot tell» would then look the
      * same, and only one of them is about the session.
      */
-    pendingAsks
+    pendingAsks,
+    /**
+     * What the owner asked for when the peer's own level caps it lower, or `undefined`.
+     *
+     * The `level` above is the intersection and is always right; this is the half that explains
+     * it. Undefined means the grant applied, and then the row says nothing extra.
+     */
+    granted
   }: {
-    peer: string; name: string; id: string; level: string; localName?: boolean; fingerprint: string; pendingAsks?: number;
+    peer: string; name: string; id: string; level: string; localName?: boolean; fingerprint: string; pendingAsks?: number; granted?: string;
   } = $props();
 
   /**
@@ -87,6 +94,13 @@
       <span class="badge level" class:write={level === 'write'} title={t(sessionLevelKey(level) + '.hint')}>
         {t(sessionLevelKey(level), { peer })}
       </span>
+      {#if granted !== undefined}
+        <!-- Correct and mute is the defect: a session that came back lower than it was asked for
+             looked like a grant that had never been made. -->
+        <span class="badge capped" title={t('federation.session.granted.hint')}>
+          {t('federation.session.granted', { asked: t(sessionLevelKey(granted)), got: t(sessionLevelKey(level)) })}
+        </span>
+      {/if}
     </header>
 
     <dl class="metadata" aria-label={t('session.metadata')}>

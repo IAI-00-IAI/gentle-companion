@@ -34,6 +34,9 @@ Diseño aprobado: `design/federation-peers/04-escalera-con-resumen.html`. Rama `
 - **S27** — Un peer existente **no se sobrescribe**: `409` con la huella en el mensaje, y la UI **no ofrece reemplazar**. Cambiarlo es borrar y volver a añadir: una decisión visible, no un guardado que pisa.
 - **S28** — La baja existe en la UI, no sólo en la API: acción por fila con confirmación que **nombra el peer**, `204` quita la fila (y los contadores siguen porque derivan), `404` dice que ya no está.
 - **S29** — `level` vacío en el formulario significa «usar el default», y el default **ahora sí tiene consumidor**: el control de `federationDefaultLevel` vuelve al panel de ajustes. Esto revierte S19, que lo omitía precisamente por no tener consumidor.
+- **S30** — **Enmienda S27.** Un peer existente **no se sobrescribe**, pero **su nivel sí se cambia en su sitio**: `PUT /api/federation/peers/{fp}/level` con `{"level":"read"|"write"}` devuelve el peer report y **conserva el `endpoint`**. S27 mandaba borrar y volver a añadir, y ese bucle **destruía la dirección**: es lo que Ricardo vivió al cambiar un permiso. La prohibición que S27 protegía —pisar un registro entero sin verlo— se mantiene; lo que cambia es que hay una operación que **nombra el único campo que se toca**.
+- **S31** — **El import manda la dirección que el receptor conoce, no la que el emisor escribió.** Una invitación viaja con el `endpoint` del emisor, y en dos máquinas del mismo host ese valor apunta a un sitio que el receptor no alcanza. El aceptar lleva `endpoint` y **gana sobre el del documento**; vacío significa «usa el del documento». Sin esto el peer queda con `endpoint: null` y **el alta hay que rehacerla a mano**.
+- **S32** — **Cuando el grant pide más de lo que el peer permite, la fila lo dice.** `GET /api/federation/sessions` emite `granted` **sólo cuando difiere del `level` efectivo**, y ese `level` es la **intersección**: un peer en `read` con la sesión acotada a `write` da `read` y `granted: "write"`. **Correcto y mudo es el defecto**: la fila escribe «pediste write; el peer te limita a read» en vez de mostrar un `read` sin explicación. **Ausente el campo, la fila no cambia**: el productor clasifica, el cliente lee.
 - **S20** — Fuera de alcance: rotar la identidad (rompe todos los emparejamientos y no va al lado de un interruptor) y el alta/baja de peers (es CRUD, va en su propia entrega).
 
 ## Tasks
@@ -51,6 +54,9 @@ Diseño aprobado: `design/federation-peers/04-escalera-con-resumen.html`. Rama `
 - T11 — S24,S25,S26,S27 — Formulario de alta (label, signingKey, transportKey, endpoint, level) con errores verbatim y marca de campo. [commit aparte]
 - T12 — S28 — Baja por fila con confirmación que nombra el peer. [commit aparte]
 - T13 — S29 — Devolver `federationDefaultLevel` al panel de ajustes. [commit aparte]
+- T14 — S30 — Cambiar el nivel de un peer sin borrarlo: control por fila contra `PUT …/level`, con el peer report aplicado en su sitio (la fila se actualiza sin releer la lista) y el `endpoint` intacto. [commit 1]
+- T15 — S31 — El import manda `endpoint`: campo en el paso de aceptar, vacío = el del documento, y la invitación muestra cuál trae. [commit 1]
+- T16 — S32 — La fila dice el `granted` cuando difiere del `level`, con la frase «pediste X; el peer te limita a Y», y no cambia cuando el campo está ausente. [commit 2]
 - T10 — S16,S17,S18,S19 — Botón en la cabecera + panel con identidad, superficie, interruptor y nivel por defecto, sobre T8/T9. [commit aparte]
 
 ## Log

@@ -83,6 +83,14 @@
   let localRefusal = $state<string>('');
   /** The label this side chooses for the peer, which is not necessarily the sender's (S3). */
   let acceptLabel = $state('');
+  /**
+   * The address this side reaches the sender at, which the sender cannot know (spec S31).
+   *
+   * An invitation carries the endpoint the sender believes it has, and on two machines of the
+   * same host that value names somewhere the receiver cannot reach. Empty means "use the one in
+   * the document", so leaving it alone registers exactly what arrived.
+   */
+  let acceptEndpoint = $state('');
 
   /** Derived, so the countdown and the badge cannot disagree with each other. */
   const expiry = $derived(issued === null ? null : inviteExpiry(issued, now));
@@ -152,10 +160,17 @@
     accepting = true;
     try {
       const label = acceptLabel.trim();
+      const endpoint = acceptEndpoint.trim();
+      // Built field by field rather than spread, because an empty string is not a value here:
+      // sending `endpoint: ""` would tell the daemon to register an empty address, while
+      // omitting it says "use the document's", and only the second is what an empty box means.
+      const payload: Record<string, unknown> = { invitation: parsed.invite };
+      if (label !== '') payload.label = label;
+      if (endpoint !== '') payload.endpoint = endpoint;
       const peer = await companion.request<Peer>('/api/federation/invite', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(label === '' ? { invitation: parsed.invite } : { invitation: parsed.invite, label })
+        body: JSON.stringify(payload)
       });
       onaccepted?.(peer);
       close();
@@ -211,6 +226,7 @@
     if (open === true) return;
     invitationText = '';
     acceptLabel = '';
+    acceptEndpoint = '';
     refusal = null;
     localRefusal = '';
     copied = false;
@@ -384,6 +400,22 @@
              registers exactly the document that arrived (spec S3). -->
         <input id="federation-invite-label" type="text" bind:value={acceptLabel} placeholder={t('federation.invite.label.placeholder')} />
         <span class="hint">{t('federation.invite.label.hint')}</span>
+      </label>
+
+      <label class="field" for="federation-invite-endpoint">
+        <span>{t('federation.invite.endpoint.label')}</span>
+        <!-- The receiver knows an address the sender cannot: on two machines of one host the
+             document's endpoint names a place this side never reaches, and registering it
+             leaves the peer unreachable with no message saying why (spec S31). -->
+        <input
+          id="federation-invite-endpoint"
+          type="text"
+          class="mono"
+          bind:value={acceptEndpoint}
+          placeholder={t('federation.invite.endpoint.placeholder')}
+          aria-describedby="federation-invite-endpoint-hint"
+        />
+        <span class="hint" id="federation-invite-endpoint-hint">{t('federation.invite.endpoint.hint')}</span>
       </label>
 
       <div class="row">
