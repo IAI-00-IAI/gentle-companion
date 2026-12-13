@@ -1689,6 +1689,19 @@ async fn federation_sessions(
         .into_iter()
         .map(|(id, level)| {
             let alias = aliases.get(&id).cloned();
+            // **What the grant asked for, when the peer's own level makes it unreachable.**
+            // The effective level is the intersection, so a session granted `write` under a peer held
+            // at `read` arrives as `read` -- correct, and silent. A screen showing only `read` cannot
+            // tell «the owner granted me read» from «the owner granted me write and the peer caps it»,
+            // and those two have different fixes. Emitted only when the grant is the wider of the two,
+            // so a normal row carries nothing extra.
+            let asked = record
+                .meta
+                .sessions
+                .as_ref()
+                .and_then(|grants| grants.iter().find(|grant| grant.id == id))
+                .map(|grant| grant.level.clone())
+                .filter(|granted| granted != level);
             // Present when the peer said, absent when it did not: `0` is «none open», missing is
             // «no lo sé», and a screen that showed them the same would say «nada pendiente» about a
             // session it knows nothing about.
@@ -1696,6 +1709,11 @@ async fn federation_sessions(
             let mut row = serde_json::json!({ "id": id, "alias": alias, "level": level });
             if let Some(pending) = pending {
                 row["pendingAsks"] = pending;
+            }
+            if let Some(asked) = asked {
+                // Named `granted`, not `asked`: it is what the grant says, and it is only here when it
+                // differs from what applies.
+                row["granted"] = serde_json::json!(asked);
             }
             row
         })

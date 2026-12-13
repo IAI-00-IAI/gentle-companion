@@ -7651,3 +7651,64 @@ async fn raising_a_peer_keeps_its_endpoint() {
     let record = peers::list_peers(&state.data_dir.join("peers")).expect("registry");
     assert_eq!(record[0].meta.level, "write", "a refused change leaves the record alone");
 }
+
+/// **A grant that the peer's level makes unreachable says so, instead of arriving silently narrowed.**
+///
+/// The effective level is the intersection, so a session granted `write` under a peer held at `read`
+/// arrives as `read` — correct, and mute. **A screen showing only `read` cannot tell «the owner granted
+/// me read» from «the owner granted me write and the peer caps it»**, and those two have different
+/// fixes: one is a decision, the other is a level to raise.
+///
+/// `granted` appears only when the two differ, so a normal row carries nothing extra and a client that
+/// ignores the field behaves exactly as before.
+#[tokio::test]
+async fn a_grant_the_peer_caps_is_reported_as_granted() {
+    let host = test_state();
+    let guest = test_state();
+    let capped = "01a25363-ebf5-7028-9a6a-0b3842682f58";
+    let agreed = "01a25363-ebf5-7028-9a6a-0b3842682f59";
+
+    for id in [capped, agreed] {
+        host.sessions.write().await.insert(
+            id.to_string(),
+            crate::Session {
+                snapshot: serde_json::json!({ "id": id, "remoteEnabled": true }),
+                command_tx: None,
+            },
+        );
+    }
+    // The peer holds `read`; one session is granted `write` (capped) and one `read` (agreed).
+    let fingerprint = register_peer_at_level(&host, &guest, "read", Some("http://127.0.0.1:1"));
+    let meta_path = host.data_dir.join("peers").join(&fingerprint).join("meta.json");
+    let mut meta: crate::peers::PeerMeta =
+        serde_json::from_str(&std::fs::read_to_string(&meta_path).expect("meta")).expect("parse");
+    meta.sessions = Some(vec![
+        crate::peers::SessionGrant { id: capped.to_string(), level: "write".to_string() },
+        crate::peers::SessionGrant { id: agreed.to_string(), level: "read".to_string() },
+    ]);
+    std::fs::write(&meta_path, serde_json::to_string(&meta).expect("json")).expect("write");
+
+    let router = federation_router(host.clone());
+    let (status, body) = call(&router, signed_get(&guest, "/federation/sessions")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+    let row = |id: &str| -> serde_json::Value {
+        answer["sessions"]
+            .as_array()
+            .expect("sessions")
+            .iter()
+            .find(|row| row["id"] == id)
+            .unwrap_or_else(|| panic!("no row for {id}: {body}"))
+            .clone()
+    };
+
+    assert_eq!(row(capped)["level"], "read", "the effective level is the narrower one: {body}");
+    assert_eq!(
+        row(capped)["granted"], "write",
+        "and the grant that was capped is named, so the screen can say why: {body}"
+    );
+    assert!(
+        row(agreed).get("granted").is_none(),
+        "when the grant agrees with the level there is nothing to explain, and the row stays as it was: {body}"
+    );
+}
