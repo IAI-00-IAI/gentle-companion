@@ -153,6 +153,38 @@ reabrir.** Reabrir antes registra en el proceso que está a punto de ser reempla
 
 ---
 
+## Un peer registrado sin dirección
+
+**Lee esto antes de salir a buscar una avería de red.** `GET /api/federation/peers` contesta por este peer
+con `has_endpoint: false`, `tunnel_route: true`, y la razón:
+
+```
+no endpoint recorded for this peer: there is nowhere to ask
+```
+
+**Eso no es un fallo al conectar. Es un peer sin dirección a la que conectar**, y el túnel es la ruta con
+la que se le dio de alta. **Un peer de sólo túnel es legítimo** — una máquina que escucha en
+`127.0.0.1:43724` y se alcanza por `ssh -L` o `socat` está dada de alta correctamente, y simplemente no se
+la puede sondear desde el daemon.
+
+**Normalmente viene de una invitación sin endpoint, y eso es lo normal:** el emisor se niega a publicar un
+bind loopback, porque en el receptor esa dirección nombraría al receptor. **La dirección la pone el
+receptor**, que es el que sabe por dónde se alcanza al otro.
+
+**Un campo en blanco en el formulario de importación significa «no contesté», no «la dirección está
+vacía»** — así que un campo sin tocar ya no descarta un endpoint que la invitación traiga. Eso era un
+defecto: un campo en blanco ganaba a la dirección del documento y luego se tiraba, y el peer quedaba sin
+nada.
+
+**Y si el peer ya está registrado sin dirección, no hay ruta que le añada una.** Reimportar la misma
+invitación se rechaza, porque la huella ya está en el registro y volver a darla de alta sería un cambio de
+confianza silencioso. **El remedio es borrar el peer e importar la invitación otra vez con la dirección por
+la que esta máquina lo alcanza** — el mismo bucle que la ruta del nivel existe para terminar con los
+niveles. **Está escrito aquí porque es el caso con el que se tropieza un operador**, y porque un camino que
+sólo existe en un informe de fallo no está documentado.
+
+---
+
 ## Lo que está medido, y lo que no
 
 **Medido entre dos máquinas reales:** el emparejamiento con invitación, los dos niveles, el acotado, el
