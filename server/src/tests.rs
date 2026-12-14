@@ -8719,3 +8719,106 @@ async fn context_keeps_version_exact_and_puts_the_source_in_build() {
         assert_eq!(build, env!("CARGO_PKG_VERSION"), "{body}");
     }
 }
+
+/// **The inbound ask is a structured fact: raw id, the signer's fingerprint, and where to answer.**
+///
+/// Until now the correlation id lived only in the prose of the prefix, so every consumer would have had to
+/// parse a sentence to find it — the thing the structured half of a fact exists to prevent. **And the id
+/// travels raw, not as `has_ask`:** a consumer has to match it against the answer, so a boolean here would be
+/// `has_endpoint` in the one place where the value is what is needed.
+///
+/// **The key is `(peer, ask)`, so `peer` is the fingerprint and not the label.** A label is presentation: the
+/// peer proposes it at pairing time, it can be renamed, and **a key of identity that depends on a
+/// presentation leaves questions orphaned the day someone renames.**
+#[tokio::test]
+async fn an_inbound_ask_is_structured_under_peer_and_id() {
+    let host = test_state();
+    let guest = test_state();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    host.sessions.write().await.insert(
+        "work".to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": "work", "remoteEnabled": true }),
+            command_tx: Some(tx),
+        },
+    );
+    let fingerprint = register_peer_at_level(&host, &guest, "write", Some("http://127.0.0.1:1"));
+    let router = federation_router(host.clone());
+
+    let body = serde_json::json!({
+        "text": "una pregunta",
+        "replyTo": "ask-1",
+        "fromSession": "peer-session-7",
+    })
+    .to_string();
+    let (status, reply) = call(&router, signed_post(&guest, "/federation/sessions/work/prompt", &body)).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
+    let (status, page) = call(&local_router(host.clone()), get("/api/sessions/work/activity", None, None)).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let page: serde_json::Value = serde_json::from_str(&page).expect("json");
+    let entry = page["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .find(|message| message["payload"]["origin"]["kind"] == "federated")
+        .expect("the federated entry is in the feed");
+    let origin = &entry["payload"]["origin"];
+
+    assert_eq!(origin["ask"], "ask-1", "the raw id, not a boolean: {origin}");
+    assert!(origin["ask"].is_string(), "and a string a consumer can match: {origin}");
+    assert_eq!(
+        origin["peer"], fingerprint,
+        "the signer's fingerprint, which renaming cannot change: {origin}"
+    );
+    assert_eq!(origin["session"], "work", "the local session it was delivered to: {origin}");
+    assert_eq!(
+        origin["from_session"], "peer-session-7",
+        "and where to answer it, so the consumer needs no prose: {origin}"
+    );
+}
+
+/// **A message that asks nothing carries no `ask` key at all — not `null`.**
+///
+/// The same rule the prefix follows: an absence is information, and `null` would be a third state invented by
+/// the writer and read as data by the consumer. **The prefix and the structured half must say the same thing,
+/// or they are two facts that disagree.**
+#[tokio::test]
+async fn a_message_that_asks_nothing_has_no_ask_key() {
+    let host = test_state();
+    let guest = test_state();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    host.sessions.write().await.insert(
+        "work".to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": "work", "remoteEnabled": true }),
+            command_tx: Some(tx),
+        },
+    );
+    register_peer_at_level(&host, &guest, "write", Some("http://127.0.0.1:1"));
+    let router = federation_router(host.clone());
+
+    let body = serde_json::json!({ "text": "solo un mensaje" }).to_string();
+    let (status, reply) = call(&router, signed_post(&guest, "/federation/sessions/work/prompt", &body)).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
+    let (status, page) = call(&local_router(host.clone()), get("/api/sessions/work/activity", None, None)).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let page: serde_json::Value = serde_json::from_str(&page).expect("json");
+    let entry = page["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .find(|message| message["payload"]["origin"]["kind"] == "federated")
+        .expect("the federated entry is in the feed");
+    let origin = &entry["payload"]["origin"];
+
+    assert!(
+        origin.get("ask").is_none(),
+        "no ask means the key is absent, not null: {origin}"
+    );
+    assert!(
+        origin.get("from_session").is_none(),
+        "and no sender session means the same: {origin}"
+    );
+}
