@@ -514,6 +514,7 @@ pub fn sessions_prompt(
     session: &str,
     text: &str,
     reply_to: Option<&str>,
+    from_session: Option<&str>,
     timeout: Duration,
 ) -> Result<(), CallFailure> {
     let authority = authority(endpoint)?;
@@ -523,6 +524,13 @@ pub fn sessions_prompt(
     let mut payload = serde_json::json!({ "text": text });
     if let Some(reply_to) = reply_to {
         payload["replyTo"] = serde_json::json!(reply_to);
+    }
+    // **The return address, or nothing.** Rebuilding the payload from named arguments means every field
+    // has to be named here or it is dropped in silence -- which is exactly what happened to this one:
+    // the console sent it, the receiver knew how to write it, and the daemon in between rebuilt the
+    // body without it. Absent stays absent: it is not the receiver's place to invent one.
+    if let Some(from_session) = from_session {
+        payload["fromSession"] = serde_json::json!(from_session);
     }
     let body = payload.to_string();
     let mut request = SignedRequest {
