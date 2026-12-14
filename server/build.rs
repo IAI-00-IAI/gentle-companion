@@ -99,5 +99,12 @@ fn report_source_identity() {
     println!("cargo:rustc-env=GIT_COMMIT={}{}", sha, if dirty { "+" } else { "" });
     // A new commit must re-run this script, or the binary keeps reporting the old one -- which is the
     // defect it exists to make impossible.
+    // **`HEAD` is not enough, and that was measured on the very first commit.** In a normal checkout
+    // `HEAD` holds `ref: refs/heads/<branch>` and does not change when a commit moves the branch -- so the
+    // script did not re-run, and the binary kept reporting the previous commit with a `+` that was no
+    // longer true: **the exact defect this datum exists to prevent, reproduced by its own trigger.**
+    // The index and the reflog are what a commit and a checkout touch.
     println!("cargo:rerun-if-changed=../.git/HEAD");
+    println!("cargo:rerun-if-changed=../.git/index");
+    println!("cargo:rerun-if-changed=../.git/logs/HEAD");
 }
