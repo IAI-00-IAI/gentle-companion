@@ -335,10 +335,9 @@ no other package installed. The **agent-to-agent channel** — the one that lets
 question and have the answer come back matched to it — is [Gentle Intercom](https://github.com/IAI-00-IAI/gentle-intercom). **Without it, federation still works**;
 with it, an answer can find the question it belongs to.
 
-**Measured, and stated as measured:** the transport is proven — a peer writes into a shared session and the
-daemon on the other machine injects it. **The correlation is not yet proven end to end between two
-machines**: the fields are asserted in tests, and the two-machine round trip is the proof still missing. It
-is written here rather than implied by a green suite.
+**Measured, and stated as measured:** both the transport and the correlation are proven between two real
+machines. The answer crosses with the `ask` it replies to and the session it came from, and the two ids
+differ — `ask=orq-e2e-1` left one machine and came back with the same value attached to the answer.
 
 **To set it up, follow [Federating two Companion daemons](docs/federating-nodes.md)** — the steps that
 were actually executed, each command with the output to expect, and the four traps that each cost a

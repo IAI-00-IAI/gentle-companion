@@ -336,9 +336,9 @@ respuesta vuelva casada con su pregunta — es [Gentle Intercom](https://github.
 pertenece.
 
 **Medido, y dicho como medido:** el transporte está probado — un peer escribe en una sesión compartida y el
-daemon de la otra máquina lo inyecta. **La correlación no está probada de punta a punta entre dos máquinas**:
-los campos están asertados en los tests, y el viaje de ida y vuelta entre dos máquinas es la prueba que falta.
-Está escrito aquí en vez de insinuado por una suite verde.
+daemon de la otra máquina lo inyecta. **Medido, y dicho como medido:** el transporte y la correlación están probados entre dos máquinas reales.
+La respuesta cruza con el `ask=` al que contesta y con la sesión de la que viene, y los dos identificadores
+son distintos — `ask=orq-e2e-1` salió de una máquina y volvió con el mismo valor pegado a la respuesta.
 
 **Para montarlo, sigue [Federar dos daemons de Companion](docs/federating-nodes_es-ES.md)** — los pasos
 que se ejecutaron de verdad, cada comando con la salida que hay que esperar, y las cuatro trampas que
