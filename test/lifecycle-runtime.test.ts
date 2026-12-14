@@ -163,8 +163,12 @@ async function sharedLifecycleSession() {
   const commands: Record<string, any> = {};
   const submissions: Array<{ text: string; options: any }> = [];
   let idle = true;
+  let aborts = 0;
   const ctx: any = {
     cwd: '/project/demo', hasUI: true, isIdle: () => idle,
+    // The session's own abort: the bridge calls `ctx.abort()` for the `abort` command, and a fake
+    // ctx without it made that frame indistinguishable from one nobody handled.
+    abort: () => { aborts += 1; },
     ui: { notify() {}, select: async () => undefined, confirm: async () => false,
       input: async () => undefined, custom: async () => undefined, setStatus() {} }
   };
@@ -187,6 +191,7 @@ async function sharedLifecycleSession() {
   socket.emit('open');
   return {
     events, ctx, socket, submissions,
+    get aborts() { return aborts; },
     setIdle(value: boolean) { idle = value; },
     close() {
       events.session_shutdown({}, ctx);
@@ -246,6 +251,23 @@ for (const command of [
     } finally { app.close(); }
   });
 }
+
+test('remote abort stops the turn instead of submitting anything', async () => {
+  // The console's Stop control and Esc both send this frame, and what makes them honest is that
+  // the bridge answers it with the session's own abort -- not with an empty prompt, and not with
+  // nothing at all, which is what a type nobody dispatches would do.
+  const app = await sharedLifecycleSession();
+  try {
+    for (const idle of [false, true]) {
+      app.setIdle(idle);
+      app.socket.emit('message', JSON.stringify({ type: 'command', command: { type: 'abort' } }));
+      await nextTurn();
+    }
+    assert.equal(app.aborts, 2, 'the session abort ran once per frame');
+    assert.equal(app.submissions.length, 0, 'and nothing was sent as a message');
+    assert.equal(app.socket.frames.some((frame: any) => frame.type === 'error'), false, 'and no error was reported');
+  } finally { app.close(); }
+});
 
 test('daemon starts privately and remote-control alone shares with safe session resets', async () => {
   const { default: install } = await import(extension);

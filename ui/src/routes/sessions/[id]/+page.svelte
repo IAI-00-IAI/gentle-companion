@@ -178,6 +178,21 @@
   /** Message held while the agent is busy. One slot: see the commit message for why. */
   let queued = $state<{ text: string } | null>(null);
   const agentBusy = $derived(session?.status === 'active' && !steer);
+
+  /**
+   * Whether this console may stop the turn that is running.
+   *
+   * The command is `abort` and it already exists end to end: the daemon forwards browser commands
+   * as an opaque pipe (`forward_browser_command`) and the bridge answers `abort` with the session's
+   * own abort (`src/bridge.ts`). What was missing was the control, not the contract.
+   *
+   * Gated on `active` because that is the only state where stopping means something: on an idle
+   * session the same frame asks to abort a turn that does not exist, and the button becomes a
+   * decoration that sometimes fires. Gated on `readOnly` because `companion.send` refuses every
+   * command but the ask answers for a spectator, so offering it would promise what the transport
+   * drops.
+   */
+  const canStop = $derived(session?.status === 'active' && !readOnly);
   let mode = $state<'auto' | 'plan'>('auto');
   let menuEl = $state<HTMLDetailsElement | null>(null);
   let staged = $state(false);
@@ -588,12 +603,31 @@
         event.preventDefault(); chooseSlash(slashMatches[activeSlashIndex].name); return;
       }
     }
+    // Esc stops the turn, as it does in the terminal -- but only after the slash picker above has
+    // had its chance: closing a suggestion list must never abort the agent's work.
+    if (event.key === 'Escape' && !event.isComposing && canStop) {
+      event.preventDefault();
+      stopTurn();
+      return;
+    }
     // Desktop: Enter sends, Shift+Enter adds a line. Touch keyboards keep Enter as newline.
     const touch = matchMedia('(pointer: coarse)').matches;
     if (event.key === 'Enter' && !event.isComposing && ((!touch && !event.shiftKey) || event.metaKey || event.ctrlKey)) {
       event.preventDefault();
       submit();
     }
+  }
+
+  /**
+   * Stop the running turn, as Esc does in the terminal.
+   *
+   * The bridge calls the session's own abort, so this is the same stop the TUI performs and not a
+   * kill of the process: Pi finishes the turn it is in and reports it. Nothing is sent while the
+   * socket is down, and the control is disabled in that state instead of failing quietly.
+   */
+  function stopTurn() {
+    if (!canStop) return;
+    companion.send(id, { type: 'abort' });
   }
 
   function autosize() {
@@ -1082,6 +1116,19 @@ $effect(() => { $langStore; });
                   <span class="track" aria-hidden="true"></span>
                   Steer
                 </label>
+              {/if}
+              {#if canStop}
+                <!-- Beside the trio, because that is where the reader already looks to know what the
+                     next action means. Shown only while a turn runs, so it never becomes furniture
+                     and never offers a stop with nothing to stop. -->
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm stop-turn"
+                  disabled={companion.connection !== 'online'}
+                  title={t('session.detail.stop.hint')}
+                  aria-label={t('session.detail.stop.hint')}
+                  onclick={stopTurn}
+                ><Icon name="close" size={14} />{t('session.detail.stop')}</button>
               {/if}
               <div class="composer-actions"><button type="button" class="btn btn-ghost btn-icon attach" aria-label={t(uploading ? 'session.detail.uploading.aria' : 'session.detail.attach.aria')} title={t('session.detail.attach.aria')} disabled={uploading > 0 || uploadBlocked} onclick={() => fileInput?.click()}><Icon name="attach" size={20} /></button></div>
             </div>
