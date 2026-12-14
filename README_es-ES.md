@@ -49,7 +49,7 @@ Las capturas de pantalla usan sesiones de demostración, no datos de conversaci�
 
 ## Instalación
 
-    gentle-shell install npm:@rgaricano/gentle-companion
+    gentle-shell install npm:gentle-companion
 
 o directamente desde git:
 
@@ -57,7 +57,7 @@ o directamente desde git:
 
 Con Gentle Shell, instala el mismo paquete estándar:
 
-    gentle-shell install npm:@rgaricano/gentle-companion
+    gentle-shell install npm:gentle-companion
 
 Gentle Shell usa el comando de paquete nativo, por lo que se aplica la misma carga del manifiesto de `pi`, de la extensión y de las skills. Cuando se carga la extensión, comprueba el daemon local y lo inicia si es necesario, descargando la liberación (release) correspondiente verificada con sha256 en `~/.pi/agent/pi-companion/bin/<version>/`. El inicio del daemon **no** comparte tu sesión.
 
@@ -135,7 +135,7 @@ Después de una visita en línea, se cachéan el shell de la aplicación públic
 
 Para una instalación normal:
 
-    gentle-shell install npm:@rgaricano/gentle-companion
+    gentle-shell install npm:gentle-companion
 
 Inicia Gentle Shell normalmente; la disponibilidad del daemon es automática. Las sesiones permanecen privadas hasta que `/remote-control` habilita el compartir. Actualizar el paquete y recargar Gentle Shell actualiza el daemon a la liberación correspondiente; los procesos de Gentle Shell más antiguos no degradan un daemon más nuevo.
 
@@ -636,7 +636,7 @@ Necesita Playwright y `cwebp`. Establece `PLAYWRIGHT=/path/to/node_modules/playw
 
 Para probar el mismo comportamiento que una instalación publicada, detén cualquier daemon de desarrollo primero e instala el paquete normalmente:
 
-    gentle-shell install npm:@rgaricano/gentle-companion
+    gentle-shell install npm:gentle-companion
 
 Luego inicia Gentle Shell. El inicio de la extensión asegura que el daemon liberado esté disponible; usa `/remote-control` solo para las sesiones que quieras compartir.
 
@@ -650,7 +650,7 @@ Una etiqueta que coincide con vX.Y.Z dispara tanto los flujos de trabajo de CI c
 
 Antes de publicar, el flujo de trabajo requiere que X.Y.Z coincida tanto con package.json como con server/Cargo.toml. Luego ejecuta las comprobaciones de TypeScript y Rust, construye archivos nativos del daemon para Linux x86_64, macOS arm64, macOS x86_64 y Windows x86_64, genera sumas de verificación SHA-256 y crea una liberación de GitHub.
 
-Solo después de que exista la liberación de GitHub, la misma etiqueta publica @rgaricano/gentle-companion en npm con procedencia (provenance) a través de la publicación confiable de npm (GitHub OIDC). No se requiere un NPM_TOKEN de larga vida. El publicador confiable debe apuntar al propietario de GitHub IAI-00-IAI, repositorio gentle-companion, flujo de trabajo release.yml. Las instalaciones por git no requieren credencial de npm.
+Solo después de que exista la liberación de GitHub, la misma etiqueta publica gentle-companion en npm con procedencia (provenance) a través de la publicación confiable de npm (GitHub OIDC). No se requiere un NPM_TOKEN de larga vida. El publicador confiable debe apuntar al propietario de GitHub IAI-00-IAI, repositorio gentle-companion, flujo de trabajo release.yml. Las instalaciones por git no requieren credencial de npm.
 
 Al cargar la extensión, Companion descarga `gentle-companion-server-<os>-<arch>` para su propia versión de paquete (`releases/download/v<version>/`) si es necesario, verifica `SHA256SUMS` y la versión del binario, y lo cachea bajo `~/.pi/agent/pi-companion/bin/<version>/`. Las actualizaciones preparan el sustituto antes de detener con gracia el daemon más antiguo. Las instalaciones por git por delante de la liberación más reciente deben proporcionar una compilación local coincidente; las liberaciones faltantes nunca disparan una degradación o apagado.
 
