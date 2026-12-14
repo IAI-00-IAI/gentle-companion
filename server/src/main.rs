@@ -3898,6 +3898,12 @@ async fn api_federated_peer_prompt(
         Ok(reply_to) => reply_to.map(str::to_string),
         Err(reason) => return (axum::http::StatusCode::BAD_REQUEST, reason).into_response(),
     };
+    // **Refused here too, with the same alphabet**, so a console cannot pass along a return address the
+    // peer would refuse: the two doors must agree before the message leaves, not after it bounces.
+    let from_owned = match checked_from_session(prompt.from_session.as_deref()) {
+        Ok(from_session) => from_session.map(str::to_string),
+        Err(reason) => return (axum::http::StatusCode::BAD_REQUEST, reason).into_response(),
+    };
     let expected = peer.fingerprint.clone();
     let session_owned = session.to_string();
     let answer = tokio::task::spawn_blocking(move || {
@@ -3908,6 +3914,7 @@ async fn api_federated_peer_prompt(
             &session_owned,
             &prompt.text,
             reply_owned.as_deref(),
+            from_owned.as_deref(),
             FEDERATION_PROBE_TIMEOUT,
         )
     })

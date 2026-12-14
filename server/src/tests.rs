@@ -8447,3 +8447,56 @@ async fn a_sender_session_outside_the_alphabet_is_refused_not_rewritten() {
         );
     }
 }
+
+/// **A return address the console gives the proxy actually reaches the peer's prefix.**
+///
+/// The receiving daemon writes `from_session=` from the payload — **but there are two daemons in the
+/// path, and the one on the sending side is the console's.** It parses the body, then rebuilds the
+/// signed payload from named arguments; a field that is not among those arguments is dropped without a
+/// word, and the peer never knows it was sent. **That is the silent loss this cycle kept finding: a value
+/// that crosses needs a test that crosses.**
+///
+/// The assertion is on the **peer's** delivered text, not on the console's answer: the console answering
+/// `{"sent": true}` says the request left, not that the field arrived.
+#[tokio::test]
+async fn a_return_address_from_the_console_reaches_the_peers_prefix() {
+    let console = test_state();
+    let peer = test_state();
+    let session = "01a27259-55a5-73ee-9866-ad17b0df5aed";
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    peer.sessions.write().await.insert(
+        session.to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": session, "remoteEnabled": true }),
+            command_tx: Some(tx),
+        },
+    );
+    let peer_address = serve(federation_router(peer.clone())).await;
+    // The peer must accept the console as a caller, and the console must know where the peer is.
+    register_peer_at_level(&peer, &console, "write", Some("http://127.0.0.1:1"));
+    let fingerprint = register_peer_at_level(
+        &console,
+        &peer,
+        "write",
+        Some(&format!("http://{peer_address}")),
+    );
+
+    let path = format!("/api/federation/peers/{fingerprint}/sessions/{session}/prompt");
+    let request = request("POST", &path, Some(CONSOLE_ORIGIN), None)
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({ "text": "la respuesta", "fromSession": "origin-session-9" }).to_string(),
+        ))
+        .unwrap();
+    let (status, body) = call(&local_router(console.clone()), request).await;
+    assert_eq!(status, StatusCode::OK, "the proxy accepts the write: {body}");
+
+    // Read on the side that writes the prefix, which is the peer.
+    let delivered = rx.try_recv().expect("the command reached the peer's session");
+    let text = delivered["command"]["text"].as_str().expect("text");
+    assert!(
+        text.ends_with(&format!(" from_session=origin-session-9 session={session}] la respuesta")),
+        "the return address crossed both daemons and is not the destination: {text}"
+    );
+}
