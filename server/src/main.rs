@@ -2141,15 +2141,38 @@ async fn federation_session_prompt(
         // values, built in the same place**, so the two cannot disagree -- two independent
         // constructions of one fact is how a prefix starts lying.
         if let Some(payload) = entry.get_mut("payload").and_then(|p| p.as_object_mut()) {
-            payload.insert(
-                "origin".into(),
-                serde_json::json!({
-                    "kind": "federated",
-                    "peer": record.fingerprint,
-                    "label": record.meta.label,
-                    "session": name,
-                }),
-            );
+            let mut origin = serde_json::json!({
+                "kind": "federated",
+                "peer": record.fingerprint,
+                "label": record.meta.label,
+                "session": name,
+            });
+            // **The ask itself, structured, and the raw id rather than a boolean.**
+            //
+            // Until now the only place the correlation id lived was the prose of the prefix, so any consumer
+            // would have had to parse a sentence to find it — the thing a structured half of the same fact
+            // exists to prevent. **The id and not `has_ask`, because the consumer has to match this against
+            // the answer: a boolean here would be `has_endpoint` in the one place where the value is what is
+            // needed.**
+            //
+            // **Absent when the message answers nothing**, like the prefix field it mirrors: `null` would be a
+            // third state, invented here and read as data there. **The key is `(peer, ask)` for whoever
+            // counts** — two peers may both use `ask-1` — which is why `peer` sits beside it.
+            if let Some(ask) = reply_to {
+                origin["ask"] = serde_json::json!(ask);
+            }
+            // **And where to answer it.** Without this, a consumer holding `(peer, ask)` still cannot reply
+            // from the structured half -- it would have to parse the prefix for `from_session`, which is the
+            // arrangement this field exists to remove. **The two structured facts are the two the consumer
+            // needs for its two jobs**: `(peer, ask)` to count and match, `from_session` to send the answer
+            // back to the session it came from.
+            //
+            // Absent when the sender did not say, for the same reason as the prefix: the receiver does not
+            // invent a return address, and the absence is information.
+            if let Some(from_session) = from_session {
+                origin["from_session"] = serde_json::json!(from_session);
+            }
+            payload.insert("origin".into(), origin);
         }
         let mut log = state.activity.write().await;
         let message = log.record(&name, entry);
