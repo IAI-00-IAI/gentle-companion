@@ -41,6 +41,10 @@ const bridge = dataModule(transpile('../src/bridge.ts')
   .replace('from "./git-changes.js"', `from ${JSON.stringify(new URL('../src/git-changes.ts', import.meta.url).href)}`)
   .replace('from "./session-changes.js"', `from ${JSON.stringify(new URL('../src/session-changes.ts', import.meta.url).href)}`)
   .replace('from "./session-tasks.js"', `from ${JSON.stringify(new URL('../src/session-tasks.ts', import.meta.url).href)}`)
+  // **Every relative import has to be named here**, because this module is assembled as a `data:` URL and
+  // relative specifiers cannot resolve from one. A new import in `bridge.ts` that is not listed breaks
+  // whichever test happened to load it first -- silently, as eleven unrelated failures.
+  .replace('from "./federated-pending.js"', `from ${JSON.stringify(new URL('../src/federated-pending.ts', import.meta.url).href)}`)
   .replace('from "./title.js"', `from ${JSON.stringify(new URL('../src/title.ts', import.meta.url).href)}`));
 const extension = dataModule(transpile('../src/index.ts')
   .replace('from "typebox"', `from ${JSON.stringify(import.meta.resolve('typebox'))}`)

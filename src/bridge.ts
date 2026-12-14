@@ -9,6 +9,7 @@ import { BackgroundWorkTracker } from "./background-work.js";
 import { gitChangesError, readGitChanges } from "./git-changes.js";
 import { sessionChangedPaths } from "./session-changes.js";
 import { normalizeTasks, sessionTasks } from "./session-tasks.js";
+import { normalizeFederatedPending } from "./federated-pending.js";
 import { heuristicTitle, inferTitle, needsInference, promptKey, savedTitles, TITLE_ENTRY } from "./title.js";
 import type { AskAnswers, AskRequest, BridgeMessage, ServerMessage, SessionSnapshot, SessionTask, TempFile } from "./protocol.js";
 
@@ -165,6 +166,20 @@ export class CompanionBridge implements AskChannel {
     Object.assign(this.snapshot, patch);
     if (Object.keys(patch).length) this.send({ type: "session.update", session: patch });
     if (this.activated && this.snapshot.remoteEnabled && Date.now() - this.telemetryRequestedAt >= 30_000) this.requestTelemetry();
+  }
+
+  /**
+   * **Publish the questions the intercom extension reports as pending**, so the console can show them.
+   *
+   * Validated, never enriched: what arrives is what is sent. **An unusable report keeps the previous list**
+   * rather than clearing it — «I could not read this» and «there is nothing waiting» must not look alike,
+   * because the second one turns the badge off while a question is still open.
+   */
+  ingestFederatedPending(value: unknown) {
+    const items = normalizeFederatedPending(value);
+    if (!items) return;
+    this.snapshot.federatedAsks = items;
+    this.send({ type: "session.update", session: { federatedAsks: items } });
   }
 
   ingestTasks(value: unknown) {
