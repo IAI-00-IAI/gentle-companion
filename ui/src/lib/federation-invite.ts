@@ -12,6 +12,23 @@
 // 2. The daemon's refusals come from two different places and mean different things: the
 //    parser rejects the *document*, the registry rejects the *row*. The screen has to say which.
 
+/**
+ * Whether the receiver has to supply the address, given what the document carries (spec S31).
+ *
+ * The sender omits `endpoint` when it listens on loopback: it does not know the address the other
+ * side reaches it at, so it says nothing rather than guessing. That is honest and it leaves the
+ * peer with nowhere to ask — measuring then fails with «no endpoint recorded for this peer», three
+ * clicks later and phrased as a reproach.
+ *
+ * So the requirement is conditional, not general: a peer reachable only through a tunnel is a
+ * documented, legitimate state and must not be refused. What must not happen is accepting one
+ * silently when the invitation carried no address, because then nobody knows one exists.
+ */
+export function needsEndpoint(document: InviteDocument): boolean {
+  const endpoint = document.endpoint;
+  return typeof endpoint !== 'string' || endpoint.trim() === '';
+}
+
 /** The document `GET /api/federation/invite` returns, with the backend's exact names. */
 export interface InviteDocument {
   kind: string;

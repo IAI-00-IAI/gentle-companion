@@ -261,8 +261,23 @@ test('the write route is the console proxy, never a direct call to the peer', ()
 
 test('a refusal while sending keeps the same single 404 sentence', () => {
   // Same rule as the feed: four causes, one answer, and the screen names none of them.
+  //
+  // What this asserted before `713032e`, and why it changed: it also required that no 403 appear
+  // anywhere in this component, on the grounds that "the peer never sends one". That was true of
+  // the prompt route and is now false of the federated `interrupt` route, which answers 403 with
+  // the level it wants (`{"level":…,"required":…}`) because a level is not a secret to the peer --
+  // it knows what it granted. So the assertion is narrowed to what it was actually about: the
+  // SEND path never sees a 403. The interrupt path's 403 is asserted in federated-stop.test.ts.
+  const start = feed.indexOf('async function send(');
+  assert.ok(start > 0, 'the send body was located at all');
+  const after = feed.slice(start + 1);
+  const nextFn = after.indexOf('async function ');
+  const sendPath = nextFn === -1 ? after : after.slice(0, nextFn);
+  // The first version of this sliced at its own offset and measured an empty string: it passed
+  // against a 403 planted inside send(), which is the vacuous green this cycle kept finding.
+  assert.ok(sendPath.length > 200, `the send body is a real region (${sendPath.length} bytes)`);
   assert.match(feed, /status === 404 \? \{ kind: 'denied'/, '404 maps to the single refusal');
-  assert.doesNotMatch(feed, /status === 403/, 'there is no 403 to map: the peer never sends one');
+  assert.doesNotMatch(sendPath, /status === 403/, 'the send path has no 403 to map: the prompt route never sends one');
 });
 
 // --- parity with an own session's feed: jump and marks --------------------------------------

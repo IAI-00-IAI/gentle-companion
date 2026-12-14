@@ -49,15 +49,31 @@ Screenshots use demo sessions, not private conversation data, and are regenerate
 
 ## Install
 
-    gentle-shell install npm:@rgaricano/gentle-companion
+**Requirements:** Node **22.19+** — the same floor Gentle Shell 1.4.0 declares — and stable Rust only when
+you build from source; the npm package ships the daemon binary, so installing needs no toolchain.
 
-or straight from git:
+**Two packages, two versions, and neither is «the newer one».** Companion is **0.9.0**. The channel between
+agents is **Gentle Intercom, 0.20.0**, distributed from [its own
+repository](https://github.com/IAI-00-IAI/gentle-intercom) — **not from npm**, and its README carries the
+install line. Separate releases, separate lifecycles: upgrading Companion does not move the intercom, and the
+intercom does not require a particular Companion version beyond what its own README declares.
+
+**Licence:** [AGPL-3.0](LICENSE). If you serve a modified Companion over a network, the AGPL asks you to
+offer that modified source to the people using it. Running it unmodified, for yourself or your team, asks
+nothing of you.
+
+    gentle-shell install npm:gentle-companion
+
+**That name is not on the npm registry yet.** The release exists and is tagged, but publishing it is blocked
+on the registry side, so **until it resolves the `npm:` line above installs nothing** — and it will start
+working the day the package is published, without a new instruction. **Meanwhile the line below installs the
+same 0.9.0 from the repository**, which is where the tag lives:
 
     gentle-shell install git:github.com/IAI-00-IAI/gentle-companion
 
 With Gentle Shell, install the same standard package:
 
-    gentle-shell install npm:@rgaricano/gentle-companion
+    gentle-shell install npm:gentle-companion
 
 Gentle Shell uses the native package command, so the same `pi` manifest, extension and skill loading apply. When the extension loads, it checks the local daemon and starts it if needed, downloading the matching sha256-verified release into `~/.pi/agent/pi-companion/bin/<version>/`. Daemon startup does **not** share your session.
 
@@ -135,7 +151,7 @@ After an online visit, the public app shell and visited immutable assets are cac
 
 For a normal install:
 
-    gentle-shell install npm:@rgaricano/gentle-companion
+    gentle-shell install npm:gentle-companion
 
 Start Gentle Shell normally; daemon availability is automatic. Sessions stay private until `/remote-control` enables sharing. Updating the package and reloading Gentle Shell upgrades the daemon to the matching release; older Gentle Shell processes do not downgrade a newer daemon.
 
@@ -301,6 +317,27 @@ closing a channel is not the same as losing what was read.
 is tested end to end between two daemons in one process. **The pushed feed has not been exercised
 between two separate machines writing to each other** — that is the remaining proof, and it is written
 here rather than implied by a green test.
+
+### What a message carries, and how an answer finds its way back
+
+A federated prompt arrives with two identifiers the **receiving** daemon writes into the text, from the
+payload it has just verified: `ask=<id>` when the message answers a question, and `from_session=<id>` — the
+sender's own session — so a reply has somewhere to go that is not the session it just arrived in. **Both are
+absent when there is nothing to say**: a message that answers nothing, or a sender that does not know which
+session it is writing from, carries no field rather than an empty one. **The receiver never invents a return
+address**; it says the message carries none, and an answer that has no address is refused instead of sent
+somewhere plausible.
+
+### The channel between agents is a separate package
+
+Companion federates sessions on its own: two daemons pair, and a shared session is visible and operable with
+no other package installed. The **agent-to-agent channel** — the one that lets an agent on one machine ask a
+question and have the answer come back matched to it — is [Gentle Intercom](https://github.com/IAI-00-IAI/gentle-intercom). **Without it, federation still works**;
+with it, an answer can find the question it belongs to.
+
+**Measured, and stated as measured:** both the transport and the correlation are proven between two real
+machines. The answer crosses with the `ask` it replies to and the session it came from, and the two ids
+differ — `ask=orq-e2e-1` left one machine and came back with the same value attached to the answer.
 
 **To set it up, follow [Federating two Companion daemons](docs/federating-nodes.md)** — the steps that
 were actually executed, each command with the output to expect, and the four traps that each cost a
@@ -637,7 +674,7 @@ It needs Playwright and `cwebp`. Set `PLAYWRIGHT=/path/to/node_modules/playwrigh
 
 To test the same behavior as a published install, stop any development daemon first and install the package normally:
 
-    gentle-shell install npm:@rgaricano/gentle-companion
+    gentle-shell install npm:gentle-companion
 
 Then start Gentle Shell. Extension startup ensures the released daemon is available; use `/remote-control` only for sessions you want to share.
 
@@ -651,7 +688,7 @@ A tag matching vX.Y.Z triggers both the CI and release workflows.
 
 Before publishing, the workflow requires X.Y.Z to match both package.json and server/Cargo.toml. It then runs TypeScript and Rust checks, builds native daemon archives for Linux x86_64, macOS arm64, macOS x86_64, and Windows x86_64, generates SHA-256 checksums, and creates a GitHub Release.
 
-Only after the GitHub Release exists, the same tag publishes @rgaricano/gentle-companion to npm with provenance through npm Trusted Publishing (GitHub OIDC). No long-lived NPM_TOKEN is required. The trusted publisher should point to GitHub owner IAI-00-IAI, repository gentle-companion, workflow release.yml. Git installs need no npm credential.
+Only after the GitHub Release exists, the same tag publishes gentle-companion to npm with provenance through npm Trusted Publishing (GitHub OIDC). No long-lived NPM_TOKEN is required. The trusted publisher should point to GitHub owner IAI-00-IAI, repository gentle-companion, workflow release.yml. Git installs need no npm credential.
 
 On extension load, Companion downloads `gentle-companion-server-<os>-<arch>` for its own package version (`releases/download/v<version>/`) if needed, verifies `SHA256SUMS` and the binary version, and caches it under `~/.pi/agent/pi-companion/bin/<version>/`. Upgrades prepare the replacement before gracefully stopping the older daemon. Git installs ahead of the newest release must provide a matching local build; missing releases never trigger a downgrade or shutdown.
 

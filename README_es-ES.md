@@ -49,15 +49,30 @@ Las capturas de pantalla usan sesiones de demostración, no datos de conversaci�
 
 ## Instalación
 
-    gentle-shell install npm:@rgaricano/gentle-companion
+**Requisitos:** Node **22.19+** — el mismo mínimo que declara Gentle Shell 1.4.0 — y Rust estable sólo si
+compilas desde el código; el paquete npm trae el binario del daemon, así que instalar no necesita toolchain.
 
-o directamente desde git:
+**Dos paquetes, dos versiones, y ninguna es «la más nueva».** Companion va por la **0.9.0**. El canal entre
+agentes es **Gentle Intercom, 0.20.0**, distribuido desde [su propio
+repositorio](https://github.com/IAI-00-IAI/gentle-intercom) — **no desde npm**, y su README lleva la línea de
+instalación. Son releases separadas con vidas separadas: actualizar Companion no mueve el intercom, y el
+intercom no exige una versión concreta de Companion más allá de lo que declare su propio README.
+
+**Licencia:** [AGPL-3.0](LICENSE). Si sirves un Companion modificado por red, la AGPL te pide ofrecer ese
+código modificado a quien lo usa. Ejecutarlo sin modificar, para ti o para tu equipo, no te pide nada.
+
+    gentle-shell install npm:gentle-companion
+
+**Ese nombre todavía no está en el registro de npm.** La release existe y está etiquetada, pero publicarla está
+bloqueado del lado del registro, así que **mientras eso siga así, la línea `npm:` de arriba no instala nada** —
+y empezará a funcionar el día que el paquete se publique, sin cambiar la instrucción. **Mientras tanto, la
+línea de abajo instala el mismo 0.9.0 desde el repositorio**, que es donde está la etiqueta:
 
     gentle-shell install git:github.com/IAI-00-IAI/gentle-companion
 
 Con Gentle Shell, instala el mismo paquete estándar:
 
-    gentle-shell install npm:@rgaricano/gentle-companion
+    gentle-shell install npm:gentle-companion
 
 Gentle Shell usa el comando de paquete nativo, por lo que se aplica la misma carga del manifiesto de `pi`, de la extensión y de las skills. Cuando se carga la extensión, comprueba el daemon local y lo inicia si es necesario, descargando la liberación (release) correspondiente verificada con sha256 en `~/.pi/agent/pi-companion/bin/<version>/`. El inicio del daemon **no** comparte tu sesión.
 
@@ -135,7 +150,7 @@ Después de una visita en línea, se cachéan el shell de la aplicación públic
 
 Para una instalación normal:
 
-    gentle-shell install npm:@rgaricano/gentle-companion
+    gentle-shell install npm:gentle-companion
 
 Inicia Gentle Shell normalmente; la disponibilidad del daemon es automática. Las sesiones permanecen privadas hasta que `/remote-control` habilita el compartir. Actualizar el paquete y recargar Gentle Shell actualiza el daemon a la liberación correspondiente; los procesos de Gentle Shell más antiguos no degradan un daemon más nuevo.
 
@@ -301,6 +316,29 @@ texto en pantalla se queda, porque cerrar un canal no es perder lo leído.
 está probado de punta a punta entre dos daemons en un proceso. **El feed empujado no se ha ejercitado
 entre dos máquinas distintas escribiéndose** — esa es la prueba que falta, y está aquí escrita en vez de
 insinuada por un test verde.
+
+### Qué lleva un mensaje, y cómo encuentra la vuelta una respuesta
+
+Un prompt federado llega con dos identificadores que escribe el daemon que **recibe**, copiados del payload
+que acaba de verificar: `ask=<id>` cuando el mensaje contesta a una pregunta, y `from_session=<id>` — la
+sesión del que escribe — para que una respuesta tenga a dónde volver que no sea la sesión en la que acaba de
+llegar. **Los dos faltan cuando no hay nada que decir**: un mensaje que no contesta a nada, o un emisor que
+no sabe desde qué sesión escribe, no lleva campo en vez de llevar uno vacío. **El receptor no inventa una
+dirección de vuelta**: dice que el mensaje no trae ninguna, y una respuesta sin dirección se niega en vez de
+enviarse a un sitio plausible.
+
+### El canal entre agentes es otro paquete
+
+Companion federa sesiones por sí solo: dos daemons se emparejan, y una sesión compartida se ve y se opera sin
+instalar nada más. El **canal entre agentes** — el que permite que un agente de una máquina pregunte y que la
+respuesta vuelva casada con su pregunta — es [Gentle Intercom](https://github.com/IAI-00-IAI/gentle-intercom).
+**Sin él, la federación sigue funcionando**; con él, una respuesta puede encontrar la pregunta a la que
+pertenece.
+
+**Medido, y dicho como medido:** el transporte está probado — un peer escribe en una sesión compartida y el
+daemon de la otra máquina lo inyecta. **Medido, y dicho como medido:** el transporte y la correlación están probados entre dos máquinas reales.
+La respuesta cruza con el `ask=` al que contesta y con la sesión de la que viene, y los dos identificadores
+son distintos — `ask=orq-e2e-1` salió de una máquina y volvió con el mismo valor pegado a la respuesta.
 
 **Para montarlo, sigue [Federar dos daemons de Companion](docs/federating-nodes_es-ES.md)** — los pasos
 que se ejecutaron de verdad, cada comando con la salida que hay que esperar, y las cuatro trampas que
@@ -636,7 +674,7 @@ Necesita Playwright y `cwebp`. Establece `PLAYWRIGHT=/path/to/node_modules/playw
 
 Para probar el mismo comportamiento que una instalación publicada, detén cualquier daemon de desarrollo primero e instala el paquete normalmente:
 
-    gentle-shell install npm:@rgaricano/gentle-companion
+    gentle-shell install npm:gentle-companion
 
 Luego inicia Gentle Shell. El inicio de la extensión asegura que el daemon liberado esté disponible; usa `/remote-control` solo para las sesiones que quieras compartir.
 
@@ -650,7 +688,7 @@ Una etiqueta que coincide con vX.Y.Z dispara tanto los flujos de trabajo de CI c
 
 Antes de publicar, el flujo de trabajo requiere que X.Y.Z coincida tanto con package.json como con server/Cargo.toml. Luego ejecuta las comprobaciones de TypeScript y Rust, construye archivos nativos del daemon para Linux x86_64, macOS arm64, macOS x86_64 y Windows x86_64, genera sumas de verificación SHA-256 y crea una liberación de GitHub.
 
-Solo después de que exista la liberación de GitHub, la misma etiqueta publica @rgaricano/gentle-companion en npm con procedencia (provenance) a través de la publicación confiable de npm (GitHub OIDC). No se requiere un NPM_TOKEN de larga vida. El publicador confiable debe apuntar al propietario de GitHub IAI-00-IAI, repositorio gentle-companion, flujo de trabajo release.yml. Las instalaciones por git no requieren credencial de npm.
+Solo después de que exista la liberación de GitHub, la misma etiqueta publica gentle-companion en npm con procedencia (provenance) a través de la publicación confiable de npm (GitHub OIDC). No se requiere un NPM_TOKEN de larga vida. El publicador confiable debe apuntar al propietario de GitHub IAI-00-IAI, repositorio gentle-companion, flujo de trabajo release.yml. Las instalaciones por git no requieren credencial de npm.
 
 Al cargar la extensión, Companion descarga `gentle-companion-server-<os>-<arch>` para su propia versión de paquete (`releases/download/v<version>/`) si es necesario, verifica `SHA256SUMS` y la versión del binario, y lo cachea bajo `~/.pi/agent/pi-companion/bin/<version>/`. Las actualizaciones preparan el sustituto antes de detener con gracia el daemon más antiguo. Las instalaciones por git por delante de la liberación más reciente deben proporcionar una compilación local coincidente; las liberaciones faltantes nunca disparan una degradación o apagado.
 

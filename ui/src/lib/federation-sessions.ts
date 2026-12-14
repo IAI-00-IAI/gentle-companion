@@ -72,6 +72,15 @@ export interface PeerSession {
   id: string;
   level: string;
   /**
+   * What the owner asked for, when the peer's own level caps it lower -- `undefined` otherwise.
+   *
+   * The effective `level` is the intersection, so it is always right and sometimes useless: a peer
+   * held at `read` with a session granted `write` shows `read`, which is correct and explains
+   * nothing. The daemon emits this field **only when it differs** from `level`, so an absent value
+   * means "the grant was applied", and the row must not change at all.
+   */
+  granted?: string;
+  /**
    * How many questions are waiting for an answer on that session, or `undefined` when the peer did
    * not say.
    *
@@ -185,7 +194,16 @@ export function readSessions(value: unknown): PeerSession[] {
       // Read by presence, never by truthiness: `0` is a fact and an absent field is not.
       const pending = record.pendingAsks;
       const pendingAsks = typeof pending === 'number' && Number.isFinite(pending) && pending >= 0 ? pending : undefined;
-      return pendingAsks === undefined ? { id, level } : { id, level, pendingAsks };
+      // Present-and-different only: the daemon omits it when the grant applied, and a row that
+      // read it by truthiness would explain a limit that never happened.
+      const asked = record.granted;
+      const granted = typeof asked === 'string' && asked !== '' && asked !== level ? asked : undefined;
+      // Built field by field so every branch returns the same type: three shapes inferred from
+      // three ternaries defeat the predicate that filters the nulls.
+      const session: PeerSession = { id, level };
+      if (pendingAsks !== undefined) session.pendingAsks = pendingAsks;
+      if (granted !== undefined) session.granted = granted;
+      return session;
     })
     .filter((entry): entry is PeerSession => entry !== null);
 }

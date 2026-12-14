@@ -18,6 +18,7 @@
   import {
     inviteExpiry,
     parseInviteText,
+    needsEndpoint,
     readInviteValue,
     isUnavailable,
     refusalFamily,
@@ -83,6 +84,36 @@
   let localRefusal = $state<string>('');
   /** The label this side chooses for the peer, which is not necessarily the sender's (S3). */
   let acceptLabel = $state('');
+  /**
+   * The address this side reaches the sender at, which the sender cannot know (spec S31).
+   *
+   * An invitation carries the endpoint the sender believes it has, and on two machines of the
+   * same host that value names somewhere the receiver cannot reach. Empty means "use the one in
+   * the document", so leaving it alone registers exactly what arrived.
+   */
+  let acceptEndpoint = $state('');
+
+  /**
+   * Why this console refuses to send an empty address, when the invitation carried none (S31).
+   *
+   * Kept apart from `localRefusal` so it can be marked on the field it is about: a sentence three
+   * clicks later, in the daemon's voice, is what made this defect invisible.
+   */
+  let endpointRefusal = $state('');
+
+  /**
+   * The pasted text, parsed as you type, so the requirement can follow the document.
+   *
+   * Parsing here rather than only on submit is what makes (c) possible: the client can see whether
+   * the invitation carries an address, so it knows when to ask and when to stay quiet.
+   */
+  const pasted = $derived(invitationText.trim() === '' ? null : parseInviteText(invitationText));
+  /** The address the document carries, or `null` when it carries none. */
+  const carriedEndpoint = $derived(
+    pasted?.ok === true && typeof pasted.invite.endpoint === 'string' ? pasted.invite.endpoint.trim() : ''
+  );
+  /** Whether this invitation leaves the receiver as the only source of an address. */
+  const endpointRequired = $derived(pasted?.ok === true && needsEndpoint(pasted.invite));
 
   /** Derived, so the countdown and the badge cannot disagree with each other. */
   const expiry = $derived(issued === null ? null : inviteExpiry(issued, now));
@@ -149,13 +180,27 @@
       localRefusal = t(`federation.invite.reject.${parsed.reason}`, { detail: parsed.detail });
       return;
     }
+    const endpoint = acceptEndpoint.trim();
+    // Asked here because only the receiver knows the address, and asked now because the daemon's
+    // alternative is a peer with nowhere to ask -- a state it can only describe afterwards.
+    endpointRefusal = '';
+    if (needsEndpoint(parsed.invite) && endpoint === '') {
+      endpointRefusal = t('federation.invite.endpoint.missing');
+      return;
+    }
     accepting = true;
     try {
       const label = acceptLabel.trim();
+      // Built field by field rather than spread, because an empty string is not a value here:
+      // sending `endpoint: ""` would tell the daemon to register an empty address, while
+      // omitting it says "use the document's", and only the second is what an empty box means.
+      const payload: Record<string, unknown> = { invitation: parsed.invite };
+      if (label !== '') payload.label = label;
+      if (endpoint !== '') payload.endpoint = endpoint;
       const peer = await companion.request<Peer>('/api/federation/invite', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(label === '' ? { invitation: parsed.invite } : { invitation: parsed.invite, label })
+        body: JSON.stringify(payload)
       });
       onaccepted?.(peer);
       close();
@@ -211,6 +256,8 @@
     if (open === true) return;
     invitationText = '';
     acceptLabel = '';
+    acceptEndpoint = '';
+    endpointRefusal = '';
     refusal = null;
     localRefusal = '';
     copied = false;
@@ -386,6 +433,42 @@
         <span class="hint">{t('federation.invite.label.hint')}</span>
       </label>
 
+      <label class="field" for="federation-invite-endpoint">
+        <span>
+          {t('federation.invite.endpoint.label')}
+          {#if endpointRequired}<span class="required" aria-hidden="true">*</span>{/if}
+        </span>
+        <!-- The receiver knows an address the sender cannot: on two machines of one host the
+             document's endpoint names a place this side never reaches, and registering it
+             leaves the peer unreachable with no message saying why (spec S31). -->
+        <input
+          id="federation-invite-endpoint"
+          type="text"
+          class="mono"
+          bind:value={acceptEndpoint}
+          class:invalid={endpointRefusal !== ''}
+          placeholder={t('federation.invite.endpoint.placeholder')}
+          aria-required={endpointRequired}
+          aria-describedby="federation-invite-endpoint-hint"
+          oninput={() => (endpointRefusal = '')}
+        />
+        <!-- Three states, and the middle one is what the screen used to lose: the document
+             carries an address and this box may be left alone; it carries none and the box is the
+             only source; or the text is not yet an invitation and there is nothing to say. -->
+        <span class="hint" id="federation-invite-endpoint-hint">
+          {#if endpointRequired}
+            {t('federation.invite.endpoint.missing')}
+          {:else if carriedEndpoint !== ''}
+            {t('federation.invite.endpoint.carried', { endpoint: carriedEndpoint })}
+          {:else}
+            {t('federation.invite.endpoint.hint')}
+          {/if}
+        </span>
+        {#if endpointRefusal !== ''}
+          <span class="field-refusal" role="alert">{endpointRefusal}</span>
+        {/if}
+      </label>
+
       <div class="row">
         <button type="submit" class="btn btn-primary" disabled={accepting}>
           {accepting ? t('federation.invite.accept.pending') : t('federation.invite.accept.action')}
@@ -448,6 +531,18 @@
      descendant selector matched nothing: the border was written and never applied, and only the
      `role="alert"` was telling the reader anything. `svelte-check` reported it as an unused
      selector, which is the only reason it was found. */
+  /* The mark and the reason share the border's colour, so they read as one thing and the reader
+     does not have to connect a red box with a sentence in another colour. */
+  .required {
+    color: var(--danger);
+  }
+
+  .field-refusal {
+    display: block;
+    color: var(--danger);
+    font-size: 0.85em;
+  }
+
   .field textarea.invalid {
     border-color: var(--danger-ink, #b3261e);
   }

@@ -507,6 +507,82 @@ pub fn sessions_activity(
 ///
 /// **The body is `{ "text": ... }` and nothing else.** The destination is the path, so no field can
 /// name another session, and there is nowhere for a traversal spelling to arrive.
+/// **Ask the peer to stop the turn running in one of its sessions.**
+///
+/// Same signing and same wire shape as [`sessions_prompt`], with an empty body: the destination is the
+/// path, and there is nothing else to say. **The answer is `delivered`, not `interrupted`** — the peer
+/// hands the command to its session channel and does not wait to hear that the turn stopped, so a
+/// `200` here means «it arrived», and calling it «stopped» would be the same lie a captive portal tells.
+pub fn sessions_interrupt(
+    endpoint: &str,
+    identity: &Identity,
+    expected_fingerprint: &str,
+    session: &str,
+    timeout: std::time::Duration,
+) -> Result<(), CallFailure> {
+    let authority = authority(endpoint)?;
+    let path = format!("/federation/sessions/{session}/interrupt");
+    let body = "{}";
+
+    let request = federation_auth::SignedRequest {
+        method: "POST".into(),
+        path: path.clone(),
+        body_sha256: federation_auth::sha256_hex(body.as_bytes()),
+        fingerprint: identity.fingerprint(),
+        time: federation_auth::now_secs(),
+        nonce: fresh_nonce(),
+        signature: Vec::new(),
+    };
+    let mut request = request;
+    request.signature = identity.sign(request.canonical().as_bytes());
+
+    let mut stream = connect(&authority, timeout)?;
+    let wire = format!(
+        "POST {path} HTTP/1.1\r\n\
+         Host: {authority}\r\n\
+         {key}: {fingerprint}\r\n\
+         {time}: {at}\r\n\
+         {nonce}: {nonce_value}\r\n\
+         {signature_header}: {signature}\r\n\
+         content-type: application/json\r\n\
+         content-length: {length}\r\n\
+         Connection: close\r\n\
+         \r\n\
+         {body}",
+        key = federation_auth::HEADER_KEY,
+        fingerprint = request.fingerprint,
+        time = federation_auth::HEADER_TIME,
+        at = request.time,
+        nonce = federation_auth::HEADER_NONCE,
+        nonce_value = request.nonce,
+        signature_header = federation_auth::HEADER_SIGNATURE,
+        signature = federation_auth::hex_encode(&request.signature),
+        length = body.len(),
+    );
+    stream.write_all(wire.as_bytes()).map_err(|_| CallFailure::NoAnswer)?;
+
+    let (status, body) = read_response(&mut stream, timeout)?;
+    if status != 200 {
+        // Including 404, for the same reason as the prompt: four conditions, one status, no oracle.
+        return Err(CallFailure::Refused(status));
+    }
+    let text = String::from_utf8(body).map_err(|_| CallFailure::Malformed("body is not utf-8".into()))?;
+    let parsed: serde_json::Value =
+        serde_json::from_str(&text).map_err(|error| CallFailure::Malformed(error.to_string()))?;
+    let answered_by = parsed["fingerprint"]
+        .as_str()
+        .ok_or_else(|| CallFailure::Malformed("no fingerprint in the answer".into()))?;
+    if answered_by != expected_fingerprint {
+        return Err(CallFailure::Malformed(format!(
+            "answered as {answered_by}, expected {expected_fingerprint}"
+        )));
+    }
+    if parsed["delivered"].as_bool() != Some(true) {
+        return Err(CallFailure::Malformed("the peer did not confirm delivery".into()));
+    }
+    Ok(())
+}
+
 pub fn sessions_prompt(
     endpoint: &str,
     identity: &Identity,
@@ -514,6 +590,7 @@ pub fn sessions_prompt(
     session: &str,
     text: &str,
     reply_to: Option<&str>,
+    from_session: Option<&str>,
     timeout: Duration,
 ) -> Result<(), CallFailure> {
     let authority = authority(endpoint)?;
@@ -523,6 +600,13 @@ pub fn sessions_prompt(
     let mut payload = serde_json::json!({ "text": text });
     if let Some(reply_to) = reply_to {
         payload["replyTo"] = serde_json::json!(reply_to);
+    }
+    // **The return address, or nothing.** Rebuilding the payload from named arguments means every field
+    // has to be named here or it is dropped in silence -- which is exactly what happened to this one:
+    // the console sent it, the receiver knew how to write it, and the daemon in between rebuilt the
+    // body without it. Absent stays absent: it is not the receiver's place to invent one.
+    if let Some(from_session) = from_session {
+        payload["fromSession"] = serde_json::json!(from_session);
     }
     let body = payload.to_string();
     let mut request = SignedRequest {

@@ -12,6 +12,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
   grantSummaryKey,
   grantsBody,
@@ -308,4 +309,61 @@ test('a nonsensical count is treated as not said, not as a number', () => {
     const row = readFederatedPeer({ fingerprint, fetch: 'answered', narrowed: false, sessions: [{ id: 's-1', level: 'read', pendingAsks: bad }] });
     assert.equal(row?.sessions?.[0].pendingAsks, undefined, `pendingAsks: ${JSON.stringify(bad)} is not a count`);
   }
+});
+
+// --- S32: the grant a peer's level caps ------------------------------------------------
+//
+// The effective level is the intersection and is always right, so a session asked for `write`
+// under a peer held at `read` showed `read` with nothing saying why. Correct and mute is the
+// defect: it reads like a grant that was never made.
+
+test('a grant the peer capped is kept beside the level that applies', () => {
+  const row = readFederatedPeer({
+    fingerprint,
+    fetch: 'answered',
+    narrowed: false,
+    sessions: [{ id: 's-1', level: 'read', granted: 'write' }]
+  });
+  assert.equal(row?.sessions?.[0].level, 'read');
+  assert.equal(row?.sessions?.[0].granted, 'write');
+});
+
+test('a grant that was applied leaves no field, so the row says nothing extra', () => {
+  const row = readFederatedPeer({ fingerprint, fetch: 'answered', narrowed: false, sessions: [{ id: 's-1', level: 'write' }] });
+  assert.equal(row?.sessions?.[0].granted, undefined);
+});
+
+test('a granted value equal to the level is dropped, because it explains nothing', () => {
+  // The daemon only emits the field when it differs, and this reader does not trust that as the
+  // only guard: a backend that started always sending it would otherwise label every row.
+  const row = readFederatedPeer({
+    fingerprint,
+    fetch: 'answered',
+    narrowed: false,
+    sessions: [{ id: 's-1', level: 'read', granted: 'read' }]
+  });
+  assert.equal(row?.sessions?.[0].granted, undefined);
+});
+
+test('a granted value that is not a level is ignored rather than shown', () => {
+  for (const bad of ['', 42, null, {}, true]) {
+    const row = readFederatedPeer({
+      fingerprint,
+      fetch: 'answered',
+      narrowed: false,
+      sessions: [{ id: 's-1', level: 'read', granted: bad }]
+    });
+    assert.equal(row?.sessions?.[0].granted, undefined, `granted: ${JSON.stringify(bad)} is not a level`);
+  }
+});
+
+test('the granted field survives to the row that renders it', () => {
+  // Reading it here is not enough: the row component takes it as a prop and the sessions page has
+  // to pass it. A prop nothing fills is how the federated channel shipped disconnected.
+  const component = readFileSync(new URL('../src/lib/FederatedSessionRow.svelte', import.meta.url), 'utf8');
+  assert.match(component, /granted\?: string/, 'the row accepts it');
+  assert.match(component, /\{#if granted !== undefined\}/, 'and renders it only when present');
+  const page = readFileSync(new URL('../src/routes/sessions/+page.svelte', import.meta.url), 'utf8');
+  assert.match(page, /granted: session\.granted/, 'the page carries it out of the aggregate');
+  assert.match(page, /granted=\{entry\.granted\}/, 'and passes it to the row');
 });

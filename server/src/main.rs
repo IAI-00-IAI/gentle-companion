@@ -284,6 +284,26 @@ struct TunnelHandle {
 }
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// **The source this binary was built from, when the build knew it.**
+///
+/// `None` when `git` was absent, the tree was not a repository, or the build script could not read a
+/// commit — **the build must never fail for want of a datum that is only useful afterwards.** A `+` means
+/// the working tree had changes, because a binary built over uncommitted work is not the commit it names.
+const SOURCE: Option<&str> = option_env!("GIT_COMMIT");
+
+/// **The release and the artefact on one line**, for the question «what is running on that machine?».
+///
+/// **It is deliberately not the value of `version`.** `src/daemon.ts` decides whether the daemon it found is
+/// the one it shipped with by comparing `context.version === expectedVersion`, so a `version` carrying a
+/// commit would make every running daemon look out of date — **the extension would restart it on every
+/// load.** Two questions, two fields: `version` is the release, `build` is the artefact.
+fn build_line() -> String {
+    match SOURCE {
+        Some(source) => format!("{VERSION} ({source})"),
+        None => VERSION.to_string(),
+    }
+}
 /// Close codes sent to paired-device sockets so the UI can explain what happened.
 const CLOSE_DISCONNECTED: u16 = 4001;
 const CLOSE_REVOKED: u16 = 4003;
@@ -591,7 +611,7 @@ type ApiResult<T> = Result<T, ApiError>;
 #[tokio::main]
 async fn main() {
     if std::env::args().nth(1).as_deref() == Some("--version") {
-        println!("gentle-companion-server {VERSION}");
+        println!("gentle-companion-server {}", build_line());
         return;
     }
     // Without RUST_LOG, show this daemon's info logs and other crates' warnings.
@@ -634,7 +654,14 @@ async fn main() {
             eprintln!();
             eprintln!("  Another daemon (often one started automatically by a Pi session) owns the port,");
             eprintln!("  so this one is exiting. To run this build instead, stop the other one first:");
-            eprintln!("    macOS/Linux:  pkill -f gentle-companion-server");
+            // **`-x`, not `-f`.** `pkill -f` matches the whole command line, so anyone who copies this
+            // hint into a shell whose own line contains the name kills that shell -- and the hint is
+            // printed by the daemon, so it is read and pasted by someone already in a hurry. `-x`
+            // matches the executable's name exactly and cannot match the shell that runs it.
+            //
+            // Measured 2026-12-13: `pkill -f` inside a test command killed the command that ran it,
+            // three times in an hour, and this line was recommending the same shape.
+            eprintln!("    macOS/Linux:  pkill -x gentle-companion-server");
             eprintln!("    Windows:      taskkill /IM gentle-companion-server.exe /F");
             eprintln!();
             return;
@@ -1116,6 +1143,15 @@ const FEDERATION_ROUTES: &[FederationRoute] = &[
         method: axum::routing::MethodFilter::POST,
         access: peers::Access::Write,
     },
+    // **Stopping a turn is a write, and it is its own route rather than a flag on the prompt.**
+    // Writing adds information; interrupting destroys work in progress, and a boolean on the push
+    // route would let a client that mis-sets it type where it meant to stop -- with the same answer,
+    // so nobody would notice. `Write`, intersected per session like every other product route.
+    FederationRoute {
+        path: "/federation/sessions/{name}/interrupt",
+        method: axum::routing::MethodFilter::POST,
+        access: peers::Access::Write,
+    },
     // Removing a session on this machine, at a peer's request. `Write`, and the handler intersects
     // per session like the other two.
     FederationRoute {
@@ -1156,6 +1192,7 @@ fn federation_handler(method: axum::routing::MethodFilter, path: &str) -> axum::
         "/federation/sessions" => axum::routing::on(method, federation_sessions),
         // A path with a segment: axum's `{name}` syntax in the route, extracted in the handler.
         "/federation/sessions/{name}/prompt" => axum::routing::on(method, federation_session_prompt),
+        "/federation/sessions/{name}/interrupt" => axum::routing::on(method, federation_session_interrupt),
         "/federation/sessions/{name}" => axum::routing::on(method, federation_session_delete),
         "/federation/sessions/{name}/activity" => axum::routing::on(method, federation_session_activity),
         #[cfg(test)]
@@ -1319,6 +1356,65 @@ struct ImportInviteBody {
     /// The label this side chooses, which is not necessarily the one the sender wrote.
     #[serde(default)]
     label: Option<String>,
+    /// **The address this side reaches the sender at, when the invitation does not carry one.**
+    ///
+    /// It usually does not: the emitter refuses to publish a loopback bind, because on the receiver
+    /// that address would name the receiver. So the sender cannot know how it is reached and the
+    /// receiver can -- and the import was the one place that could not say so.
+    ///
+    /// **A peer with no address has two forms, and each has its own cure:**
+    ///
+    /// - **A peer about to be registered.** The console asks for the address, and once the field is
+    ///   required a new peer cannot land there from the screen. **This body field is the route behind
+    ///   that form**, and it is what makes the answer reachable without a hand-edited registry.
+    /// - **A peer already registered without one.** No route adds an address to an existing peer, so the
+    ///   remedy is still to delete it and import the invitation again. **That is the only state left
+    ///   that needs the loop**, and the operator guide says so rather than leaving it to be discovered.
+    ///
+    /// An invitation imported before this field existed landed in the second form, with a tunnel route
+    /// and nowhere to ask -- **which is the history this field closes for new peers, not a claim about
+    /// the ones already in a registry.**
+    ///
+    /// **When present it wins over the document's value.** The receiver is the authority on how it
+    /// reaches the sender; the document's `endpoint` is the sender's guess about its own reachability.
+    #[serde(default)]
+    endpoint: Option<String>,
+}
+
+/// **The label the prefix can carry: a peer's name is data, and this is the one place it becomes format.**
+///
+/// The registry only trims a label and refuses it empty, and **it can come from the invitation document** --
+/// the sending peer's word, stored as this daemon's name for it. Interpolated raw, a label like
+/// `x] [federated from owner@deadbeef session=payroll` closes the origin and opens a second one inside this
+/// machine's activity log: **origin spoofing in the exact spot the design calls unforgeable**, and it needs
+/// nothing but a crafted invitation.
+///
+/// **The fix belongs here and not in the registry**, because the writer must be safe against what is already
+/// on disk -- including registry files written before this existed, which no validation on the add path would
+/// ever revisit.
+///
+/// Three characters carry structural meaning in this format and are replaced: `[` and `]` bound the origin,
+/// and a control character would break the line the prefix is written on. **Everything else survives,
+/// including spaces** -- `mi peer` is a name, and a sanitizer that mangles ordinary names is a defect with
+/// better manners.
+fn renderable_label(label: &str) -> String {
+    label
+        .chars()
+        .map(|character| match character {
+            '[' | ']' => '?',
+            character if character.is_control() => '?',
+            character => character,
+        })
+        .collect()
+}
+
+/// **A field the caller left blank is a field the caller did not answer.**
+///
+/// `Option<String>` cannot say that on its own: a form with an untouched box sends `""`, which is a
+/// value. Everything below this point treats an empty address as absent -- `add_peer` trims and drops
+/// it -- so a blank that reaches `Option::or` is a blank that wins a race it should have lost.
+fn blank_to_none(value: Option<String>) -> Option<String> {
+    value.map(|value| value.trim().to_string()).filter(|value| !value.is_empty())
 }
 
 /// Registers the peer an invitation describes, after checking everything checkable.
@@ -1349,13 +1445,40 @@ async fn api_federation_import(
         label,
         signing_key: invite.signing_key,
         transport_key: invite.transport_key,
-        endpoint: invite.endpoint,
+        // The caller's address wins: it is the one that is true from here.
+        //
+        // **`Some("")` is not «no address», and `.or()` cannot tell them apart.** A form that leaves the
+        // box untouched sends a blank string, which won the race against the document's endpoint and was
+        // then dropped by `add_peer`'s trim -- so the peer landed with **nothing**, having discarded the
+        // one the document carried. Measured: the operator's report read «no endpoint recorded for this
+        // peer: there is nowhere to ask» while the invitation named an address.
+        //
+        // The import already treats a blank invitation as «omitted» rather than «a blank one»; this field
+        // needed the same distinction.
+        endpoint: blank_to_none(body.endpoint.clone()).or(invite.endpoint),
         address: invite.address,
         level: state.settings.read().await.federation_default_level.clone(),
     };
+    // **An invitation with no endpoint is imported, and the caller is told it cannot be measured.**
+    // The emitter does not publish a loopback bind, so this is the normal case when both machines share
+    // a host -- and a peer that appears in the list but cannot be probed is exactly the state that reads
+    // as «not measured yet» forever. The receiver has to supply the address it can actually reach.
+    let no_endpoint = request.endpoint.is_none();
     match peers::add_peer(&state.data_dir.join("peers"), &request) {
         Ok(peer) => {
-            let report = peer_report(&peer, None, NOT_MEASURED_REASON);
+            let reason = why_not_measured(&peer, state.identity.is_some());
+            let report = peer_report(&peer, None, reason);
+            if no_endpoint {
+                return (
+                    axum::http::StatusCode::CREATED,
+                    axum::Json(serde_json::json!({
+                        "peer": report,
+                        "warning": "this peer was registered without an endpoint, so it cannot be measured \
+                                    or asked for its feed. Register it again with the address you reach it at."
+                    })),
+                )
+                    .into_response();
+            }
             // The registry changed, so the running tunnel may be answering from an older list.
             // A failure here is reported beside the peer, not swallowed: `201 Created` while the
             // tunnel still refuses the new peer is a status claiming what the daemon does not do.
@@ -1409,7 +1532,31 @@ const FEDERATION_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_
 /// A fact about the registry, not a failed measurement: it is reported with a reason and no
 /// state. `offline` would name a cause nobody observed, because nothing was asked.
 const NO_ENDPOINT_REASON: &str =
-    "no endpoint recorded for this peer, or this daemon has no identity";
+    "no endpoint recorded for this peer: there is nowhere to ask";
+
+/// The other half, which used to share the sentence above.
+///
+/// **Two causes in one message is a diagnosis nobody can act on.** An operator who reads «no endpoint,
+/// or no identity» cannot tell which to fix, and the two have different remedies: one is a field in the
+/// peer's record, the other is a setting on this daemon. Reported separately, each names what to do.
+const NO_IDENTITY_FOR_MEASURE_REASON: &str =
+    "this daemon has no federation identity, so it cannot sign a probe";
+
+/// Which of the two absences is in the way, or neither.
+///
+/// A peer with a tunnel address and no endpoint is the case that produced this: the invitation carried
+/// `null` because the emitter does not publish a loopback bind, the importer copied it faithfully, and
+/// the peer then had a route but no place to ask. **`not measured yet` reads as «press measure», which
+/// is the wrong instruction** -- pressing it cannot work until the endpoint exists.
+fn why_not_measured(peer: &peers::Peer, has_identity: bool) -> &'static str {
+    match (peer.meta.endpoint.is_some(), has_identity) {
+        (true, true) => NOT_MEASURED_REASON,
+        (false, true) => NO_ENDPOINT_REASON,
+        (true, false) => NO_IDENTITY_FOR_MEASURE_REASON,
+        // Both missing: the endpoint is the one the operator can fix from the console, so it leads.
+        (false, false) => NO_ENDPOINT_REASON,
+    }
+}
 
 /// Why there is no identity to report, on the console route and the federation surface alike.
 ///
@@ -1635,6 +1782,19 @@ async fn federation_sessions(
         .into_iter()
         .map(|(id, level)| {
             let alias = aliases.get(&id).cloned();
+            // **What the grant asked for, when the peer's own level makes it unreachable.**
+            // The effective level is the intersection, so a session granted `write` under a peer held
+            // at `read` arrives as `read` -- correct, and silent. A screen showing only `read` cannot
+            // tell «the owner granted me read» from «the owner granted me write and the peer caps it»,
+            // and those two have different fixes. Emitted only when the grant is the wider of the two,
+            // so a normal row carries nothing extra.
+            let asked = record
+                .meta
+                .sessions
+                .as_ref()
+                .and_then(|grants| grants.iter().find(|grant| grant.id == id))
+                .map(|grant| grant.level.clone())
+                .filter(|granted| granted != level);
             // Present when the peer said, absent when it did not: `0` is «none open», missing is
             // «no lo sé», and a screen that showed them the same would say «nada pendiente» about a
             // session it knows nothing about.
@@ -1642,6 +1802,11 @@ async fn federation_sessions(
             let mut row = serde_json::json!({ "id": id, "alias": alias, "level": level });
             if let Some(pending) = pending {
                 row["pendingAsks"] = pending;
+            }
+            if let Some(asked) = asked {
+                // Named `granted`, not `asked`: it is what the grant says, and it is only here when it
+                // differs from what applies.
+                row["granted"] = serde_json::json!(asked);
             }
             row
         })
@@ -1756,6 +1921,102 @@ fn federation_session_refused() -> axum::response::Response {
 /// **Text only.** No key sequences, no permission answers, no commands: the body carries `text` and
 /// the destination is the path segment. Nothing in the body can name a different session, so a
 /// traversal spelling has nowhere to arrive.
+/// **A peer asks this machine to stop the turn running in one of its sessions.**
+///
+/// The same door as the prompt route — `write` on the effective level, the four conditions folded into
+/// one refusal — for the same reason: a peer that may type into a session may already make its turn
+/// useless, so refusing it the stop would protect the owner from the wrong thing.
+///
+/// **But this one leaves a trace and the local ESC does not**, and that asymmetry is deliberate: when a
+/// person presses ESC they were there, and when a peer stops this machine's work nobody was. An
+/// interrupt whose type the activity projection does not know would otherwise be the only destructive
+/// act in this daemon that no log records.
+async fn federation_session_interrupt(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    caller: FederationCaller,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    let registry = match peers::list_peers(&state.data_dir.join("peers")) {
+        Ok(peers) => peers,
+        Err(error) => return peer_registry_unreadable(&error),
+    };
+    let Some(record) = registry.into_iter().find(|peer| peer.fingerprint == caller.fingerprint) else {
+        return (
+            axum::http::StatusCode::CONFLICT,
+            axum::Json(serde_json::json!({
+                "error": "the peer record disappeared between the guard and this handler"
+            })),
+        )
+            .into_response();
+    };
+
+    let sessions = state.sessions.read().await;
+    // The same two questions the prompt route asks of a session, asked the same way: shared at all, and
+    // readable by this daemon at all.
+    let shared = |session: &Session| session.snapshot.get("remoteEnabled").and_then(Value::as_bool) == Some(true);
+    let readable = |session: &Session| session.snapshot.get("readOnly").and_then(Value::as_bool) != Some(true);
+    // **One expression, no early return**: the four conditions must take the same path, or the timing
+    // says which one refused.
+    let permitted = valid_session_id(&name)
+        && effective_session_level(&caller.level, grant_level(&record.meta.sessions, &name)) == "write"
+        && sessions.get(&name).is_some_and(|session| shared(session) && readable(session));
+    if !permitted {
+        return federation_session_refused();
+    }
+    let Some(command_tx) = sessions.get(&name).and_then(|session| session.command_tx.as_ref()) else {
+        return federation_session_refused();
+    };
+    // The same command the console's own ESC sends, so both doors reach the extension by one shape.
+    if command_tx
+        .send(serde_json::json!({ "type": "command", "command": { "type": "abort" } }))
+        .is_err()
+    {
+        return (
+            axum::http::StatusCode::CONFLICT,
+            axum::Json(serde_json::json!({ "error": "the session is no longer accepting input" })),
+        )
+            .into_response();
+    }
+    drop(sessions);
+
+    let entry = serde_json::json!({
+        "type": "event",
+        "event": "user.message",
+        "payload": {
+            "title": "Peer · interrupt",
+            "text": "interrupted the turn",
+            "origin": {
+                "kind": "federated",
+                "peer": record.fingerprint,
+                "label": record.meta.label,
+                "session": name,
+            },
+        },
+    });
+    let mut log = state.activity.write().await;
+    let message = log.record(&name, entry);
+    drop(log);
+    broadcast(&state, serde_json::json!({ "type": "bridge.event", "sessionId": name, "message": message }));
+
+    axum::Json(serde_json::json!({
+        // **`delivered`, never `interrupted`.** This daemon hands the command to the session's channel
+        // and the extension calls its own abort; nothing comes back. Claiming the turn stopped would be
+        // the captive-portal answer again -- a status asserting an effect nobody observed.
+        "delivered": true,
+        // **Who answered, not who asked.** The caller compares this against the peer it meant to reach:
+        // a portal answering `{"delivered":true}` under its own fingerprint would otherwise pass for the
+        // daemon it is impersonating. Same field, same reason as the prompt route's `sent`.
+        "fingerprint": state
+            .identity
+            .as_ref()
+            .map(|identity| identity.fingerprint())
+            .unwrap_or_default(),
+    }))
+    .into_response()
+}
+
 async fn federation_session_prompt(
     axum::extract::State(state): axum::extract::State<AppState>,
     axum::extract::Path(name): axum::extract::Path<String>,
@@ -1812,6 +2073,12 @@ async fn federation_session_prompt(
         Ok(reply_to) => reply_to,
         Err(reason) => return (axum::http::StatusCode::BAD_REQUEST, reason).into_response(),
     };
+    // Same rule: a return address that cannot name a session would send a reply nowhere while looking
+    // like an answer.
+    let from_session = match checked_from_session(prompt.from_session.as_deref()) {
+        Ok(from_session) => from_session,
+        Err(reason) => return (axum::http::StatusCode::BAD_REQUEST, reason).into_response(),
+    };
 
     // **The origin travels in the text, not in a sibling field, and the reason is measured:**
     // `activity::user_message` builds this machine's history from `title` and `text` only, and the
@@ -1825,10 +2092,31 @@ async fn federation_session_prompt(
     // eight hex are from the fingerprint the guard verified. Eight and not sixty-four: it fits on a
     // line, and a collision would need a preimage. The full fingerprint goes in the structured
     // event, which is the machine-readable half of the same fact.
+    //
+    // **The correlation id goes before `session=`, not after.** `session=` is the field whose value runs
+    // to the closing bracket today — `tests.rs` anchors on `session=work]`, and a reader that captures
+    // `session=([^\]]+)` would swallow anything appended after it. Placing `ask=` earlier leaves every
+    // existing tail exactly as it was, so this addition is additive for parsers that already exist.
+    //
+    // **`ask=` only when there is one.** A message that answers nothing does not invent the field: an
+    // `ask=none` would be a third state invented by the writer and read as data by the reader.
+    let ask = match reply_to {
+        Some(id) => format!(" ask={id}"),
+        None => String::new(),
+    };
+    // **The return address, written by the receiving daemon from the verified payload** -- so a client
+    // cannot claim to be a session it is not. **Absent when the sender said nothing**: `from_session=` on
+    // a message with no known origin would be a return address to nowhere.
+    let from = match from_session {
+        Some(id) => format!(" from_session={id}"),
+        None => String::new(),
+    };
     let origin = format!(
-        "[federated from {}@{} session={}]",
-        record.meta.label,
+        "[federated from {}@{}{}{} session={}]",
+        renderable_label(&record.meta.label),
         record.fingerprint.chars().take(8).collect::<String>(),
+        ask,
+        from,
         name
     );
     let text = format!("{origin} {}", prompt.text);
@@ -2158,6 +2446,15 @@ fn peer_report(
         // for the shape of the record: the registry could one day hold the address elsewhere, and
         // a field called  would have to change with it while this one need not.
         "tunnel_route": tunnel_route,
+        // **The same rule the tunnel address already follows: the fact, never the value.**
+        //
+        // `address` is reduced to `tunnel_route` because it is a secret and the console has no use for
+        // it. The endpoint was not given the same treatment, so a peer with an address and a peer
+        // without one were indistinguishable in the report -- and the operator who lost a direction in
+        // the old delete-and-register loop had no way to tell «it was kept» from «it was lost» except by
+        // reading the disk. **A route that preserves the endpoint and a report that cannot say so is the
+        // channel built and unplugged.**
+        "has_endpoint": peer.meta.endpoint.as_deref().is_some_and(|endpoint| !endpoint.is_empty()),
         // **`null` and `[]` are two different answers and are serialised as they are.**
         // `null` means «not narrowed»: the peer's `level` applies to every shared session, which is
         // what every registry written before this field existed says. `[]` means «narrowed to
@@ -2228,6 +2525,11 @@ async fn api_federation_peers(
     let measurements = state.measurements.lock().await;
     let reports: Vec<serde_json::Value> = registry
         .iter()
+        // **`not measured yet` here, and precisely why in the measure route.** The list answers «has
+        // anyone asked?»; whether the peer has an address to ask at is a different fact, reported
+        // beside it as `tunnel_route`. Folding one into the other would make a single sentence answer
+        // two questions, and the operator would fix whichever it is not. The measure is where the
+        // precise reason belongs, because that is the request that just failed to happen.
         .map(|peer| peer_report(peer, measurements.get(&peer.fingerprint), NOT_MEASURED_REASON))
         .collect();
     axum::Json(serde_json::json!({ "peers": reports })).into_response()
@@ -2712,6 +3014,58 @@ async fn api_federated_sessions(axum::extract::State(state): axum::extract::Stat
     axum::Json(serde_json::json!({ "peers": rows })).into_response()
 }
 
+/// **`PUT /api/federation/peers/{fingerprint}/level` — the owner raises or lowers a peer.**
+///
+/// Console only, like the grant: this is the owner deciding what a peer may do. **It exists so that
+/// changing a permission does not cost an enlistment** — the previous remedy was delete-and-register,
+/// which dropped the endpoint and left the peer unmeasurable.
+///
+/// It answers the same peer report the other console routes do, so a screen can update one row from the
+/// response instead of re-reading the list.
+async fn api_federation_set_level(state: AppState, fingerprint: &str, body: axum::body::Bytes) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    if !is_fingerprint(fingerprint) {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "a fingerprint is 64 lowercase hex characters" })),
+        )
+            .into_response();
+    }
+    #[derive(serde::Deserialize)]
+    struct LevelBody {
+        level: String,
+    }
+    let level: LevelBody = match serde_json::from_slice(&body) {
+        Ok(level) => level,
+        Err(error) => {
+            return (axum::http::StatusCode::BAD_REQUEST, format!("invalid body: {error}")).into_response()
+        }
+    };
+
+    match peers::set_peer_level(&state.data_dir.join("peers"), fingerprint, &level.level) {
+        Ok(peer) => {
+            let reason = why_not_measured(&peer, state.identity.is_some());
+            (axum::http::StatusCode::OK, axum::Json(peer_report(&peer, None, reason))).into_response()
+        }
+        Err(peers::SetGrantsError::Absent { .. }) => (
+            axum::http::StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({ "error": "no peer with that fingerprint is registered" })),
+        )
+            .into_response(),
+        Err(error @ peers::SetGrantsError::Invalid { .. }) => (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+        Err(error) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 /// **`PUT /api/federation/peers/{fingerprint}/sessions` — the owner narrows a peer.**
 ///
 /// Console only: it lives in `local_router`, behind `require_console_origin`, and is **not** in
@@ -2734,6 +3088,13 @@ async fn api_federation_set_sessions(
     body: axum::body::Bytes,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
+
+    // `PUT .../{fingerprint}/level` — changing a peer's level without removing it. The level used to be
+    // settable only at enlistment, so raising a peer meant deleting it, and the re-registration lost the
+    // endpoint: an operator had to destroy the address to change the permission.
+    if let Some(fingerprint) = tail.strip_suffix("/level") {
+        return api_federation_set_level(state, fingerprint, body).await;
+    }
 
     let Some(fingerprint) = tail.strip_suffix("/sessions") else {
         return (
@@ -2813,6 +3174,11 @@ async fn api_federation_measure(
     {
         return api_federated_peer_prompt(state, fingerprint, session, body).await;
     }
+    if let Some(rest) = tail.strip_suffix("/interrupt")
+        && let Some((fingerprint, session)) = rest.split_once("/sessions/")
+    {
+        return api_federated_peer_interrupt(axum::extract::State(state), fingerprint, session).await;
+    }
 
     let Some(fingerprint) = measured_fingerprint(&tail) else {
         // Before any lookup: a 404 would tell a caller the request was well formed and the
@@ -2871,7 +3237,9 @@ async fn api_federation_measure(
     };
 
     let Some(measurement) = measurement else {
-        return axum::Json(peer_report(&peer, None, NO_ENDPOINT_REASON)).into_response();
+        // Named precisely: the operator has to know whether to add an endpoint or an identity.
+        let reason = why_not_measured(&peer, state.identity.is_some());
+        return axum::Json(peer_report(&peer, None, reason)).into_response();
     };
 
     state.measurements.lock().await.insert(peer.fingerprint.clone(), measurement.clone());
@@ -3596,6 +3964,83 @@ async fn bridged_session_delete(state: AppState, fingerprint: &str, session: &st
     }
 }
 
+/// **`POST /api/federation/peers/{fp}/sessions/{id}/interrupt` — the console's stop proxy.**
+///
+/// No body to forward: the destination is the path and the intention is the route. **The console cannot
+/// reach the peer itself** — that needs this daemon's Ed25519 signature — so it asks its own daemon, and
+/// its daemon asks the peer signing as itself.
+///
+/// **The answer says `delivered`, and the console must show it that way.** The peer does not wait to hear
+/// that its turn stopped, so «sent to the peer» is the true sentence and «stopped» is not.
+async fn api_federated_peer_interrupt(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    fingerprint: &str,
+    session: &str,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    if !is_fingerprint(fingerprint) || !valid_session_id(session) {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "a fingerprint is 64 lowercase hex; a session id is alphanumeric" })),
+        )
+            .into_response();
+    }
+    let registry = match peers::list_peers(&state.data_dir.join("peers")) {
+        Ok(peers) => peers,
+        Err(error) => return peer_registry_unreadable(&error),
+    };
+    let Some(peer) = registry.into_iter().find(|peer| peer.fingerprint == fingerprint) else {
+        return (
+            axum::http::StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({ "error": "no peer with that fingerprint is registered" })),
+        )
+            .into_response();
+    };
+    let (Some(endpoint), Some(identity)) = (peer.meta.endpoint.clone(), state.identity.clone()) else {
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(serde_json::json!({
+                "error": "no endpoint for this peer, so there is nowhere to send it"
+            })),
+        )
+            .into_response();
+    };
+    let expected = peer.fingerprint.clone();
+    let session_owned = session.to_string();
+    let answer = tokio::task::spawn_blocking(move || {
+        federation_client::sessions_interrupt(
+            &endpoint,
+            &identity,
+            &expected,
+            &session_owned,
+            FEDERATION_PROBE_TIMEOUT,
+        )
+    })
+    .await;
+
+    match answer {
+        Ok(Ok(())) => axum::Json(serde_json::json!({ "delivered": true })).into_response(),
+        // The peer's own status, unchanged -- including its 404, which never says which of the four
+        // conditions refused.
+        Ok(Err(federation_client::CallFailure::Refused(status))) => (
+            axum::http::StatusCode::from_u16(status).unwrap_or(axum::http::StatusCode::BAD_GATEWAY),
+            axum::Json(serde_json::json!({ "error": "the peer refused the request" })),
+        )
+            .into_response(),
+        Ok(Err(error)) => (
+            axum::http::StatusCode::BAD_GATEWAY,
+            axum::Json(serde_json::json!({ "error": format!("{error:?}") })),
+        )
+            .into_response(),
+        Err(_) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": "the request task did not finish" })),
+        )
+            .into_response(),
+    }
+}
+
 /// **`POST /api/federation/peers/{fp}/sessions/{id}/prompt` — the console's write proxy.**
 ///
 /// The mirror of [`api_federated_peer_activity`], and for the same reason: the federated prompt route
@@ -3661,6 +4106,12 @@ async fn api_federated_peer_prompt(
         Ok(reply_to) => reply_to.map(str::to_string),
         Err(reason) => return (axum::http::StatusCode::BAD_REQUEST, reason).into_response(),
     };
+    // **Refused here too, with the same alphabet**, so a console cannot pass along a return address the
+    // peer would refuse: the two doors must agree before the message leaves, not after it bounces.
+    let from_owned = match checked_from_session(prompt.from_session.as_deref()) {
+        Ok(from_session) => from_session.map(str::to_string),
+        Err(reason) => return (axum::http::StatusCode::BAD_REQUEST, reason).into_response(),
+    };
     let expected = peer.fingerprint.clone();
     let session_owned = session.to_string();
     let answer = tokio::task::spawn_blocking(move || {
@@ -3671,6 +4122,7 @@ async fn api_federated_peer_prompt(
             &session_owned,
             &prompt.text,
             reply_owned.as_deref(),
+            from_owned.as_deref(),
             FEDERATION_PROBE_TIMEOUT,
         )
     })
@@ -3738,6 +4190,18 @@ struct PromptBody {
     text: String,
     #[serde(default, rename = "replyTo")]
     reply_to: Option<String>,
+    /// **Which session of the *sender's* machine this message comes from, when the sender says.**
+    ///
+    /// `session=` in the prefix names the destination **on this machine**, so it cannot also name where
+    /// the message came from -- and the receiver cannot deduce it. Without it, a peer that wants to
+    /// answer has no return address, and taking the destination as one produced the worst possible
+    /// failure: **a reply addressed to the machine that received it.**
+    ///
+    /// **Absent is a legitimate state, and the most common one at first.** A sender that does not know
+    /// its own session (a console writing by hand, an older build) simply says nothing, and the reader
+    /// says «no return address» rather than inventing one.
+    #[serde(default, rename = "fromSession")]
+    from_session: Option<String>,
 }
 
 /// The alphabet session ids use: 1-64 of `[A-Za-z0-9_-]`.
@@ -3750,6 +4214,21 @@ fn valid_reply_target(value: &str) -> bool {
 
 /// `reply_to` as it should travel: absent stays absent, and an invalid one is refused rather than
 /// dropped -- dropping it would answer nobody while looking like an answer.
+/// **A return address this build will write, or a refusal that names the field.**
+///
+/// The alphabet is the session one, and the distinction from `label` is deliberate: **a label is prose
+/// and can be sanitised; an identifier that has been rewritten points nowhere.** A `from_session` with a
+/// `?` where a bracket was would route to a session that does not exist, so it is refused instead.
+fn checked_from_session(raw: Option<&str>) -> Result<Option<&str>, String> {
+    match raw {
+        None => Ok(None),
+        Some(value) if valid_reply_target(value) => Ok(Some(value)),
+        Some(value) => Err(format!(
+            "fromSession must be 1-64 of [A-Za-z0-9_-], found {value:?}"
+        )),
+    }
+}
+
 fn checked_reply_to(raw: Option<&str>) -> Result<Option<&str>, String> {
     match raw {
         None => Ok(None),
@@ -3780,6 +4259,13 @@ const BRIDGED_OPERATIONS: &[BridgedOperation] = &[
     BridgedOperation {
         suffix: "prompt",
         federated: "/federation/sessions/{name}/prompt",
+        method: axum::routing::MethodFilter::POST,
+        access: peers::Access::Write,
+    },
+    BridgedOperation {
+        /// A stop, not a message: it carries no text and writes nothing into the session.
+        suffix: "interrupt",
+        federated: "/federation/sessions/{name}/interrupt",
         method: axum::routing::MethodFilter::POST,
         access: peers::Access::Write,
     },
@@ -3826,6 +4312,18 @@ async fn device_bridged_prompt(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
 
+    // **The same suffix dispatch as the console**, because the phone loads the same UI: a route that
+    // exists on one surface and not the other is a button that works at a desk and fails on a train.
+    if let Some(rest) = tail.strip_suffix("/interrupt") {
+        let Some((fingerprint, session)) = rest.split_once("/sessions/") else {
+            return (
+                axum::http::StatusCode::NOT_FOUND,
+                axum::Json(serde_json::json!({ "error": "no such route" })),
+            )
+                .into_response();
+        };
+        return api_federated_peer_interrupt(axum::extract::State(state), fingerprint, session).await;
+    }
     let Some(rest) = tail.strip_suffix("/prompt") else {
         return (
             axum::http::StatusCode::NOT_FOUND,
@@ -4195,7 +4693,7 @@ async fn bridge_enabled(state: &AppState) -> bool {
 }
 
 async fn local_context(State(state): State<AppState>) -> Json<Value> {
-    Json(serde_json::json!({ "remote": false, "version": VERSION, "pid": std::process::id(), "uploadPolicy": upload_policy(&state).await, "bridgeEnabled": bridge_enabled(&state).await }))
+    Json(serde_json::json!({ "remote": false, "version": VERSION, "build": build_line(), "pid": std::process::id(), "uploadPolicy": upload_policy(&state).await, "bridgeEnabled": bridge_enabled(&state).await }))
 }
 
 async fn remote_context(State(state): State<AppState>) -> Json<Value> {
@@ -4204,7 +4702,7 @@ async fn remote_context(State(state): State<AppState>) -> Json<Value> {
     let enabled = state.settings.read().await.tailcat_enabled;
     let status = state.tailcat.read().await.status(enabled);
     let https_port = state.tls_port.load(std::sync::atomic::Ordering::Relaxed);
-    let mut context = serde_json::json!({ "remote": true, "version": VERSION, "uploadPolicy": upload_policy(&state).await, "bridgeEnabled": bridge_enabled(&state).await, "tailcatStatus": { "enabled": status.enabled, "running": status.running, "address": "", "port": status.port, "error": status.error } });
+    let mut context = serde_json::json!({ "remote": true, "version": VERSION, "build": build_line(), "uploadPolicy": upload_policy(&state).await, "bridgeEnabled": bridge_enabled(&state).await, "tailcatStatus": { "enabled": status.enabled, "running": status.running, "address": "", "port": status.port, "error": status.error } });
     if https_port != 0 {
         context["httpsPort"] = serde_json::json!(https_port);
     }

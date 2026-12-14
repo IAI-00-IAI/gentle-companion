@@ -696,6 +696,50 @@ pub fn list_peers(peers_dir: &Path) -> Result<Vec<Peer>, String> {
 /// `read` and `write` only. An unknown level is refused rather than stored: a level nobody can
 /// interpret would be filtered out by `permits` and silently mean `read`, which is a permission the
 /// owner did not choose.
+/// **Change a peer's level without removing it.**
+///
+/// The level could only be set at enlistment, so raising a peer meant deleting it and registering it
+/// again — **and the re-registration lost the endpoint**, because an invitation does not carry one. That
+/// loop is what an operator hit: to give a peer `write` they had to destroy the address that made it
+/// reachable, and then fix the address by hand.
+///
+/// Same staging and rename as every other writer here: `meta.json` is read by the guard on every
+/// federation request, so a half-written file would make the peer disappear instead of being wrong.
+pub fn set_peer_level(peers_dir: &Path, fingerprint: &str, level: &str) -> Result<Peer, SetGrantsError> {
+    if !FEDERATION_LEVELS.contains(&level) {
+        return Err(SetGrantsError::Invalid {
+            field: "level",
+            reason: format!("must be one of {FEDERATION_LEVELS:?}, found {level:?}"),
+        });
+    }
+    let peer = get(peers_dir, fingerprint)
+        .map_err(SetGrantsError::Registry)?
+        .ok_or_else(|| SetGrantsError::Absent { fingerprint: fingerprint.to_string() })?;
+
+    let mut meta = peer.meta.clone();
+    meta.level = level.to_string();
+
+    let staging = peer.dir.join(format!(
+        ".tmp-meta-{}-{}.json",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let meta_json = serde_json::to_vec_pretty(&meta)
+        .map_err(|error| SetGrantsError::Write(format!("cannot serialise peer metadata: {error}")))?;
+    if let Err(error) = write_private_peer_file(&staging, &meta_json) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(SetGrantsError::Write(format!("{error}")));
+    }
+    if let Err(error) = std::fs::rename(&staging, peer.dir.join("meta.json")) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(SetGrantsError::Write(format!(
+            "cannot move the new metadata into {}: {error}",
+            peer.dir.display()
+        )));
+    }
+    Ok(Peer { meta, ..peer })
+}
+
 pub fn set_session_grants(
     peers_dir: &Path,
     fingerprint: &str,

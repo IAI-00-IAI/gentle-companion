@@ -153,6 +153,55 @@ reabrir.** Reabrir antes registra en el proceso que está a punto de ser reempla
 
 ---
 
+## Un peer registrado sin dirección
+
+**Lee esto antes de salir a buscar una avería de red.** `GET /api/federation/peers` contesta por este peer
+con `has_endpoint: false`, `tunnel_route: true`, y la razón:
+
+```
+no endpoint recorded for this peer: there is nowhere to ask
+```
+
+**Eso no es un fallo al conectar. Es un peer sin dirección a la que conectar**, y el túnel es la ruta con
+la que se le dio de alta. **Un peer de sólo túnel es legítimo** — una máquina que escucha en
+`127.0.0.1:43724` y se alcanza por `ssh -L` o `socat` está dada de alta correctamente, y simplemente no se
+la puede sondear desde el daemon.
+
+**Normalmente viene de una invitación sin endpoint, y eso es lo normal:** el emisor se niega a publicar un
+bind loopback, porque en el receptor esa dirección nombraría al receptor. **La dirección la pone el
+receptor**, que es el que sabe por dónde se alcanza al otro.
+
+**Un campo en blanco en el formulario de importación significa «no contesté», no «la dirección está
+vacía»** — así que un campo sin tocar ya no descarta un endpoint que la invitación traiga. Eso era un
+defecto: un campo en blanco ganaba a la dirección del documento y luego se tiraba, y el peer quedaba sin
+nada. **En una ruta que crea un peer no existe «borrar la dirección», así que un blanco tiene que
+significar lo mismo que un campo ausente.** Medido, cuatro casos, contra un daemon real:
+
+```
+el documento trae dirección  · campo ausente  ->  se guarda la del documento
+el documento no trae         · campo ausente  ->  se guarda sin ninguna     (es el estado de arriba)
+el documento trae dirección  · campo presente ->  gana la del campo
+el documento trae dirección  · campo ""       ->  se guarda la del documento
+```
+
+**La última línea guardaba ninguna.** Si llamas a la API a mano con `"endpoint": ""`, es de esto de lo que
+habla este párrafo.
+
+**Aquí hay dos estados, y sólo uno tiene cura.**
+
+**Un peer que estás a punto de registrar:** pon la dirección en el campo de importación cuando la
+invitación no la traiga. **Ese es el estado que ya no tiene por qué ocurrir** — la consola pide la
+dirección, y en cuanto el formulario la exija, un peer nuevo no puede caer aquí desde la pantalla.
+
+**Un peer ya registrado sin dirección:** no hay ruta que le añada una. Reimportar la misma invitación se
+rechaza, porque la huella ya está en el registro y volver a darla de alta sería un cambio de confianza
+silencioso. **El remedio es borrar el peer e importar la invitación otra vez con la dirección por la que
+esta máquina lo alcanza** — el mismo bucle que la ruta del nivel existe para terminar con los niveles, **y
+hoy es el único estado que lo necesita.** **Está escrito aquí porque es el caso con el que se tropieza un
+operador**, y porque un camino que sólo existe en un informe de fallo no está documentado.
+
+---
+
 ## Lo que está medido, y lo que no
 
 **Medido entre dos máquinas reales:** el emparejamiento con invitación, los dos niveles, el acotado, el
