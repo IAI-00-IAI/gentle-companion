@@ -291,6 +291,19 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// commit — **the build must never fail for want of a datum that is only useful afterwards.** A `+` means
 /// the working tree had changes, because a binary built over uncommitted work is not the commit it names.
 const SOURCE: Option<&str> = option_env!("GIT_COMMIT");
+
+/// **The release and the artefact on one line**, for the question «what is running on that machine?».
+///
+/// **It is deliberately not the value of `version`.** `src/daemon.ts` decides whether the daemon it found is
+/// the one it shipped with by comparing `context.version === expectedVersion`, so a `version` carrying a
+/// commit would make every running daemon look out of date — **the extension would restart it on every
+/// load.** Two questions, two fields: `version` is the release, `build` is the artefact.
+fn build_line() -> String {
+    match SOURCE {
+        Some(source) => format!("{VERSION} ({source})"),
+        None => VERSION.to_string(),
+    }
+}
 /// Close codes sent to paired-device sockets so the UI can explain what happened.
 const CLOSE_DISCONNECTED: u16 = 4001;
 const CLOSE_REVOKED: u16 = 4003;
@@ -598,12 +611,7 @@ type ApiResult<T> = Result<T, ApiError>;
 #[tokio::main]
 async fn main() {
     if std::env::args().nth(1).as_deref() == Some("--version") {
-        match SOURCE {
-            Some(source) => println!("gentle-companion-server {VERSION} ({source})"),
-            // No source identity: print the version alone rather than a placeholder that would read as a
-            // hash nobody could check.
-            None => println!("gentle-companion-server {VERSION}"),
-        }
+        println!("gentle-companion-server {}", build_line());
         return;
     }
     // Without RUST_LOG, show this daemon's info logs and other crates' warnings.
@@ -4685,7 +4693,7 @@ async fn bridge_enabled(state: &AppState) -> bool {
 }
 
 async fn local_context(State(state): State<AppState>) -> Json<Value> {
-    Json(serde_json::json!({ "remote": false, "version": VERSION, "pid": std::process::id(), "uploadPolicy": upload_policy(&state).await, "bridgeEnabled": bridge_enabled(&state).await }))
+    Json(serde_json::json!({ "remote": false, "version": VERSION, "build": build_line(), "pid": std::process::id(), "uploadPolicy": upload_policy(&state).await, "bridgeEnabled": bridge_enabled(&state).await }))
 }
 
 async fn remote_context(State(state): State<AppState>) -> Json<Value> {
@@ -4694,7 +4702,7 @@ async fn remote_context(State(state): State<AppState>) -> Json<Value> {
     let enabled = state.settings.read().await.tailcat_enabled;
     let status = state.tailcat.read().await.status(enabled);
     let https_port = state.tls_port.load(std::sync::atomic::Ordering::Relaxed);
-    let mut context = serde_json::json!({ "remote": true, "version": VERSION, "uploadPolicy": upload_policy(&state).await, "bridgeEnabled": bridge_enabled(&state).await, "tailcatStatus": { "enabled": status.enabled, "running": status.running, "address": "", "port": status.port, "error": status.error } });
+    let mut context = serde_json::json!({ "remote": true, "version": VERSION, "build": build_line(), "uploadPolicy": upload_policy(&state).await, "bridgeEnabled": bridge_enabled(&state).await, "tailcatStatus": { "enabled": status.enabled, "running": status.running, "address": "", "port": status.port, "error": status.error } });
     if https_port != 0 {
         context["httpsPort"] = serde_json::json!(https_port);
     }
