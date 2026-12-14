@@ -284,6 +284,13 @@ struct TunnelHandle {
 }
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// **The source this binary was built from, when the build knew it.**
+///
+/// `None` when `git` was absent, the tree was not a repository, or the build script could not read a
+/// commit — **the build must never fail for want of a datum that is only useful afterwards.** A `+` means
+/// the working tree had changes, because a binary built over uncommitted work is not the commit it names.
+const SOURCE: Option<&str> = option_env!("GIT_COMMIT");
 /// Close codes sent to paired-device sockets so the UI can explain what happened.
 const CLOSE_DISCONNECTED: u16 = 4001;
 const CLOSE_REVOKED: u16 = 4003;
@@ -591,7 +598,12 @@ type ApiResult<T> = Result<T, ApiError>;
 #[tokio::main]
 async fn main() {
     if std::env::args().nth(1).as_deref() == Some("--version") {
-        println!("gentle-companion-server {VERSION}");
+        match SOURCE {
+            Some(source) => println!("gentle-companion-server {VERSION} ({source})"),
+            // No source identity: print the version alone rather than a placeholder that would read as a
+            // hash nobody could check.
+            None => println!("gentle-companion-server {VERSION}"),
+        }
         return;
     }
     // Without RUST_LOG, show this daemon's info logs and other crates' warnings.
