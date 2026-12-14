@@ -8329,3 +8329,121 @@ async fn an_ordinary_label_with_a_space_is_written_as_it_is() {
         "a name with a space is a name: {text}"
     );
 }
+
+/// **The return address lands in the prefix, from the payload, and is not the destination.**
+///
+/// `session=` names the destination **on this machine**. Until this field existed, a peer that wanted to
+/// answer had nothing else to read, so `reply` used it and addressed the machine that had just received
+/// the message — **the worst shape of failure: a reply sent to the wrong place while looking correct.**
+///
+/// **The emitting order is `ask` then `from_session`**, both before `session=`; SOFY's reader accepts the
+/// inverted order too, and proves it with a fifth case, so a future reordering here is survivable.
+#[tokio::test]
+async fn a_federated_prompt_carries_the_senders_session_as_a_return_address() {
+    let host = test_state();
+    let guest = test_state();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    host.sessions.write().await.insert(
+        "work".to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": "work", "remoteEnabled": true }),
+            command_tx: Some(tx),
+        },
+    );
+    register_peer_at_level(&host, &guest, "write", Some("http://127.0.0.1:1"));
+    let router = federation_router(host.clone());
+
+    let body = serde_json::json!({
+        "text": "pregunta",
+        "replyTo": "ask-7",
+        "fromSession": "sender-session-42",
+    })
+    .to_string();
+    let (status, reply) = call(&router, signed_post(&guest, "/federation/sessions/work/prompt", &body)).await;
+    assert_eq!(status, StatusCode::OK, "the write must be accepted: {reply}");
+
+    let delivered = rx.try_recv().expect("the command reached the session");
+    let text = delivered["command"]["text"].as_str().expect("text");
+    assert!(
+        text.ends_with(" ask=ask-7 from_session=sender-session-42 session=work] pregunta"),
+        "the emitted order is the documented one, and the destination stays last: {text}"
+    );
+    // **The two ids are different values and must stay different.** A prefix where the return address
+    // equals the destination is the defect this field exists to remove.
+    assert!(
+        !text.contains("from_session=work"),
+        "the return address is never the destination: {text}"
+    );
+}
+
+/// **No sender session, no field — and the message is byte-for-byte what it was before.**
+///
+/// Absence is the normal state for a sender that does not know its own session: a console writing by
+/// hand, an older build, a first contact. **The receiver does not invent one** — a return address to
+/// nowhere is worse than none, because a reader will use it.
+#[tokio::test]
+async fn a_federated_prompt_without_a_sender_session_has_no_return_address() {
+    let host = test_state();
+    let guest = test_state();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    host.sessions.write().await.insert(
+        "work".to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": "work", "remoteEnabled": true }),
+            command_tx: Some(tx),
+        },
+    );
+    register_peer_at_level(&host, &guest, "write", Some("http://127.0.0.1:1"));
+    let router = federation_router(host.clone());
+
+    let body = serde_json::json!({ "text": "hola" }).to_string();
+    let (status, reply) = call(&router, signed_post(&guest, "/federation/sessions/work/prompt", &body)).await;
+    assert_eq!(status, StatusCode::OK, "the write must be accepted: {reply}");
+
+    let delivered = rx.try_recv().expect("the command reached the session");
+    let text = delivered["command"]["text"].as_str().expect("text");
+    assert!(
+        !text.contains("from_session="),
+        "no sender session, no return address -- and not an empty one: {text}"
+    );
+    assert!(
+        text.ends_with("session=work] hola"),
+        "nothing else moved: the tail is what it was before this field existed: {text}"
+    );
+}
+
+/// **A return address outside the session alphabet is refused, not rewritten.**
+///
+/// The mirror of the label fix, and the distinction matters: **a label is prose and is sanitised; an
+/// identifier that has been rewritten points at a session that does not exist.** A `from_session` with a
+/// `?` where a `]` was would be a return address nobody can route to, and it would look plausible in the
+/// log.
+#[tokio::test]
+async fn a_sender_session_outside_the_alphabet_is_refused_not_rewritten() {
+    let host = test_state();
+    let guest = test_state();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    host.sessions.write().await.insert(
+        "work".to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": "work", "remoteEnabled": true }),
+            command_tx: Some(tx),
+        },
+    );
+    register_peer_at_level(&host, &guest, "write", Some("http://127.0.0.1:1"));
+    let router = federation_router(host.clone());
+
+    for hostile in ["with space", "closes]here", "peer@label", "x".repeat(65).as_str()] {
+        let body = serde_json::json!({ "text": "x", "fromSession": hostile }).to_string();
+        let (status, reply) = call(&router, signed_post(&guest, "/federation/sessions/work/prompt", &body)).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{hostile:?} must be refused, not written into the prefix: {reply}"
+        );
+        assert!(
+            reply.contains("fromSession") && reply.contains("[A-Za-z0-9_-]"),
+            "the refusal names the field and the alphabet, so a caller can fix it: {reply}"
+        );
+    }
+}

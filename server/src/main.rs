@@ -1947,6 +1947,12 @@ async fn federation_session_prompt(
         Ok(reply_to) => reply_to,
         Err(reason) => return (axum::http::StatusCode::BAD_REQUEST, reason).into_response(),
     };
+    // Same rule: a return address that cannot name a session would send a reply nowhere while looking
+    // like an answer.
+    let from_session = match checked_from_session(prompt.from_session.as_deref()) {
+        Ok(from_session) => from_session,
+        Err(reason) => return (axum::http::StatusCode::BAD_REQUEST, reason).into_response(),
+    };
 
     // **The origin travels in the text, not in a sibling field, and the reason is measured:**
     // `activity::user_message` builds this machine's history from `title` and `text` only, and the
@@ -1972,11 +1978,19 @@ async fn federation_session_prompt(
         Some(id) => format!(" ask={id}"),
         None => String::new(),
     };
+    // **The return address, written by the receiving daemon from the verified payload** -- so a client
+    // cannot claim to be a session it is not. **Absent when the sender said nothing**: `from_session=` on
+    // a message with no known origin would be a return address to nowhere.
+    let from = match from_session {
+        Some(id) => format!(" from_session={id}"),
+        None => String::new(),
+    };
     let origin = format!(
-        "[federated from {}@{}{} session={}]",
+        "[federated from {}@{}{}{} session={}]",
         renderable_label(&record.meta.label),
         record.fingerprint.chars().take(8).collect::<String>(),
         ask,
+        from,
         name
     );
     let text = format!("{origin} {}", prompt.text);
@@ -3961,6 +3975,18 @@ struct PromptBody {
     text: String,
     #[serde(default, rename = "replyTo")]
     reply_to: Option<String>,
+    /// **Which session of the *sender's* machine this message comes from, when the sender says.**
+    ///
+    /// `session=` in the prefix names the destination **on this machine**, so it cannot also name where
+    /// the message came from -- and the receiver cannot deduce it. Without it, a peer that wants to
+    /// answer has no return address, and taking the destination as one produced the worst possible
+    /// failure: **a reply addressed to the machine that received it.**
+    ///
+    /// **Absent is a legitimate state, and the most common one at first.** A sender that does not know
+    /// its own session (a console writing by hand, an older build) simply says nothing, and the reader
+    /// says «no return address» rather than inventing one.
+    #[serde(default, rename = "fromSession")]
+    from_session: Option<String>,
 }
 
 /// The alphabet session ids use: 1-64 of `[A-Za-z0-9_-]`.
@@ -3973,6 +3999,21 @@ fn valid_reply_target(value: &str) -> bool {
 
 /// `reply_to` as it should travel: absent stays absent, and an invalid one is refused rather than
 /// dropped -- dropping it would answer nobody while looking like an answer.
+/// **A return address this build will write, or a refusal that names the field.**
+///
+/// The alphabet is the session one, and the distinction from `label` is deliberate: **a label is prose
+/// and can be sanitised; an identifier that has been rewritten points nowhere.** A `from_session` with a
+/// `?` where a bracket was would route to a session that does not exist, so it is refused instead.
+fn checked_from_session(raw: Option<&str>) -> Result<Option<&str>, String> {
+    match raw {
+        None => Ok(None),
+        Some(value) if valid_reply_target(value) => Ok(Some(value)),
+        Some(value) => Err(format!(
+            "fromSession must be 1-64 of [A-Za-z0-9_-], found {value:?}"
+        )),
+    }
+}
+
 fn checked_reply_to(raw: Option<&str>) -> Result<Option<&str>, String> {
     match raw {
         None => Ok(None),
