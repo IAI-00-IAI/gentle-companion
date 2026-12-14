@@ -61,7 +61,10 @@
         id: session.id,
         level: session.level,
         pendingAsks: session.pendingAsks,
-        granted: session.granted
+        granted: session.granted,
+        // The peer's own last-call state, carried through the same flattening as the grant: a field
+        // that exists in the aggregate and reaches no row is how `watched` shipped disconnected.
+        fetch: row.fetch
       }))
     )
   );
@@ -139,6 +142,7 @@ $effect(() => { $langStore; });
               fingerprint={entry.fingerprint}
               pendingAsks={entry.pendingAsks}
               granted={entry.granted}
+              fetch={entry.fetch}
             />
           </li>
         {/each}

@@ -379,6 +379,10 @@ const messages: Record<Locale, MessageSet> = {
     // side executes.
     'federation.session.level.label': 'What I may do in it',
     'federation.session.level.read': 'Read only',
+    'sessions.federated.light.answered': 'Online: {peer} answered the last call',
+    'sessions.federated.light.unreachable': 'Offline: {peer} did not answer',
+    'sessions.federated.light.not-federation': '{peer} answers, but not as a federation peer',
+    'sessions.federated.light.unknown': 'Unknown: this console has not reached {peer} yet',
     'federation.session.granted': 'You asked for {asked}; the peer limits you to {got}',
     'federation.session.granted.hint':
       'The level shown is what applies here, which is the lower of what you asked for and what the peer allows. This says which half was the cap.',
@@ -1759,6 +1763,10 @@ const messages: Record<Locale, MessageSet> = {
     'federation.level.none': '—',
     'federation.session.level.label': 'Lo que puedo hacer en ella',
     'federation.session.level.read': 'Sólo lectura',
+    'sessions.federated.light.answered': 'En línea: {peer} respondió a la última llamada',
+    'sessions.federated.light.unreachable': 'Sin conexión: {peer} no respondió',
+    'sessions.federated.light.not-federation': '{peer} responde, pero no como peer de federación',
+    'sessions.federated.light.unknown': 'Sin dato: esta consola todavía no ha llegado a {peer}',
     'federation.session.granted': 'Pediste {asked}; el peer te limita a {got}',
     'federation.session.granted.hint':
       'El nivel que se muestra es el que aplica aquí, que es el menor entre lo que pediste y lo que el peer permite. Esto dice cuál de los dos fue el tope.',
