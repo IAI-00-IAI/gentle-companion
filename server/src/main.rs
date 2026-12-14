@@ -1123,6 +1123,15 @@ const FEDERATION_ROUTES: &[FederationRoute] = &[
         method: axum::routing::MethodFilter::POST,
         access: peers::Access::Write,
     },
+    // **Stopping a turn is a write, and it is its own route rather than a flag on the prompt.**
+    // Writing adds information; interrupting destroys work in progress, and a boolean on the push
+    // route would let a client that mis-sets it type where it meant to stop -- with the same answer,
+    // so nobody would notice. `Write`, intersected per session like every other product route.
+    FederationRoute {
+        path: "/federation/sessions/{name}/interrupt",
+        method: axum::routing::MethodFilter::POST,
+        access: peers::Access::Write,
+    },
     // Removing a session on this machine, at a peer's request. `Write`, and the handler intersects
     // per session like the other two.
     FederationRoute {
@@ -1163,6 +1172,7 @@ fn federation_handler(method: axum::routing::MethodFilter, path: &str) -> axum::
         "/federation/sessions" => axum::routing::on(method, federation_sessions),
         // A path with a segment: axum's `{name}` syntax in the route, extracted in the handler.
         "/federation/sessions/{name}/prompt" => axum::routing::on(method, federation_session_prompt),
+        "/federation/sessions/{name}/interrupt" => axum::routing::on(method, federation_session_interrupt),
         "/federation/sessions/{name}" => axum::routing::on(method, federation_session_delete),
         "/federation/sessions/{name}/activity" => axum::routing::on(method, federation_session_activity),
         #[cfg(test)]
@@ -1891,6 +1901,102 @@ fn federation_session_refused() -> axum::response::Response {
 /// **Text only.** No key sequences, no permission answers, no commands: the body carries `text` and
 /// the destination is the path segment. Nothing in the body can name a different session, so a
 /// traversal spelling has nowhere to arrive.
+/// **A peer asks this machine to stop the turn running in one of its sessions.**
+///
+/// The same door as the prompt route — `write` on the effective level, the four conditions folded into
+/// one refusal — for the same reason: a peer that may type into a session may already make its turn
+/// useless, so refusing it the stop would protect the owner from the wrong thing.
+///
+/// **But this one leaves a trace and the local ESC does not**, and that asymmetry is deliberate: when a
+/// person presses ESC they were there, and when a peer stops this machine's work nobody was. An
+/// interrupt whose type the activity projection does not know would otherwise be the only destructive
+/// act in this daemon that no log records.
+async fn federation_session_interrupt(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    caller: FederationCaller,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    let registry = match peers::list_peers(&state.data_dir.join("peers")) {
+        Ok(peers) => peers,
+        Err(error) => return peer_registry_unreadable(&error),
+    };
+    let Some(record) = registry.into_iter().find(|peer| peer.fingerprint == caller.fingerprint) else {
+        return (
+            axum::http::StatusCode::CONFLICT,
+            axum::Json(serde_json::json!({
+                "error": "the peer record disappeared between the guard and this handler"
+            })),
+        )
+            .into_response();
+    };
+
+    let sessions = state.sessions.read().await;
+    // The same two questions the prompt route asks of a session, asked the same way: shared at all, and
+    // readable by this daemon at all.
+    let shared = |session: &Session| session.snapshot.get("remoteEnabled").and_then(Value::as_bool) == Some(true);
+    let readable = |session: &Session| session.snapshot.get("readOnly").and_then(Value::as_bool) != Some(true);
+    // **One expression, no early return**: the four conditions must take the same path, or the timing
+    // says which one refused.
+    let permitted = valid_session_id(&name)
+        && effective_session_level(&caller.level, grant_level(&record.meta.sessions, &name)) == "write"
+        && sessions.get(&name).is_some_and(|session| shared(session) && readable(session));
+    if !permitted {
+        return federation_session_refused();
+    }
+    let Some(command_tx) = sessions.get(&name).and_then(|session| session.command_tx.as_ref()) else {
+        return federation_session_refused();
+    };
+    // The same command the console's own ESC sends, so both doors reach the extension by one shape.
+    if command_tx
+        .send(serde_json::json!({ "type": "command", "command": { "type": "abort" } }))
+        .is_err()
+    {
+        return (
+            axum::http::StatusCode::CONFLICT,
+            axum::Json(serde_json::json!({ "error": "the session is no longer accepting input" })),
+        )
+            .into_response();
+    }
+    drop(sessions);
+
+    let entry = serde_json::json!({
+        "type": "event",
+        "event": "user.message",
+        "payload": {
+            "title": "Peer · interrupt",
+            "text": "interrupted the turn",
+            "origin": {
+                "kind": "federated",
+                "peer": record.fingerprint,
+                "label": record.meta.label,
+                "session": name,
+            },
+        },
+    });
+    let mut log = state.activity.write().await;
+    let message = log.record(&name, entry);
+    drop(log);
+    broadcast(&state, serde_json::json!({ "type": "bridge.event", "sessionId": name, "message": message }));
+
+    axum::Json(serde_json::json!({
+        // **`delivered`, never `interrupted`.** This daemon hands the command to the session's channel
+        // and the extension calls its own abort; nothing comes back. Claiming the turn stopped would be
+        // the captive-portal answer again -- a status asserting an effect nobody observed.
+        "delivered": true,
+        // **Who answered, not who asked.** The caller compares this against the peer it meant to reach:
+        // a portal answering `{"delivered":true}` under its own fingerprint would otherwise pass for the
+        // daemon it is impersonating. Same field, same reason as the prompt route's `sent`.
+        "fingerprint": state
+            .identity
+            .as_ref()
+            .map(|identity| identity.fingerprint())
+            .unwrap_or_default(),
+    }))
+    .into_response()
+}
+
 async fn federation_session_prompt(
     axum::extract::State(state): axum::extract::State<AppState>,
     axum::extract::Path(name): axum::extract::Path<String>,
@@ -3048,6 +3154,11 @@ async fn api_federation_measure(
     {
         return api_federated_peer_prompt(state, fingerprint, session, body).await;
     }
+    if let Some(rest) = tail.strip_suffix("/interrupt")
+        && let Some((fingerprint, session)) = rest.split_once("/sessions/")
+    {
+        return api_federated_peer_interrupt(axum::extract::State(state), fingerprint, session).await;
+    }
 
     let Some(fingerprint) = measured_fingerprint(&tail) else {
         // Before any lookup: a 404 would tell a caller the request was well formed and the
@@ -3833,6 +3944,83 @@ async fn bridged_session_delete(state: AppState, fingerprint: &str, session: &st
     }
 }
 
+/// **`POST /api/federation/peers/{fp}/sessions/{id}/interrupt` — the console's stop proxy.**
+///
+/// No body to forward: the destination is the path and the intention is the route. **The console cannot
+/// reach the peer itself** — that needs this daemon's Ed25519 signature — so it asks its own daemon, and
+/// its daemon asks the peer signing as itself.
+///
+/// **The answer says `delivered`, and the console must show it that way.** The peer does not wait to hear
+/// that its turn stopped, so «sent to the peer» is the true sentence and «stopped» is not.
+async fn api_federated_peer_interrupt(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    fingerprint: &str,
+    session: &str,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    if !is_fingerprint(fingerprint) || !valid_session_id(session) {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "a fingerprint is 64 lowercase hex; a session id is alphanumeric" })),
+        )
+            .into_response();
+    }
+    let registry = match peers::list_peers(&state.data_dir.join("peers")) {
+        Ok(peers) => peers,
+        Err(error) => return peer_registry_unreadable(&error),
+    };
+    let Some(peer) = registry.into_iter().find(|peer| peer.fingerprint == fingerprint) else {
+        return (
+            axum::http::StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({ "error": "no peer with that fingerprint is registered" })),
+        )
+            .into_response();
+    };
+    let (Some(endpoint), Some(identity)) = (peer.meta.endpoint.clone(), state.identity.clone()) else {
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(serde_json::json!({
+                "error": "no endpoint for this peer, so there is nowhere to send it"
+            })),
+        )
+            .into_response();
+    };
+    let expected = peer.fingerprint.clone();
+    let session_owned = session.to_string();
+    let answer = tokio::task::spawn_blocking(move || {
+        federation_client::sessions_interrupt(
+            &endpoint,
+            &identity,
+            &expected,
+            &session_owned,
+            FEDERATION_PROBE_TIMEOUT,
+        )
+    })
+    .await;
+
+    match answer {
+        Ok(Ok(())) => axum::Json(serde_json::json!({ "delivered": true })).into_response(),
+        // The peer's own status, unchanged -- including its 404, which never says which of the four
+        // conditions refused.
+        Ok(Err(federation_client::CallFailure::Refused(status))) => (
+            axum::http::StatusCode::from_u16(status).unwrap_or(axum::http::StatusCode::BAD_GATEWAY),
+            axum::Json(serde_json::json!({ "error": "the peer refused the request" })),
+        )
+            .into_response(),
+        Ok(Err(error)) => (
+            axum::http::StatusCode::BAD_GATEWAY,
+            axum::Json(serde_json::json!({ "error": format!("{error:?}") })),
+        )
+            .into_response(),
+        Err(_) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": "the request task did not finish" })),
+        )
+            .into_response(),
+    }
+}
+
 /// **`POST /api/federation/peers/{fp}/sessions/{id}/prompt` — the console's write proxy.**
 ///
 /// The mirror of [`api_federated_peer_activity`], and for the same reason: the federated prompt route
@@ -4055,6 +4243,13 @@ const BRIDGED_OPERATIONS: &[BridgedOperation] = &[
         access: peers::Access::Write,
     },
     BridgedOperation {
+        /// A stop, not a message: it carries no text and writes nothing into the session.
+        suffix: "interrupt",
+        federated: "/federation/sessions/{name}/interrupt",
+        method: axum::routing::MethodFilter::POST,
+        access: peers::Access::Write,
+    },
+    BridgedOperation {
         // The session itself: removing it on the peer. `write`, because it changes that machine.
         suffix: "",
         federated: "/federation/sessions/{name}",
@@ -4097,6 +4292,18 @@ async fn device_bridged_prompt(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
 
+    // **The same suffix dispatch as the console**, because the phone loads the same UI: a route that
+    // exists on one surface and not the other is a button that works at a desk and fails on a train.
+    if let Some(rest) = tail.strip_suffix("/interrupt") {
+        let Some((fingerprint, session)) = rest.split_once("/sessions/") else {
+            return (
+                axum::http::StatusCode::NOT_FOUND,
+                axum::Json(serde_json::json!({ "error": "no such route" })),
+            )
+                .into_response();
+        };
+        return api_federated_peer_interrupt(axum::extract::State(state), fingerprint, session).await;
+    }
     let Some(rest) = tail.strip_suffix("/prompt") else {
         return (
             axum::http::StatusCode::NOT_FOUND,
