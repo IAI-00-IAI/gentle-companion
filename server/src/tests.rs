@@ -2578,6 +2578,12 @@ fn the_route_list_is_the_only_place_a_route_is_declared() {
         writes,
         vec![
             "/federation/sessions/{name}/prompt",
+            // **Stopping the turn in one of this machine's sessions, at a peer's request.** `Write`:
+            // a peer that may type into a session may already make its turn useless, so refusing it
+            // the stop would protect the owner from the wrong thing. It intersects per session like
+            // the other two, and unlike the local ESC it leaves a trace -- because here the owner was
+            // not standing in front of the screen.
+            "/federation/sessions/{name}/interrupt",
             // Removing a session on this machine, at a peer's request: `Write`, and it intersects
             // per session like the other two.
             "/federation/sessions/{name}",
@@ -6842,12 +6848,12 @@ fn every_bridged_operation_names_a_declared_federated_route() {
             operation.suffix, operation.access, declared.access
         );
     }
-    // And the three rows are the three approved, so a silent addition is visible here too.
+    // And the rows are the ones approved, so a silent addition is visible here too.
     let suffixes: Vec<&str> = crate::BRIDGED_OPERATIONS.iter().map(|op| op.suffix).collect();
     assert_eq!(
         suffixes,
-        vec!["activity", "prompt", ""],
-        "the approved table is feed, prompt and remove: {:?}",
+        vec!["activity", "prompt", "interrupt", ""],
+        "the approved table is feed, prompt, interrupt and remove: {:?}",
         suffixes
     );
     let _ = Access::Write; // the access comparison above is the assertion that matters
@@ -8499,4 +8505,178 @@ async fn a_return_address_from_the_console_reaches_the_peers_prefix() {
         text.ends_with(&format!(" from_session=origin-session-9 session={session}] la respuesta")),
         "the return address crossed both daemons and is not the destination: {text}"
     );
+}
+
+/// **A `read` peer cannot stop a turn, and the refusal does not say which of the four conditions did it.**
+///
+/// Interrupting destroys work in progress, so it sits behind the same door as the prompt: `write` on the
+/// **effective** level, one expression, one `404`. **A different code for «exists but not yours» would make
+/// this route an oracle over the owner's session names** — and an attacker who could probe it would learn
+/// more from a 403 than from the stop itself, which it cannot use anyway.
+#[tokio::test]
+async fn a_peer_without_write_cannot_interrupt_a_turn() {
+    let host = test_state();
+    let guest = test_state();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    host.sessions.write().await.insert(
+        "work".to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": "work", "remoteEnabled": true }),
+            command_tx: Some(tx),
+        },
+    );
+    register_peer_at_level(&host, &guest, "read", Some("http://127.0.0.1:1"));
+    let router = federation_router(host.clone());
+
+    let (status, body) = call(&router, signed_post(&guest, "/federation/sessions/work/interrupt", "{}")).await;
+    // **Two frontiers, two answers, and they answer different questions.** The global level is not a
+    // secret from the peer -- it knows what it was granted -- so refusing by level names the level and
+    // leaks nothing about sessions. `403` here, `404` for every session-level condition below.
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a read peer is refused by its own level, and told which one it needs: {body}"
+    );
+    assert!(body.contains("\"required\":\"write\""), "{body}");
+    assert!(
+        !body.contains("work"),
+        "and nothing in the answer names the session, which is the part it must not learn: {body}"
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "and nothing reached the session: a refused stop must not be delivered"
+    );
+}
+
+/// **A `write` peer whose session is narrowed to `read` gets the unified `404`, and that one must not name
+/// the reason.**
+///
+/// The level answer above is safe because it is about the caller. This one is about the owner's sessions,
+/// so all four conditions -- absent, unshared, narrowed away, invalid -- take one path and one status:
+/// **anything else would make the route an oracle over names the peer was never granted.**
+#[tokio::test]
+async fn a_session_narrowed_to_read_refuses_the_stop_without_saying_why() {
+    let host = test_state();
+    let guest = test_state();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    host.sessions.write().await.insert(
+        "work".to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": "work", "remoteEnabled": true }),
+            command_tx: Some(tx),
+        },
+    );
+    let fingerprint = register_peer_at_level(&host, &guest, "write", Some("http://127.0.0.1:1"));
+    crate::peers::set_session_grants(
+        &host.data_dir.join("peers"),
+        &fingerprint,
+        Some(vec![crate::peers::SessionGrant { id: "work".into(), level: "read".into() }]),
+    )
+    .expect("narrow the session");
+    let router = federation_router(host.clone());
+
+    let (status, body) = call(&router, signed_post(&guest, "/federation/sessions/work/interrupt", "{}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "one status for the session conditions: {body}");
+    assert!(
+        !body.contains("read") && !body.contains("narrow"),
+        "and it does not say which condition refused: {body}"
+    );
+    assert!(rx.try_recv().is_err(), "nothing reached the session");
+}
+
+/// **A `write` peer stops the turn, and the owner can see who asked — which the local ESC does not leave.**
+///
+/// The asymmetry is deliberate and it is the reason this route is not «one more route»: **when a person
+/// presses ESC they were there; when a peer stops this machine's work nobody was.** The activity
+/// projection ignores command types it does not know, so without an entry written here the only
+/// destructive act a peer can perform on this daemon would be the only one no log records.
+#[tokio::test]
+async fn a_write_peer_interrupts_and_the_owner_sees_who_did_it() {
+    let host = test_state();
+    let guest = test_state();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    host.sessions.write().await.insert(
+        "work".to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": "work", "remoteEnabled": true }),
+            command_tx: Some(tx),
+        },
+    );
+    let fingerprint = register_peer_at_level(&host, &guest, "write", Some("http://127.0.0.1:1"));
+    let router = federation_router(host.clone());
+
+    let (status, body) = call(&router, signed_post(&guest, "/federation/sessions/work/interrupt", "{}")).await;
+    assert_eq!(status, StatusCode::OK, "a write peer may stop the turn: {body}");
+
+    // **`delivered`, never `interrupted`**: this daemon hands the command over and hears nothing back, so
+    // claiming the turn stopped would be a status asserting an effect nobody observed.
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(answer["delivered"], true, "{body}");
+    // **Who answered**, so the caller can tell the peer apart from whatever else answers on that address.
+    assert_eq!(
+        answer["fingerprint"],
+        host.identity.as_ref().expect("identity").fingerprint(),
+        "the answer carries the responder's fingerprint: {body}"
+    );
+    assert!(
+        answer.get("interrupted").is_none(),
+        "the word must not appear at all: {body}"
+    );
+
+    // What the extension receives is the same command the console's own ESC sends.
+    let delivered = rx.try_recv().expect("the abort reached the session");
+    assert_eq!(delivered["command"]["type"], "abort", "{delivered}");
+
+    // And the trace the owner can read.
+    let (status, body) = call(
+        &local_router(host.clone()),
+        get("/api/sessions/work/activity", None, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body.contains("Peer · interrupt"),
+        "the owner must be able to see that someone else stopped the turn: {body}"
+    );
+    assert!(
+        body.contains(&fingerprint[..8]) || body.contains(&fingerprint),
+        "and who did it, by fingerprint: {body}"
+    );
+}
+
+/// **The console's stop proxy reaches the peer, and answers `delivered` rather than claiming a stop.**
+///
+/// The browser cannot call the peer: that needs this daemon's signing key. So the console asks its own
+/// daemon and its daemon asks the peer. **A route without this half is a button that works in the tests and
+/// nowhere else** -- the half that gets left out when the work is split.
+#[tokio::test]
+async fn the_console_stop_proxy_reaches_the_peer() {
+    let console = test_state();
+    let peer = test_state();
+    let session = "01a27259-55a5-73ee-9866-ad17b0df5aed";
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    peer.sessions.write().await.insert(
+        session.to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": session, "remoteEnabled": true }),
+            command_tx: Some(tx),
+        },
+    );
+    let peer_address = serve(federation_router(peer.clone())).await;
+    register_peer_at_level(&peer, &console, "write", Some("http://127.0.0.1:1"));
+    let fingerprint = register_peer_at_level(&console, &peer, "write", Some(&format!("http://{peer_address}")));
+
+    let path = format!("/api/federation/peers/{fingerprint}/sessions/{session}/interrupt");
+    let request = request("POST", &path, Some(CONSOLE_ORIGIN), None)
+        .header("content-type", "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    let (status, body) = call(&local_router(console.clone()), request).await;
+    assert_eq!(status, StatusCode::OK, "the proxy accepts the stop: {body}");
+    assert!(body.contains("\"delivered\":true"), "and says delivered: {body}");
+
+    // Read on the side that received it.
+    let delivered = rx.try_recv().expect("the abort reached the peer's session");
+    assert_eq!(delivered["command"]["type"], "abort", "{delivered}");
 }
