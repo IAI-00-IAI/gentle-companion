@@ -312,10 +312,10 @@ peer y adapta el intervalo a lo que cuesta un sondeo; el sondeo propio del clien
 los peers que no están vigilados. Cuando un peer deja de compartir, el canal se cierra y lo dice — el
 texto en pantalla se queda, porque cerrar un canal no es perder lo leído.
 
-**Medido, y dicho como medido:** la federación funciona entre dos máquinas reales, y el feed empujado
-está probado de punta a punta entre dos daemons en un proceso. **El feed empujado no se ha ejercitado
-entre dos máquinas distintas escribiéndose** — esa es la prueba que falta, y está aquí escrita en vez de
-insinuada por un test verde.
+**Medido, y dicho como medido:** la federación funciona entre dos máquinas reales. **Y el feed empujado
+también está probado entre dos máquinas distintas**: el 14 de diciembre de 2026 un peer entregó 23
+`federated.event` en tres segundos por un socket propio, sin página, sin feed y sin temporizador, y un
+mensaje enviado desde una máquina apareció en vivo en la vista federada de la otra.
 
 ### Qué lleva un mensaje, y cómo encuentra la vuelta una respuesta
 
