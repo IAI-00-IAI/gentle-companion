@@ -63,7 +63,10 @@ código modificado a quien lo usa. Ejecutarlo sin modificar, para ti o para tu e
 
     gentle-shell install npm:gentle-companion
 
-o directamente desde git:
+**Ese nombre todavía no está en el registro de npm.** La release existe y está etiquetada, pero publicarla está
+bloqueado del lado del registro, así que **mientras eso siga así, la línea `npm:` de arriba no instala nada** —
+y empezará a funcionar el día que el paquete se publique, sin cambiar la instrucción. **Mientras tanto, la
+línea de abajo instala el mismo 0.9.0 desde el repositorio**, que es donde está la etiqueta:
 
     gentle-shell install git:github.com/IAI-00-IAI/gentle-companion
 

@@ -64,7 +64,10 @@ nothing of you.
 
     gentle-shell install npm:gentle-companion
 
-or straight from git:
+**That name is not on the npm registry yet.** The release exists and is tagged, but publishing it is blocked
+on the registry side, so **until it resolves the `npm:` line above installs nothing** — and it will start
+working the day the package is published, without a new instruction. **Meanwhile the line below installs the
+same 0.9.0 from the repository**, which is where the tag lives:
 
     gentle-shell install git:github.com/IAI-00-IAI/gentle-companion
 
