@@ -49,6 +49,19 @@ Screenshots use demo sessions, not private conversation data, and are regenerate
 
 ## Install
 
+**Requirements:** Node **22.19+** — the same floor Gentle Shell 1.4.0 declares — and stable Rust only when
+you build from source; the npm package ships the daemon binary, so installing needs no toolchain.
+
+**Two packages, two versions, and neither is «the newer one».** Companion is **0.9.0**. The channel between
+agents is **Gentle Intercom, 0.20.0**, distributed from [its own
+repository](https://github.com/IAI-00-IAI/gentle-intercom) — **not from npm**, and its README carries the
+install line. Separate releases, separate lifecycles: upgrading Companion does not move the intercom, and the
+intercom does not require a particular Companion version beyond what its own README declares.
+
+**Licence:** [AGPL-3.0](LICENSE). If you serve a modified Companion over a network, the AGPL asks you to
+offer that modified source to the people using it. Running it unmodified, for yourself or your team, asks
+nothing of you.
+
     gentle-shell install npm:gentle-companion
 
 or straight from git:
@@ -301,6 +314,28 @@ closing a channel is not the same as losing what was read.
 is tested end to end between two daemons in one process. **The pushed feed has not been exercised
 between two separate machines writing to each other** — that is the remaining proof, and it is written
 here rather than implied by a green test.
+
+### What a message carries, and how an answer finds its way back
+
+A federated prompt arrives with two identifiers the **receiving** daemon writes into the text, from the
+payload it has just verified: `ask=<id>` when the message answers a question, and `from_session=<id>` — the
+sender's own session — so a reply has somewhere to go that is not the session it just arrived in. **Both are
+absent when there is nothing to say**: a message that answers nothing, or a sender that does not know which
+session it is writing from, carries no field rather than an empty one. **The receiver never invents a return
+address**; it says the message carries none, and an answer that has no address is refused instead of sent
+somewhere plausible.
+
+### The channel between agents is a separate package
+
+Companion federates sessions on its own: two daemons pair, and a shared session is visible and operable with
+no other package installed. The **agent-to-agent channel** — the one that lets an agent on one machine ask a
+question and have the answer come back matched to it — is [Gentle Intercom](https://github.com/IAI-00-IAI/gentle-intercom). **Without it, federation still works**;
+with it, an answer can find the question it belongs to.
+
+**Measured, and stated as measured:** the transport is proven — a peer writes into a shared session and the
+daemon on the other machine injects it. **The correlation is not yet proven end to end between two
+machines**: the fields are asserted in tests, and the two-machine round trip is the proof still missing. It
+is written here rather than implied by a green suite.
 
 **To set it up, follow [Federating two Companion daemons](docs/federating-nodes.md)** — the steps that
 were actually executed, each command with the output to expect, and the four traps that each cost a
