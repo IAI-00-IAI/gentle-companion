@@ -8680,3 +8680,42 @@ async fn the_console_stop_proxy_reaches_the_peer() {
     let delivered = rx.try_recv().expect("the abort reached the peer's session");
     assert_eq!(delivered["command"]["type"], "abort", "{delivered}");
 }
+
+/// **`version` stays the release, and the artefact identity goes in `build` — the split is load-bearing.**
+///
+/// `src/daemon.ts` decides whether the daemon it found is the one it shipped with by comparing
+/// `context.version === expectedVersion`. **Putting the commit inside `version` would make every running
+/// daemon look out of date, and the extension would restart it on every load** — a defect introduced by a
+/// field added to be helpful.
+///
+/// So this test defends the shape, not the value: **`version` equals the package version exactly, and
+/// `build` begins with it** so a caller reading either sees one consistent pair.
+#[tokio::test]
+async fn context_keeps_version_exact_and_puts_the_source_in_build() {
+    let state = test_state();
+    let (status, body) = call(&local_router(state.clone()), get("/api/context", None, None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+
+    // The comparison the extension makes: exact equality with the package version, nothing appended.
+    assert_eq!(
+        answer["version"],
+        env!("CARGO_PKG_VERSION"),
+        "`version` must stay exactly the package version, or the extension thinks every daemon is stale: {body}"
+    );
+    let build = answer["build"].as_str().expect("build is a string");
+    assert!(
+        build.starts_with(env!("CARGO_PKG_VERSION")),
+        "`build` starts with the same version, so the two never disagree: {body}"
+    );
+    // When the build knew its source, the line carries it; when it did not (a tarball, no git), the line is
+    // the version alone rather than a placeholder nobody could check.
+    if crate::SOURCE.is_some() {
+        assert!(
+            build.contains('(') && build.ends_with(')'),
+            "with a source, the line is `version (source)`: {body}"
+        );
+    } else {
+        assert_eq!(build, env!("CARGO_PKG_VERSION"), "{body}");
+    }
+}
