@@ -150,6 +150,53 @@
    * the body would be a second claim about where this goes. The origin prefix is written by the
    * daemon that RECEIVES, so it is neither built nor seen here.
    */
+  /**
+   * Stop the turn running on the other machine (CODY `713032e`, the federated `interrupt` route).
+   *
+   * The console cannot see whether a turn is running there: the federated aggregate carries a level
+   * and a session list, never a status, and inventing one from recent activity would be a guess
+   * dressed as a fact. So the control is offered to a `write` peer and says what it can promise --
+   * delivery, never effect. The peer's daemon pushes the abort into its session's queue and learns
+   * nothing back, so `delivered` is the whole truth it has.
+   *
+   * If the peer answers 403 it named the level it wants (`{"level":"read","required":"write"}`),
+   * which is not a secret: the peer knows what it granted us. A 404 stays unified on purpose -- it
+   * is the one answer that would otherwise describe the owner's sessions -- so the console says the
+   * honest sentence instead of guessing which of the four conditions failed.
+   */
+  let stopping = $state(false);
+  let stopDelivered = $state(false);
+  let stopFailure = $state<{ kind: 'needs-write' | 'gone' | 'other'; text: string } | null>(null);
+
+  async function interrupt(): Promise<void> {
+    if (!canWrite || stopping) return;
+    stopping = true;
+    stopDelivered = false;
+    stopFailure = null;
+    try {
+      const answer = await companion.request<{ delivered?: boolean }>(
+        '/api/federation/peers/' + encodeURIComponent(fingerprint) +
+          '/sessions/' + encodeURIComponent(sessionId) + '/interrupt',
+        { method: 'POST' }
+      );
+      // Read by equality, not truthiness: a body without the field is "the peer did not say".
+      stopDelivered = answer.delivered === true;
+      if (!stopDelivered) stopFailure = { kind: 'other', text: t('sessions.federated.stop.no-ack') };
+    } catch (cause) {
+      const status = cause instanceof ApiError ? cause.status : 0;
+      const message = cause instanceof Error ? cause.message : String(cause);
+      stopFailure =
+        status === 403 ? { kind: 'needs-write', text: message }
+        : status === 404 ? { kind: 'gone', text: message }
+        : { kind: 'other', text: message };
+      // A 404 says the peer no longer offers this session; the list is re-read so the row can stop
+      // offering it too, instead of leaving a control over something that is not there.
+      if (status === 404) void load();
+    } finally {
+      stopping = false;
+    }
+  }
+
   async function send(): Promise<void> {
     const text = draft.trim();
     if (text === '' || sending) return;
@@ -566,11 +613,32 @@
         <button type="submit" class="btn btn-primary" disabled={sending || draft.trim() === ''}>
           {sending ? t('sessions.federated.write.sending') : t('sessions.federated.write.action')}
         </button>
+        <!-- Beside Send because it acts on the same session, and only for a `write` peer: for a
+             `read` peer the route answers 403, so offering it would promise what the door refuses. -->
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm stop-turn"
+          disabled={stopping || sending}
+          title={t('sessions.federated.stop.hint', { peer })}
+          aria-label={t('sessions.federated.stop.hint', { peer })}
+          onclick={() => void interrupt()}
+        >{stopping ? t('sessions.federated.stop.sending') : t('sessions.federated.stop')}</button>
       </div>
       {#if sent}
         <!-- Said plainly: "sent" here means it reached the other machine's session, and the origin
              prefix on that line is written there, not here. -->
         <p class="hint" role="status">{t('sessions.federated.write.sent', { peer })}</p>
+      {/if}
+      {#if stopDelivered}
+        <!-- "Delivered" is the whole claim. The peer pushes the abort into its queue and reports
+             nothing back, so saying "stopped" would assert an effect nobody observed. -->
+        <p class="hint" role="status">{t('sessions.federated.stop.delivered', { peer })}</p>
+      {/if}
+      {#if stopFailure !== null}
+        <div class="blocked" role="alert">
+          <strong>{t(stopFailure.kind === 'needs-write' ? 'sessions.federated.stop.needs-write' : stopFailure.kind === 'gone' ? 'sessions.federated.stop.gone' : 'sessions.federated.error.other')}</strong>
+          <code class="mono backend">{stopFailure.text}</code>
+        </div>
       {/if}
       {#if sendFailure !== null}
         <div class="blocked" role={sendFailure.kind === 'no-endpoint' ? 'status' : 'alert'}>
