@@ -23,6 +23,20 @@
   import { t, langStore } from './i18n.svelte.ts';
   import { sessionLevelKey, type PeerSessionsFetch } from '#lib/federation-sessions.ts';
 
+  /**
+   * The four words the light can say, written out.
+   *
+   * A map rather than `'…light.' + fetch`, because a concatenated key cannot be checked: the suite
+   * that verifies every key rendered into an attribute found the prefix and nothing after it, and
+   * it was right to complain -- a key built at runtime is a key nobody can prove exists.
+   */
+  const LIGHT_KEY: Record<PeerSessionsFetch, string> = {
+    answered: 'sessions.federated.light.answered',
+    unreachable: 'sessions.federated.light.unreachable',
+    'not-federation': 'sessions.federated.light.not-federation',
+    unknown: 'sessions.federated.light.unknown'
+  };
+
   let {
     /** The node this session lives on, already resolved to a readable label. */
     peer,
@@ -107,8 +121,8 @@
         class="badge light {fetch}"
         data-testid="peer-light-{fingerprint}"
         role="img"
-        aria-label={t('sessions.federated.light.' + fetch, { peer })}
-        title={t('sessions.federated.light.' + fetch, { peer })}
+        aria-label={t(LIGHT_KEY[fetch], { peer })}
+        title={t(LIGHT_KEY[fetch], { peer })}
       ></span>
       <span class="badge level" class:write={level === 'write'} title={t(sessionLevelKey(level) + '.hint')}>
         {t(sessionLevelKey(level), { peer })}

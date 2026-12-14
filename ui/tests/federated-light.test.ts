@@ -19,7 +19,11 @@ const i18n = readFileSync(new URL('../src/lib/i18n.svelte.ts', import.meta.url),
 test('the row draws the light from the peer fetch state, never from a guess', () => {
   assert.match(row, /fetch = 'unknown',/, 'a missing field is "I cannot tell", not "online"');
   assert.match(row, /class="badge light \{fetch\}"/, 'the class carries the state');
-  assert.match(row, /aria-label=\{t\('sessions\.federated\.light\.' \+ fetch, \{ peer \}\)\}/, 'and the name is in the DOM');
+  // A map of literal keys, not `'…light.' + fetch`: the suite that proves every attribute key
+  // exists found the concatenated prefix and nothing after it, and it was right -- a key built at
+  // runtime is a key nobody can verify. This assertion moved with the code for the same reason.
+  assert.match(row, /aria-label=\{t\(LIGHT_KEY\[fetch\], \{ peer \}\)\}/, 'and the name is in the DOM');
+  assert.match(row, /const LIGHT_KEY: Record<PeerSessionsFetch, string>/, 'written out, so it can be checked');
   assert.match(row, /role="img"/, 'a dot is announced as an image with a name');
 });
 
