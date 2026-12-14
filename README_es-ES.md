@@ -49,9 +49,24 @@ Las capturas de pantalla usan sesiones de demostración, no datos de conversaci�
 
 ## Instalación
 
+**Requisitos:** Node **22.19+** — el mismo mínimo que declara Gentle Shell 1.4.0 — y Rust estable sólo si
+compilas desde el código; el paquete npm trae el binario del daemon, así que instalar no necesita toolchain.
+
+**Dos paquetes, dos versiones, y ninguna es «la más nueva».** Companion va por la **0.9.0**. El canal entre
+agentes es **Gentle Intercom, 0.20.0**, distribuido desde [su propio
+repositorio](https://github.com/IAI-00-IAI/gentle-intercom) — **no desde npm**, y su README lleva la línea de
+instalación. Son releases separadas con vidas separadas: actualizar Companion no mueve el intercom, y el
+intercom no exige una versión concreta de Companion más allá de lo que declare su propio README.
+
+**Licencia:** [AGPL-3.0](LICENSE). Si sirves un Companion modificado por red, la AGPL te pide ofrecer ese
+código modificado a quien lo usa. Ejecutarlo sin modificar, para ti o para tu equipo, no te pide nada.
+
     gentle-shell install npm:gentle-companion
 
-o directamente desde git:
+**Ese nombre todavía no está en el registro de npm.** La release existe y está etiquetada, pero publicarla está
+bloqueado del lado del registro, así que **mientras eso siga así, la línea `npm:` de arriba no instala nada** —
+y empezará a funcionar el día que el paquete se publique, sin cambiar la instrucción. **Mientras tanto, la
+línea de abajo instala el mismo 0.9.0 desde el repositorio**, que es donde está la etiqueta:
 
     gentle-shell install git:github.com/IAI-00-IAI/gentle-companion
 
@@ -301,6 +316,29 @@ texto en pantalla se queda, porque cerrar un canal no es perder lo leído.
 está probado de punta a punta entre dos daemons en un proceso. **El feed empujado no se ha ejercitado
 entre dos máquinas distintas escribiéndose** — esa es la prueba que falta, y está aquí escrita en vez de
 insinuada por un test verde.
+
+### Qué lleva un mensaje, y cómo encuentra la vuelta una respuesta
+
+Un prompt federado llega con dos identificadores que escribe el daemon que **recibe**, copiados del payload
+que acaba de verificar: `ask=<id>` cuando el mensaje contesta a una pregunta, y `from_session=<id>` — la
+sesión del que escribe — para que una respuesta tenga a dónde volver que no sea la sesión en la que acaba de
+llegar. **Los dos faltan cuando no hay nada que decir**: un mensaje que no contesta a nada, o un emisor que
+no sabe desde qué sesión escribe, no lleva campo en vez de llevar uno vacío. **El receptor no inventa una
+dirección de vuelta**: dice que el mensaje no trae ninguna, y una respuesta sin dirección se niega en vez de
+enviarse a un sitio plausible.
+
+### El canal entre agentes es otro paquete
+
+Companion federa sesiones por sí solo: dos daemons se emparejan, y una sesión compartida se ve y se opera sin
+instalar nada más. El **canal entre agentes** — el que permite que un agente de una máquina pregunte y que la
+respuesta vuelva casada con su pregunta — es [Gentle Intercom](https://github.com/IAI-00-IAI/gentle-intercom).
+**Sin él, la federación sigue funcionando**; con él, una respuesta puede encontrar la pregunta a la que
+pertenece.
+
+**Medido, y dicho como medido:** el transporte está probado — un peer escribe en una sesión compartida y el
+daemon de la otra máquina lo inyecta. **La correlación no está probada de punta a punta entre dos máquinas**:
+los campos están asertados en los tests, y el viaje de ida y vuelta entre dos máquinas es la prueba que falta.
+Está escrito aquí en vez de insinuado por una suite verde.
 
 **Para montarlo, sigue [Federar dos daemons de Companion](docs/federating-nodes_es-ES.md)** — los pasos
 que se ejecutaron de verdad, cada comando con la salida que hay que esperar, y las cuatro trampas que
