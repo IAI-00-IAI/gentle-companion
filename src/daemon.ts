@@ -163,12 +163,32 @@ export async function resolveDaemonBinary(log: DaemonLog) {
   }
 }
 
+/**
+ * **The PID goes into the lock and the handle is closed on every path.**
+ *
+ * `close()` used to sit on the happy path only: if `writeFile` threw, the outer `catch` swallowed it and the
+ * `FileHandle` was dropped unclosed. **Node 22 turns a handle collected without being closed into an uncaught
+ * exception**, which kills the host process — so a lock that could not be written became a Pi session that died
+ * minutes later, with nothing left to connect the two events. **A leaked handle is not a warning; it is a
+ * delayed exit.**
+ */
+export async function writeLockPid(
+  handle: { writeFile(data: string): Promise<unknown>; close(): Promise<void> },
+  pid: string,
+) {
+  try {
+    await handle.writeFile(pid);
+  } finally {
+    // Not conditional, and not after the `try`: the close is what keeps the process alive.
+    await handle.close();
+  }
+}
+
 async function acquireLock() {
   const lock = join(tmpdir(), "pi-companion-spawn.lock");
   try {
     const handle = await open(lock, "wx");
-    await handle.writeFile(String(process.pid));
-    await handle.close();
+    await writeLockPid(handle, String(process.pid));
     return async () => { await rm(lock, { force: true }); };
   } catch {
     try {
@@ -207,6 +227,24 @@ async function waitForDaemonDown(ms: number, old: DaemonContext) {
     await new Promise(resolve => setTimeout(resolve, 200));
   }
   return false;
+}
+
+/**
+ * **The version a `--version` line reports, with its build suffix allowed.**
+ *
+ * The line is `gentle-companion-server <version>` and, since the binary can name its source, sometimes
+ * `gentle-companion-server <version> (<commit>)`. The guard that calls this used to compare the whole line for
+ * exact equality, so **adding the suffix made it reject every binary it was supposed to accept** — a value
+ * extended on one side and read as a fixed string on the other.
+ *
+ * **Parsing the token, not the sentence:** the second word is the version and it is the same word whether or not
+ * a commit follows. Anything else — another program's output, a wrapper, a truncated line — yields `undefined`,
+ * which the caller must treat as «not the daemon I expect».
+ */
+export function parseServerVersion(stdout: string): string | undefined {
+  const words = stdout.trim().split(/[\s()]+/).filter(Boolean);
+  if (words.length < 2 || words[0] !== "gentle-companion-server") return undefined;
+  return /^\d+\.\d+\.\d+$/.test(words[1]) ? words[1] : undefined;
 }
 
 export function versionAtLeast(actual: string | undefined, expected: string): boolean {
@@ -263,7 +301,9 @@ export async function ensureDaemon(log: DaemonLog) {
     // Download and validate before touching the healthy running process.
     const binary = await resolveDaemonBinary(log);
     const { stdout } = await execFileAsync(binary, ["--version"], { timeout: 10_000 });
-    if (stdout.trim() !== "gentle-companion-server " + expectedVersion) {
+    // The suffix the binary may append names its source; it is not part of the version, so the comparison is
+    // on the version token rather than on the line.
+    if (parseServerVersion(stdout) !== expectedVersion) {
       throw new Error("replacement daemon version does not match installed extension v" + expectedVersion);
     }
     let managed = false;

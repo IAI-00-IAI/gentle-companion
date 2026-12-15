@@ -81,7 +81,26 @@ export type SessionSnapshot = {
   connectedAt: string;
   /** Questions waiting for an answer. Kept in the snapshot so late-joining browsers see them. */
   asks: AskRequest[];
+  /**
+   * **Questions other machines are waiting on us to answer**, reported by the intercom extension.
+   *
+   * **A separate field from `asks`, and the separation is the substance:** `asks` holds questions the local
+   * console asked a human, keyed by a request id minted here. These are questions a peer asked and our agent
+   * may answer, keyed by `(peer fingerprint, ask id)` — **the id is the peer's, not ours.** Writing both into
+   * one field would have one producer overwrite the other, silently, whenever the two kinds of question
+   * overlapped in time.
+   */
+  federatedAsks?: FederatedAsk[];
 };
+
+/**
+ * One question another machine is waiting on.
+ *
+ * **`peer` is the signing fingerprint**, not the label: a label is presentation, proposed by the peer at
+ * pairing time and renameable, and **a key of identity that depends on a presentation leaves questions
+ * orphaned the day someone renames.** `session` is local and only for showing where it arrived.
+ */
+export type FederatedAsk = { peer: string; ask: string; session: string };
 
 export type GitWorktree = { path: string; branch: string; changedFiles: number | null; stagedFiles: number | null; unstagedFiles: number | null; error?: string };
 export type GitChanges = { scope?: 'session'; diff: string; files: { path: string; untracked: boolean }[]; worktree: string; branch: string; worktrees: GitWorktree[]; warnings: string[] };

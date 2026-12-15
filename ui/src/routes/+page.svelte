@@ -18,7 +18,7 @@
   import AutomationTable from '#lib/AutomationTable.svelte';
   import PullToRefresh from '#lib/PullToRefresh.svelte';
   import { errorMessage } from '#lib/toast.svelte.ts';
-  import type { Automation } from '#lib/types.ts';
+  import type { Automation, Session } from '#lib/types.ts';
   import SessionCard from '#lib/SessionCard.svelte';
   import SessionTable from '#lib/SessionTable.svelte';
   import { companion } from '#lib/companion.svelte.ts';
@@ -30,10 +30,19 @@
   let DotField = $state<Component<any> | null>(null);
 
   const live = $derived(companion.sessions.filter((session) => session.status !== 'stopped'));
-  const needsAnswer = $derived(live.filter((session) => companion.pendingAsks(session.id) > 0));
+  /**
+   * Sessions where the person reading has to do something, whichever machine asked.
+   *
+   * It used to be local questions only, and a question a peer left for us fell through to the
+   * running table -- which carries no badge for it, so the field arrived and lit nothing. A
+   * federated ask IS an answer owed here: the count is the peer's, the act is ours.
+   */
+  const owesAnswer = (session: Session) =>
+    companion.pendingAsks(session.id) > 0 || companion.federatedAsks(session.id).length > 0;
+  const needsAnswer = $derived(live.filter(owesAnswer));
   let runningFilter = $state<'all' | 'active' | 'idle'>('all');
   const liveNow = $derived(
-    live.filter((session) => companion.pendingAsks(session.id) === 0 && (runningFilter === 'all' || session.status === runningFilter))
+    live.filter((session) => !owesAnswer(session) && (runningFilter === 'all' || session.status === runningFilter))
       .sort((a, b) => Number(b.status === 'active') - Number(a.status === 'active'))
       .slice(0, 6)
   );

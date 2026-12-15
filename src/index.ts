@@ -98,6 +98,10 @@ export default function companionExtension(pi: ExtensionAPI) {
 
   // Task providers can publish complete, session-local snapshots without a Jar dependency.
   pi.events?.on('companion:tasks', value => bridge.ingestTasks(value));
+  // **The intercom's channel for federated questions, on the same bus and in the same form.** The names are
+  // literal strings, so `gentle-intercom.pending` and `gentle-intercom:pending` are two different channels and
+  // a mismatch fails silently -- the event simply never arrives. The colon is the form this file already uses.
+  pi.events?.on('gentle-intercom:pending', value => bridge.ingestFederatedPending(value));
 
   pi.on("session_start", (_event, ctx) => {
     // Restore only this session's explicit opt-in, never the previous session's.

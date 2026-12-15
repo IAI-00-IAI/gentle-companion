@@ -9,6 +9,17 @@
 
   let { session, highlighted = false }: { session: Session; highlighted?: boolean } = $props();
   const waiting = $derived(companion.pendingAsks(session.id));
+
+  /**
+   * Questions a peer left for us on this session: a different count, with the opposite direction.
+   *
+   * `waiting` is «someone here is waiting on that machine». This is «another machine is waiting on
+   * you». Two badges that both said «questions» would be two names for two things, and the reader
+   * could not tell which one needs them.
+   */
+  const federatedWaiting = $derived(companion.federatedAsks(session.id));
+  /** The machine that asked, as a fact: the first fingerprint, shortened. Labels are presentation. */
+  const federatedPeer = $derived(federatedWaiting[0]?.peer ?? '');
   const title = $derived(sessionTitle(session));
 $effect(() => { $langStore; });
 </script>
@@ -35,9 +46,24 @@ $effect(() => { $langStore; });
       <div><dt>{t('session.started')}</dt><dd>{relativeTime(session.connectedAt)}</dd></div>
       <div><dt>{t('session.sharing')}</dt><dd>{session.remoteEnabled ? t('session.sharing.shared') : t('session.sharing.local')}</dd></div>
     </dl>
-    {#if waiting || session.status === 'stopped'}
+    <!-- THREE reasons for the foot, not two. `waiting` counts local questions and `stopped` offers
+         the archive action; a federated ask needs neither, so with two conditions the badge below
+         was inside a block that never rendered -- correct, and absent from the DOM. Measured by ORQ:
+         idle session, no local questions, the field in the snapshot, and nothing on screen. -->
+    {#if waiting || session.status === 'stopped' || federatedWaiting.length > 0}
       <div class="row-foot">
         {#if waiting}<p class="questions"><Icon name="question" size={15} /><span class="badge count">{waiting}</span><strong>{waiting === 1 ? t('session.questions.1') : t('session.questions.plural')}</strong></p>{/if}
+        {#if federatedWaiting.length > 0}
+          <!-- Its own sentence, because its meaning is the opposite of the badge above: this one
+               waits on the person reading, not on the other machine. The fingerprint identifies it;
+               a label would be presentation and may not resolve on this console. -->
+          <p class="questions federated">
+            <Icon name="question" size={15} />
+            <span class="badge count">{federatedWaiting.length}</span>
+            <strong>{t(federatedWaiting.length === 1 ? 'session.questions.federated.1' : 'session.questions.federated.plural')}</strong>
+            {#if federatedPeer !== ''}<code class="mono peer-tail" title={federatedPeer}>{federatedPeer.slice(0, 8)}</code>{/if}
+          </p>
+        {/if}
         {#if session.status === 'stopped'}<div class="row-actions"><ArchiveSession {session} /></div>{/if}
       </div>
     {/if}
