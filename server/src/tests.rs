@@ -8822,3 +8822,210 @@ async fn a_message_that_asks_nothing_has_no_ask_key() {
         "and no sender session means the same: {origin}"
     );
 }
+
+/// **A re-read window may replace the store only when it covers it — identity, not size.**
+///
+/// The store grows from two sources that are not in step: bridge deltas land in memory first, and the transcript is
+/// appended by the agent. **A store can therefore hold entries the file does not have yet, and a wholesale replace in
+/// that window deletes messages that had already been shown.** They come back once written, but the feed the human
+/// was reading lost its tail — **a wall is visible; that looks like the browser failing.**
+///
+/// Counting entries would answer a different question and would be wrong the moment one transcript record derives
+/// several activity entries.
+#[test]
+fn a_window_may_replace_the_store_only_when_it_covers_it() {
+    let entry = |text: &str| serde_json::json!({ "event": "user.message", "payload": { "text": text } });
+
+    // The normal case: the window's last entry is the entry the store holds as newest.
+    assert!(
+        crate::window_covers_store(Some(&entry("b")), Some(&entry("b"))),
+        "same newest entry: the window covers the store"
+    );
+
+    // The dangerous case: the store has an entry the file has not flushed yet.
+    assert!(
+        !crate::window_covers_store(Some(&entry("a")), Some(&entry("b"))),
+        "the store is ahead of the file: replacing would delete what the reader has already seen"
+    );
+
+    // An empty store has nothing to lose.
+    assert!(
+        crate::window_covers_store(Some(&entry("a")), None),
+        "nothing stored, nothing to delete"
+    );
+
+    // A store with entries against a window with none is a file that was not flushed at all.
+    assert!(
+        !crate::window_covers_store(None, Some(&entry("b"))),
+        "an empty window must not be allowed to empty the store"
+    );
+}
+
+/// **`replace_window` installs entries that a plain `refill` would have refused, and records the frontier with them.**
+///
+/// That refusal is what left a session that grew with deltas without a frontier — and therefore with no way back
+/// into its archive: the tail page had nothing to hand the console but `hasMore: false`.
+#[test]
+fn replace_window_installs_over_existing_entries_and_records_the_frontier() {
+    let mut store = crate::activity::ActivityStore::default();
+    let session = "01a299a8-0000-7000-8000-000000000001";
+    store.record(session, serde_json::json!({ "event": "user.message", "payload": { "text": "delta" } }));
+    assert!(store.has_entries(session), "the delta is in the store");
+    assert_eq!(store.archive_offset(session), None, "and it has no frontier");
+
+    // What the refill does not do today.
+    store.refill(session, Vec::new());
+    assert!(store.has_entries(session), "`refill` refuses, which is the point of `replace_window`");
+
+    store.replace_window(
+        session,
+        [
+            serde_json::json!({ "event": "user.message", "payload": { "text": "one" } }),
+            serde_json::json!({ "event": "user.message", "payload": { "text": "two" } }),
+        ],
+        4096,
+    );
+    assert_eq!(store.archive_offset(session), Some(4096), "the frontier is written with the entries");
+    assert_eq!(store.seq(session), 2, "entries are renumbered from 1, as a fresh window is");
+    assert_eq!(
+        store.newest(session).and_then(|entry| entry["payload"]["text"].as_str().map(str::to_string)),
+        Some("two".to_string()),
+        "and the newest entry is the window's last"
+    );
+}
+
+/// **A store that grew with deltas gets its frontier back, and the tail page stops claiming nothing is behind it.**
+///
+/// This is the reported defect, end to end: a session live when the daemon started never read its transcript, so the
+/// store holds a few entries and no frontier. **The tail page then answers `hasMore: false` with no cursor about a
+/// file with megabytes behind it, and the console — correctly — stops walking.**
+///
+/// The store's newest entry is the transcript's newest, which is the condition under which a re-read window may
+/// replace it: nothing the reader has already seen can be lost.
+#[tokio::test]
+async fn a_store_that_grew_with_deltas_learns_its_frontier_on_the_first_request() {
+    let home = std::env::temp_dir().join(format!("pi-companion-tail-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    let session = "01a299a8-0000-7000-8000-0000000000ff";
+    let cwd = "/work/project";
+    // More records than one page can hold, so the store holds a suffix and the file has more behind it.
+    write_activity_transcript(&home, cwd, session, 140);
+    let state = activity_test_state(&home);
+    state.sessions.write().await.insert(
+        session.to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": session, "cwd": cwd, "remoteEnabled": true }),
+            command_tx: None,
+        },
+    );
+
+    // The deltas: what the bridge delivered, without a frontier — the state the defect leaves behind.
+    let path = crate::transcript_path(&state, session).await.expect("the transcript resolves");
+    let page = crate::read_transcript_page(&path, None, 6).await;
+    let deltas: Vec<Value> = page.records.iter().flat_map(crate::activity::transcript_entries).collect();
+    assert!(!deltas.is_empty(), "the fixture produced entries to install");
+    {
+        let mut store = state.activity.write().await;
+        for entry in &deltas {
+            store.record(session, entry.clone());
+        }
+        assert_eq!(store.archive_offset(session), None, "the defect: entries and no frontier");
+    }
+
+    let (status, body) = call(
+        &local_router(state.clone()),
+        get(&format!("/api/sessions/{session}/activity?limit=5"), None, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+
+    assert_eq!(
+        answer["hasMore"], true,
+        "the file has more behind this window, and the page has to say so: {body}"
+    );
+    let cursor = answer["next_before_offset"].as_u64();
+    assert!(
+        cursor.is_some_and(|offset| offset > 0),
+        "and hand the console a byte offset to keep walking from: {body}"
+    );
+    assert_eq!(
+        state.activity.read().await.archive_offset(session),
+        cursor,
+        "the frontier it reports is the one it recorded, so the two cannot disagree"
+    );
+
+    // And the cursor walks: asking for that offset returns older messages, not the same window.
+    let (status, older) = call(
+        &local_router(state.clone()),
+        get(&format!("/api/sessions/{session}/activity?before_offset={}", cursor.unwrap()), None, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{older}");
+    let older: serde_json::Value = serde_json::from_str(&older).expect("json");
+    assert!(
+        !older["messages"].as_array().map(Vec::is_empty).unwrap_or(true),
+        "the cursor points at real history, not at the start of the file: {older}"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// **An entry the transcript has not been flushed with yet is never replaced away.**
+///
+/// This is the protection the fix stands on: the store grows from bridge deltas, which land before the agent appends
+/// them to the transcript. **A wholesale replace in that window deletes messages that had already been shown** — they
+/// come back once written, but the feed the reader was watching lost its tail, and that looks like a browser failure
+/// rather than a wall.
+///
+/// So the request must leave the store exactly as it was: no frontier, the unflushed entry still newest, and the tail
+/// still answering what it answered before. **A wrong fix here would be invisible until someone's history moved under
+/// them.**
+#[tokio::test]
+async fn an_unflushed_entry_is_not_replaced_away_by_a_re_read_window() {
+    let home = std::env::temp_dir().join(format!("pi-companion-tail-unflushed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    let session = "01a299a8-0000-7000-8000-0000000000fe";
+    let cwd = "/work/project";
+    write_activity_transcript(&home, cwd, session, 140);
+    let state = activity_test_state(&home);
+    state.sessions.write().await.insert(
+        session.to_string(),
+        crate::Session {
+            snapshot: serde_json::json!({ "id": session, "cwd": cwd, "remoteEnabled": true }),
+            command_tx: None,
+        },
+    );
+
+    // A delta that exists only in memory: the file's last entry is `entry-139`, not this one.
+    {
+        let mut store = state.activity.write().await;
+        store.record(
+            session,
+            serde_json::json!({ "type": "event", "event": "user.message", "payload": { "title": "You", "text": "not flushed yet" } }),
+        );
+    }
+
+    let (status, body) = call(
+        &local_router(state.clone()),
+        get(&format!("/api/sessions/{session}/activity?limit=5"), None, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let store = state.activity.read().await;
+    let newest = store
+        .newest(session)
+        .and_then(|entry| entry["payload"]["text"].as_str().map(str::to_string));
+    assert_eq!(
+        newest,
+        Some("not flushed yet".to_string()),
+        "the unflushed entry is still the newest: the window did not cover it and must not have replaced it"
+    );
+    assert_eq!(
+        store.archive_offset(session),
+        None,
+        "and no frontier was recorded for a window that was not installed"
+    );
+    drop(store);
+    let _ = std::fs::remove_dir_all(&home);
+}
