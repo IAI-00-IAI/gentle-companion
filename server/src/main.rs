@@ -5406,6 +5406,40 @@ async fn transcript_path(state: &AppState, session_id: &str) -> Option<PathBuf> 
     newest.map(|(_, path)| path)
 }
 
+/// **Whether a re-read window may replace what the store already holds.**
+///
+/// The store grows from two sources and they are not in step: bridge deltas land in memory first, and the transcript
+/// is appended by the agent. **So a store can hold entries the file does not have yet, and a wholesale replace in
+/// that window deletes messages that had already been shown** — they come back once written, but the feed the human
+/// was reading lost its tail. A wall is visible; that looks like the browser failing.
+///
+/// **Identity decides, not size:** the window may replace the store only when its last derived entry is the entry
+/// the store has as its newest. A count would answer a different question and would be wrong the moment one
+/// transcript record derives several activity entries.
+fn window_covers_store(window_last: Option<&Value>, stored_newest: Option<&Value>) -> bool {
+    // **Compared without the store's own stamps.** `record` writes `seq` and, when the entry has none, `at` — so a
+    // freshly derived entry and the entry the store kept are never literally equal. Comparing the stamps would mean
+    // this test could only ever answer «no», which is the same as having no comparison at all.
+    let comparable = |entry: &Value| {
+        let mut copy = entry.clone();
+        if let Some(object) = copy.as_object_mut() {
+            // Both stamps: `seq` always, and `at` when the entry arrived without one. **Leaving either in makes this
+            // comparison answer «no» for exactly the sessions whose transcript omits a timestamp — the ones with the
+            // wall.** What is compared is the content of the newest entry, which is the identity that matters.
+            object.remove("seq");
+            object.remove("at");
+        }
+        copy
+    };
+    match (window_last, stored_newest) {
+        (Some(window_last), Some(stored_newest)) => comparable(window_last) == comparable(stored_newest),
+        // An empty store has nothing to lose, and a store with entries against an empty window has a file that was
+        // not flushed at all: keep what is in memory and try again on a later request.
+        (_, None) => true,
+        (None, Some(_)) => false,
+    }
+}
+
 async fn refill_activity_from_transcript(state: &AppState, session_id: &str) {
     // Serialize the one-time read through completion so concurrent GETs cannot race and
     // return an empty page while the first request is still loading the transcript.
@@ -5420,9 +5454,23 @@ async fn refill_activity_from_transcript(state: &AppState, session_id: &str) {
     // session that has been open since before this process started has one with nothing in it -- so
     // asking «is there a log?» skipped the refill for exactly the sessions that needed it, and the
     // feed answered empty with the transcript on disk. See `ActivityStore::has_entries`.
-    if state.activity.read().await.has_entries(session_id) || attempted.contains(session_id) { return; }
+    // **The question is «does this store have a frontier?», not «does it have entries?».** A session that grew with
+    // bridge deltas has entries and no frontier, and this guard used to send it home -- which is the wall the tail
+    // page then reports as «nothing older». The same wrong question had already been fixed twice in this function;
+    // this is the third form of it.
+    {
+        let store = state.activity.read().await;
+        if store.archive_offset(session_id).is_some() || (store.has_entries(session_id) && attempted.contains(session_id)) {
+            return;
+        }
+    }
     let Some(path) = transcript_path(state, session_id).await else { return };
-    let page = read_transcript_page(&path, None, TRANSCRIPT_TAIL_RECORDS).await;
+    // The window has to be able to cover what the store already holds, or the comparison below can only ever say no.
+    // **Read from the store rather than assuming a constant**: the size that covers today's entries is a fact about
+    // this session, not a number this file gets to choose.
+    let stored = state.activity.read().await.seq(session_id).min(usize::MAX as u64) as usize;
+    let want = TRANSCRIPT_TAIL_RECORDS.saturating_add(stored).max(TRANSCRIPT_TAIL_RECORDS);
+    let page = read_transcript_page(&path, None, want).await;
     let messages = page.records.iter().flat_map(activity::transcript_entries).collect::<Vec<_>>();
     let mut store = state.activity.write().await;
     // **`has_entries`, the same word as the guard above, and for the same reason.** This was the second
@@ -5435,17 +5483,27 @@ async fn refill_activity_from_transcript(state: &AppState, session_id: &str) {
     // `has_entries` answers both questions this condition needs: someone wrote while we were reading
     // (true -> do not overwrite), or the slot exists and holds nothing (false -> fill it). It is better
     // than a separate race check because it needs no state of its own.
-    if !store.has_entries(session_id) {
-        store.refill(session_id, messages);
-        // The frontier: the earliest byte this window covers, so a page that begins here holds
-        // nothing older. It is set in the same write as the entries, which is what keeps the two
-        // from disagreeing about which refill happened. A read that produced no entries leaves it
-        // unset rather than claiming offset 0, because 0 would read as "the whole file is in
-        // memory" and hide the archive behind a cache that holds none of it.
-        if page.records.is_empty() {
-            return;
-        }
-        store.set_archive_offset(session_id, page.page_offset);
+    // **Two paths, one question.** An empty store is filled; a store with entries and no frontier is REPLACED only
+    // when the window covers it, because the entries it holds may not be on disk yet.
+    // **Nothing to install, nothing to decide**: a read that produced no entries leaves the frontier unset rather
+    // than claiming offset 0, because 0 reads as «the whole file is in memory» and would hide an archive behind a
+    // cache that holds none of it.
+    if page.records.is_empty() {
+        return;
+    }
+    let covered = window_covers_store(messages.last(), store.newest(session_id).as_ref());
+    let replace = !store.has_entries(session_id) || covered;
+    if replace {
+        // The frontier is written with the entries, in one call: the two must never disagree about which read
+        // produced the window.
+        store.replace_window(session_id, messages, page.page_offset);
+    }
+    drop(store);
+    if !replace {
+        // **Not a failure, and not an attempt spent.** The store holds entries the transcript has not been flushed
+        // with yet; replacing now would delete messages the human has already seen. The next request tries again,
+        // and once the flush lands the window covers the store and this succeeds exactly once.
+        return;
     }
     // Marked here, not before the read: an attempt that produced nothing must not consume the
     // one chance this process gets.

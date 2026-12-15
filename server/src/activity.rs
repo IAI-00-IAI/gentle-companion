@@ -58,6 +58,15 @@ impl ActivityLog {
     /// The newest `seq` stamped here, which a page read from the archive reports so the client's
     /// live-frame filter keeps working: the archive's entries are older than anything this log
     /// counts, and a `seq` of 0 would make every live frame look newer than it is.
+    /// **The newest entry this log holds**, for comparing a window against what the store already has.
+    ///
+    /// The comparison exists because a store can hold entries the transcript has not been flushed with yet:
+    /// replacing it with a re-read window would delete messages that had already been shown. **Identity, not
+    /// size** — «the same last entry» is the question, and counting entries answers a different one.
+    pub fn newest(&self) -> Option<Value> {
+        self.messages.back().cloned()
+    }
+
     pub fn seq(&self) -> u64 {
         self.seq
     }
@@ -283,6 +292,30 @@ impl ActivityStore {
         for message in messages {
             log.record(message);
         }
+        self.logs.insert(session_id.to_string(), log);
+    }
+
+    /// The newest entry held for a session, if any.
+    pub fn newest(&self, session_id: &str) -> Option<Value> {
+        self.logs.get(session_id).and_then(ActivityLog::newest)
+    }
+
+    /// **Replace a session's window with `messages` and record where it begins, in one write.**
+    ///
+    /// Unlike [`refill`](Self::refill), this does not refuse when entries already exist: **that refusal is what left
+    /// a session that grew with deltas without a frontier, and therefore without any way back into its archive.**
+    /// The caller is responsible for having compared the window against the store first — see
+    /// `window_covers_store` in `main.rs` — because this method cannot tell whether the entries it is about to
+    /// discard are held only in memory.
+    ///
+    /// Entries are renumbered from 1, as any fresh log is. **That is safe here because paging is by byte offset in
+    /// the transcript, not by `seq`**, and the offset recorded beside the entries is the one a page from here holds.
+    pub fn replace_window(&mut self, session_id: &str, messages: impl IntoIterator<Item = Value>, offset: u64) {
+        let mut log = ActivityLog::default();
+        for message in messages {
+            log.record(message);
+        }
+        log.set_archive_offset(offset);
         self.logs.insert(session_id.to_string(), log);
     }
 
