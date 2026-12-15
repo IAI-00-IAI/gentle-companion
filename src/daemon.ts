@@ -209,6 +209,24 @@ async function waitForDaemonDown(ms: number, old: DaemonContext) {
   return false;
 }
 
+/**
+ * **The version a `--version` line reports, with its build suffix allowed.**
+ *
+ * The line is `gentle-companion-server <version>` and, since the binary can name its source, sometimes
+ * `gentle-companion-server <version> (<commit>)`. The guard that calls this used to compare the whole line for
+ * exact equality, so **adding the suffix made it reject every binary it was supposed to accept** — a value
+ * extended on one side and read as a fixed string on the other.
+ *
+ * **Parsing the token, not the sentence:** the second word is the version and it is the same word whether or not
+ * a commit follows. Anything else — another program's output, a wrapper, a truncated line — yields `undefined`,
+ * which the caller must treat as «not the daemon I expect».
+ */
+export function parseServerVersion(stdout: string): string | undefined {
+  const words = stdout.trim().split(/[\s()]+/).filter(Boolean);
+  if (words.length < 2 || words[0] !== "gentle-companion-server") return undefined;
+  return /^\d+\.\d+\.\d+$/.test(words[1]) ? words[1] : undefined;
+}
+
 export function versionAtLeast(actual: string | undefined, expected: string): boolean {
   if (actual === expected) return true;
   if (!actual || !/^\d+\.\d+\.\d+$/.test(actual) || !/^\d+\.\d+\.\d+$/.test(expected)) return false;
@@ -263,7 +281,9 @@ export async function ensureDaemon(log: DaemonLog) {
     // Download and validate before touching the healthy running process.
     const binary = await resolveDaemonBinary(log);
     const { stdout } = await execFileAsync(binary, ["--version"], { timeout: 10_000 });
-    if (stdout.trim() !== "gentle-companion-server " + expectedVersion) {
+    // The suffix the binary may append names its source; it is not part of the version, so the comparison is
+    // on the version token rather than on the line.
+    if (parseServerVersion(stdout) !== expectedVersion) {
       throw new Error("replacement daemon version does not match installed extension v" + expectedVersion);
     }
     let managed = false;
