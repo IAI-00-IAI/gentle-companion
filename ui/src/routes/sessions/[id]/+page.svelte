@@ -603,8 +603,14 @@
         event.preventDefault(); chooseSlash(slashMatches[activeSlashIndex].name); return;
       }
     }
-    // Esc stops the turn, as it does in the terminal -- but only after the slash picker above has
-    // had its chance: closing a suggestion list must never abort the agent's work.
+    // Esc stops the turn, but only after the slash picker above has had its chance: closing a
+    // suggestion list must never abort the agent's work.
+    //
+    // This is a shortcut, NOT a second net. It sends the same frame as the Stop control, over the
+    // same socket, so when the daemon is unreachable the two die together. The stop that survives a
+    // dead bridge is the terminal's own Esc, which never passes through here -- it lives in the TUI,
+    // outside this console. Said plainly because it was briefly believed otherwise: a note that
+    // claims independence this code does not have is worse than no note.
     if (event.key === 'Escape' && !event.isComposing && canStop) {
       event.preventDefault();
       stopTurn();

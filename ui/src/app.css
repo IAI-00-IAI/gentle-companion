@@ -791,6 +791,23 @@ button.chip:hover {
   border-color: color-mix(in srgb, var(--ok) 30%, transparent);
 }
 
+/* The peer's liveness. A dot, because a word per row would repeat the same word down the list --
+   and the word is still there for a screen reader, since colour cannot be the only carrier. */
+.badge.light {
+  width: 9px;
+  height: 9px;
+  min-width: 9px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: var(--text-3);
+}
+
+.badge.light.answered { background: var(--ok); }
+.badge.light.unreachable { background: var(--danger); }
+.badge.light.not-federation { background: var(--warning); }
+.badge.light.unknown { background: var(--text-3); }
+
 .badge.accent {
   color: var(--accent-text);
   background: var(--accent-soft);

@@ -280,6 +280,51 @@ test('a refusal while sending keeps the same single 404 sentence', () => {
   assert.doesNotMatch(sendPath, /status === 403/, 'the send path has no 403 to map: the prompt route never sends one');
 });
 
+// --- paging: the cursor, the anchor, and the keys ------------------------------------------
+//
+// Ricardo's report: federated feeds ignored Page Up / Page Down, some never lazy-loaded, and some
+// stalled before reaching the beginning. Three causes, one shape -- the feed gave up while there
+// was still something above it.
+
+test('the older cursor is the oldest line that carries a seq, not the first line', () => {
+  // A boundary record -- two halves of one sentence joined by the merge -- has no seq of its own.
+  // Reading `lines[0].seq` gave undefined, and `undefined > 1` is false, so the feed concluded
+  // there was nothing older and stopped: exactly «se clava antes del principio».
+  const joined = [
+    { seq: undefined, at: 2, kind: 'continuation', text: 'half' },
+    { seq: 5, at: 3, kind: 'user', text: 'later' }
+  ];
+  assert.equal(olderCursor(joined), 5, 'the cursor comes from the oldest line that has one');
+});
+
+test('no older cursor when the oldest known seq is the first record', () => {
+  assert.equal(olderCursor([{ seq: 1, at: 1, kind: 'user', text: 'first' }]), null, 'before=1 answers nothing');
+  assert.equal(olderCursor([]), null, 'an empty feed has nothing before it');
+  assert.equal(olderCursor([{ at: 1, kind: 'user', text: 'no seq at all' }]), null, 'and neither has one with no seq');
+});
+
+test('the feed keeps paging unless the peer itself says there is nothing older', () => {
+  // `hasMore: false` is the only statement that stops it. An absent field means "did not say", and
+  // turning that into a stop would freeze the feed for good after one page.
+  assert.match(feed, /page\.hasMore === false \? false : olderCursor\(lines\) !== null/, 'read by equality');
+  assert.doesNotMatch(feed, /hasOlder = page\.hasMore === true/, 'never turned into «more» by truthiness either');
+});
+
+test('prepending a page re-anchors the scroll instead of yanking the transcript', async () => {
+  // Content above the viewport moves everything down; leaving scrollTop alone shifts what the
+  // reader was reading. The height delta is added back after the DOM has the new rows.
+  assert.match(feed, /const before = element === null \? null : \{ top: element\.scrollTop, height: element\.scrollHeight \}/, 'measured before prepending');
+  assert.match(feed, /await tick\(\);/, 'and applied after the DOM updated');
+  assert.match(feed, /element\.scrollTop = before\.top \+ Math\.max\(0, element\.scrollHeight - before\.height\)/, 'the anchor');
+});
+
+test('Page Up and Page Down reach the feed through the same decision the own feed uses', () => {
+  assert.match(feed, /import \{ pageKeyDecision \} from '#lib\/feed-keys\.ts'/, 'the shared decision, not a copy');
+  assert.match(feed, /<svelte:window onkeydown=\{onFeedKey\} \/>/, 'listened for on the window, because the focus opens in the composer');
+  assert.match(feed, /focusInComposer: active === composerEl/, 'and it knows which box holds the focus');
+  assert.match(feed, /if \(!decision\.handled\) return;/, 'a press that belongs to the text stays with the text');
+});
+
 // --- parity with an own session's feed: jump and marks --------------------------------------
 //
 // Two of the eleven operations an own session has, and the two that need nothing but the feed's

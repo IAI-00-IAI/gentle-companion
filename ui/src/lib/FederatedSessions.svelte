@@ -17,7 +17,6 @@
   import {
     aliasKey,
     displayName,
-    isLocalAlias,
     readAliases,
     setAlias,
     writeAliases,
@@ -310,12 +309,14 @@
                         {t('federation.sessions.alias.save')}
                       </button>
                     {:else}
-                      <!-- The name, and the id beside it when the name is one I typed: an alias I
-                           invented is not a fact about their machine, and only the id is. -->
+                      <!-- The name, and the id beside it ALWAYS.
+                           It used to appear only when the name was one I had typed, on the theory that
+                           an alias of mine is not a fact about their machine and only the id is. That
+                           was right about what is a fact and wrong about what the reader needs: the
+                           id is how a grant is addressed, so a row without it cannot be matched to
+                           anything the daemon says -- and Ricardo found exactly that. -->
                       <span class="session-name">{nameOfSession(row.fingerprint, session.id)}</span>
-                      {#if isLocalAlias(null, aliases, row.fingerprint, session.id)}
-                        <span class="subtle mono id-tail" title={session.id}>{session.id.slice(0, 8)}</span>
-                      {/if}
+                      <span class="subtle mono id-tail" title={session.id}>{session.id.slice(0, 8)}</span>
                       <button
                         type="button"
                         class="btn btn-ghost btn-sm"
