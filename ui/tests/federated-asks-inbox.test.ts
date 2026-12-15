@@ -89,3 +89,18 @@ test('the card is the component that carries the badge, so the split decides vis
   assert.match(card, /federatedWaiting/, 'the card paints it');
   assert.doesNotMatch(table, /federatedWaiting/, 'the table does not, so reaching it means not seeing it');
 });
+test('the badge is inside a block that renders when nothing else asks for it', () => {
+  // ORQ measured this: idle session, no local questions, `federatedAsks` in the snapshot, and
+  // nothing on screen. The badge was correct and inside `{#if waiting || stopped}` -- so on that
+  // session the whole foot never rendered and the badge did not exist in the DOM at all.
+  assert.match(
+    card,
+    /\{#if waiting \|\| session\.status === 'stopped' \|\| federatedWaiting\.length > 0\}/,
+    'the foot opens for a federated ask too'
+  );
+  assert.doesNotMatch(
+    card,
+    /\{#if waiting \|\| session\.status === 'stopped'\}/,
+    'the two-condition version is gone: it is the one that hid the badge'
+  );
+});

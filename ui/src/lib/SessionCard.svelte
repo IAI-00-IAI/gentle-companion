@@ -46,7 +46,11 @@ $effect(() => { $langStore; });
       <div><dt>{t('session.started')}</dt><dd>{relativeTime(session.connectedAt)}</dd></div>
       <div><dt>{t('session.sharing')}</dt><dd>{session.remoteEnabled ? t('session.sharing.shared') : t('session.sharing.local')}</dd></div>
     </dl>
-    {#if waiting || session.status === 'stopped'}
+    <!-- THREE reasons for the foot, not two. `waiting` counts local questions and `stopped` offers
+         the archive action; a federated ask needs neither, so with two conditions the badge below
+         was inside a block that never rendered -- correct, and absent from the DOM. Measured by ORQ:
+         idle session, no local questions, the field in the snapshot, and nothing on screen. -->
+    {#if waiting || session.status === 'stopped' || federatedWaiting.length > 0}
       <div class="row-foot">
         {#if waiting}<p class="questions"><Icon name="question" size={15} /><span class="badge count">{waiting}</span><strong>{waiting === 1 ? t('session.questions.1') : t('session.questions.plural')}</strong></p>{/if}
         {#if federatedWaiting.length > 0}
