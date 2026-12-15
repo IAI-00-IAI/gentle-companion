@@ -128,6 +128,33 @@ lost from the top** — so it must re-read at least as much as it holds, or not 
 leaves the reader untouched. If the sizes do not work out while implementing it, it can become A without anything
 half-done left behind.
 
+### B is not one predicate: the trap that decides it
+
+`ActivityStore::refill` (`activity.rs:267`) **refuses when `has_entries`** and, when it does run, **replaces the log
+with a fresh `ActivityLog`, renumbering every entry from 1.** That is acceptable — the console pages by byte offset,
+not by `seq` — **but only if the window it re-reads covers every entry the store currently holds.**
+
+**And it may not, because the two sources are not in step:** the store also grows from bridge deltas, **so it can
+hold entries that the transcript has not been flushed with yet.** A wholesale replace during that window **deletes
+messages that had already been shown** — they come back later, once written, but the human saw the feed lose its
+tail. That is worse than a wall.
+
+So the condition is not «read at least as much as you hold», and not a constant either. It is a **comparison
+against the store's newest entry**: replace only when the re-read window's last derived entry equals the store's
+last entry; otherwise leave the store alone and answer as today. **PINTO's phrasing is the right one — «releer al
+menos lo que ya hay» is a comparison, not a choice** — and this is the comparison it has to be.
+
+Two smaller consequences, both required:
+
+- The guard must ask **`archive_offset(session_id).is_none()`**, not `has_entries`: that is the question whose wrong
+  answer caused this.
+- After the replace, `set_archive_offset` must happen in the **same write** as the entries, as it already does —
+  the two must never disagree about which read produced the window.
+
+**If that comparison turns out to be expensive or ambiguous for entries the transcript derives many-to-one, the
+answer is shape A**, not a looser comparison: a cursor that is approximately right duplicates or skips, and a feed
+that does that is worse than a feed that stops.
+
 **The diagnosis above is complete and the seam is named**; what remains is running the walk with tests, which needs a
 session with room for `activity.rs` and `main.rs` in context at the same time.
 
