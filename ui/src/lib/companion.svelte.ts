@@ -198,6 +198,14 @@ class Companion {
    *
    * Read defensively: a snapshot from a session opened before the field existed does not carry it,
    * and that is «nothing known», not a broken list.
+   *
+   * **No de-duplication here, and the reason is not an oversight.** The producer keeps them in a
+   * `Map` keyed by `peer:ask`, so the same question cannot appear twice; counting the array as given
+   * is honest while that holds. Measured 2026-12-15 (ORQ): `buildFederatedPending` maps the values of
+   * `replyTracker.listPending()`, whose key for a federated ask IS `${fingerprint}:${ask}`.
+   *
+   * The day the producer changes store, this is the line to revisit -- not before: a dedupe nobody
+   * needs hides the day the field starts arriving twice.
    */
   federatedAsks(id: string): FederatedAsk[] {
     const session = this.session(id);
