@@ -78,7 +78,25 @@ export type Session = {
   connectedAt: string;
   /** Questions waiting for an answer (mirrors src/protocol.ts AskRequest). */
   asks?: AskRequest[];
+  /**
+   * Questions OTHER machines are waiting on us to answer (mirrors `src/protocol.ts`).
+   *
+   * A separate field from `asks` and the separation is the substance: `asks` holds questions this
+   * console asked a human, keyed by an id minted here; these are questions a peer asked, keyed by
+   * `(peer fingerprint, ask id)` -- the id is the peer's, not ours. One field for both would let
+   * one producer overwrite the other whenever the two kinds overlapped in time.
+   */
+  federatedAsks?: FederatedAsk[];
 };
+
+/**
+ * One question another machine is waiting on, or `null` when the payload is not a list at all.
+ *
+ * `peer` is the signing fingerprint and not the label: a label is presentation, proposed at pairing
+ * time and renameable, and an identity keyed by presentation stops resolving the day somebody
+ * renames the peer. The label is for painting; the fingerprint is for matching.
+ */
+export type FederatedAsk = { peer: string; ask: string; session: string };
 
 export type AskOption = { label: string; description?: string };
 

@@ -13,7 +13,7 @@ import { warmRuntimeCache } from './tailcat-runtime.ts';
 import { diag, diagSeq } from './diagnostics.ts';
 import { httpsLinkFor } from './https-link.ts';
 import { looksLikeUntrustedCertificate, certificateUrlFor } from './tls-diagnosis.ts';
-import type { AskAnswers, AskRequest, GitWorktree, PairedDevice, Pairing, Session, SettingsResponse, Settings, TailcatStatus, TempFile } from './types.ts';
+import type { AskAnswers, AskRequest, FederatedAsk, GitWorktree, PairedDevice, Pairing, Session, SettingsResponse, Settings, TailcatStatus, TempFile } from './types.ts';
 
 /**
  * Single live connection to the daemon, shared by every page.
@@ -187,6 +187,21 @@ class Companion {
       if (session.status !== 'stopped' && session.asks?.length) result[session.id] = session.asks;
     }
     return result;
+  }
+
+  /**
+   * The questions other machines are waiting on US to answer, for one session.
+   *
+   * Kept apart from `pendingAsks`, which counts questions waiting on a peer's session: the two mean
+   * opposite things, and only this one asks the human reading to do something -- so only this one
+   * may light a badge that says so.
+   *
+   * Read defensively: a snapshot from a session opened before the field existed does not carry it,
+   * and that is «nothing known», not a broken list.
+   */
+  federatedAsks(id: string): FederatedAsk[] {
+    const session = this.session(id);
+    return Array.isArray(session?.federatedAsks) ? session.federatedAsks : [];
   }
 
   pendingAsks(id: string) {
