@@ -21,7 +21,9 @@ so the script printed PASS on the broken session. A probe whose negative case ca
 from its positive one is worse than none.
 
 `--walk` follows the cursors from the tail to the end of the history and reports how much it
-reached. That is the acceptance criterion for the fix, and specifically for the trap in option B --
+reached. `--walk --reference <offset>` walks a second time from a known byte offset and compares the
+oldest record each reaches: if the tail walk stops at a NEWER record, something was dropped from the
+top -- the trap a wholesale window replacement produces, and the one no single page can show. That is the acceptance criterion for the fix, and specifically for the trap in option B --
 «re-read the window, but at least as much as the store already holds»: re-reading less would silently
 drop history from the TOP, which no single page can show. Before the fix the walk stops at the tail
 page (~15 entries); after it, it must reach the beginning, and the oldest timestamp it reaches must
@@ -40,6 +42,11 @@ for index, arg in enumerate(sys.argv[1:]):
         LIMIT = sys.argv[1:][index + 1]
 
 WALK = "--walk" in sys.argv[1:]
+REFERENCE = None
+if "--reference" in sys.argv[1:]:
+    index = sys.argv[1:].index("--reference")
+    if index + 1 < len(sys.argv[1:]):
+        REFERENCE = int(sys.argv[1:][index + 1])
 if len(ARGS) < 2:
     print("usage: verify/activity-tail-boundary.py <console-url> <session-id> [--limit N]")
     sys.exit(2)
@@ -87,14 +94,17 @@ for offset in LADDER:
 if not reachable:
     print("  the ladder found nothing older", end="")
 
-if WALK:
-    # Follow the cursors exactly as the console does, and count. The oldest timestamp reached is
-    # the number that matters: it must not move FORWARD after the fix, or history was dropped from
-    # the top of the store -- which option B can do by re-reading a shorter window than it replaces.
-    cursor = tail.get("next_before_offset")
-    total = count(tail)
+def walk(start: dict) -> tuple[int, int, str]:
+    """Follow the cursors from one page to the end, and report pages, entries and oldest stamp.
+
+    The oldest stamp is the number that matters. A replacement in the refill that covers less than
+    the store holds drops history from the TOP of what the reader can reach, and no single page
+    shows it -- only a walk compared against a reference walk does.
+    """
+    cursor = start.get("next_before_offset")
+    total = count(start)
     pages = 1
-    oldest_at = ""
+    oldest = ""
     while isinstance(cursor, int) and cursor > 0 and pages < 400:
         reply = page(f"before_offset={cursor}&limit={LIMIT}")
         if "error" in reply or count(reply) == 0:
@@ -103,9 +113,33 @@ if WALK:
         pages += 1
         stamps = [m.get("at") for m in reply.get("messages") or [] if isinstance(m, dict) and m.get("at")]
         if stamps:
-            oldest_at = min(stamps)
+            oldest = min(stamps)
         cursor = reply.get("next_before_offset")
-    print(f"  walk                 pages={pages:3}  entries={total:5}  oldest_at={oldest_at}")
+    return pages, total, oldest
+
+
+if WALK:
+    pages, total, oldest_at = walk(tail)
+    print(f"  walk from tail       pages={pages:3}  entries={total:5}  oldest_at={oldest_at}")
+
+    if REFERENCE is not None:
+        reference_page = page(f"before_offset={REFERENCE}&limit={LIMIT}")
+        ref_pages, ref_total, ref_oldest = walk(reference_page)
+        print(f"  walk from {REFERENCE:<9} pages={ref_pages:3}  entries={ref_total:5}  oldest_at={ref_oldest}")
+        # The comparison, and the reason for it: the reference walk starts further back, so it can
+        # see history the tail walk may have lost. A tail walk that stops at a NEWER stamp has
+        # dropped something from the top -- the trap a wholesale window replacement can produce.
+        if oldest_at == "" or ref_oldest == "":
+            # Saying «nothing was lost» here would be a conclusion nobody measured: one of the two
+            # walks reached no dated record, so there is nothing to compare. Said plainly instead.
+            print("  the comparison cannot run: the tail walk reached no dated record")
+        elif oldest_at > ref_oldest:
+            print("\nFAIL: the tail walk stops at a newer record than the reference walk, so history")
+            print("      was dropped from the top: the refill replaced a window that did not cover")
+            print("      everything the store already held.")
+            sys.exit(1)
+        else:
+            print("  the tail walk loses nothing the reference walk can see")
 
 walkable = tail.get("hasMore") is True and isinstance(tail.get("next_before_offset"), int)
 
