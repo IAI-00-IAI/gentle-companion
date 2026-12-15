@@ -19,6 +19,13 @@ version asked `before_offset=1` on the theory that one byte in is the start of t
 `msgs=0` even on a session whose paging works -- the first bytes are the session header, not a page --
 so the script printed PASS on the broken session. A probe whose negative case cannot be told apart
 from its positive one is worse than none.
+
+`--walk` follows the cursors from the tail to the end of the history and reports how much it
+reached. That is the acceptance criterion for the fix, and specifically for the trap in option B --
+«re-read the window, but at least as much as the store already holds»: re-reading less would silently
+drop history from the TOP, which no single page can show. Before the fix the walk stops at the tail
+page (~15 entries); after it, it must reach the beginning, and the oldest timestamp it reaches must
+not be newer than it was before.
 """
 
 import json
@@ -32,6 +39,7 @@ for index, arg in enumerate(sys.argv[1:]):
     if arg == "--limit" and index + 1 < len(sys.argv[1:]):
         LIMIT = sys.argv[1:][index + 1]
 
+WALK = "--walk" in sys.argv[1:]
 if len(ARGS) < 2:
     print("usage: verify/activity-tail-boundary.py <console-url> <session-id> [--limit N]")
     sys.exit(2)
@@ -78,6 +86,26 @@ for offset in LADDER:
 
 if not reachable:
     print("  the ladder found nothing older", end="")
+
+if WALK:
+    # Follow the cursors exactly as the console does, and count. The oldest timestamp reached is
+    # the number that matters: it must not move FORWARD after the fix, or history was dropped from
+    # the top of the store -- which option B can do by re-reading a shorter window than it replaces.
+    cursor = tail.get("next_before_offset")
+    total = count(tail)
+    pages = 1
+    oldest_at = ""
+    while isinstance(cursor, int) and cursor > 0 and pages < 400:
+        reply = page(f"before_offset={cursor}&limit={LIMIT}")
+        if "error" in reply or count(reply) == 0:
+            break
+        total += count(reply)
+        pages += 1
+        stamps = [m.get("at") for m in reply.get("messages") or [] if isinstance(m, dict) and m.get("at")]
+        if stamps:
+            oldest_at = min(stamps)
+        cursor = reply.get("next_before_offset")
+    print(f"  walk                 pages={pages:3}  entries={total:5}  oldest_at={oldest_at}")
 
 walkable = tail.get("hasMore") is True and isinstance(tail.get("next_before_offset"), int)
 
