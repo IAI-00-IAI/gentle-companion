@@ -163,12 +163,32 @@ export async function resolveDaemonBinary(log: DaemonLog) {
   }
 }
 
+/**
+ * **The PID goes into the lock and the handle is closed on every path.**
+ *
+ * `close()` used to sit on the happy path only: if `writeFile` threw, the outer `catch` swallowed it and the
+ * `FileHandle` was dropped unclosed. **Node 22 turns a handle collected without being closed into an uncaught
+ * exception**, which kills the host process — so a lock that could not be written became a Pi session that died
+ * minutes later, with nothing left to connect the two events. **A leaked handle is not a warning; it is a
+ * delayed exit.**
+ */
+export async function writeLockPid(
+  handle: { writeFile(data: string): Promise<unknown>; close(): Promise<void> },
+  pid: string,
+) {
+  try {
+    await handle.writeFile(pid);
+  } finally {
+    // Not conditional, and not after the `try`: the close is what keeps the process alive.
+    await handle.close();
+  }
+}
+
 async function acquireLock() {
   const lock = join(tmpdir(), "pi-companion-spawn.lock");
   try {
     const handle = await open(lock, "wx");
-    await handle.writeFile(String(process.pid));
-    await handle.close();
+    await writeLockPid(handle, String(process.pid));
     return async () => { await rm(lock, { force: true }); };
   } catch {
     try {
