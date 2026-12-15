@@ -21,7 +21,21 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
   import { t, langStore } from './i18n.svelte.ts';
-  import { sessionLevelKey } from '#lib/federation-sessions.ts';
+  import { sessionLevelKey, type PeerSessionsFetch } from '#lib/federation-sessions.ts';
+
+  /**
+   * The four words the light can say, written out.
+   *
+   * A map rather than `'…light.' + fetch`, because a concatenated key cannot be checked: the suite
+   * that verifies every key rendered into an attribute found the prefix and nothing after it, and
+   * it was right to complain -- a key built at runtime is a key nobody can prove exists.
+   */
+  const LIGHT_KEY: Record<PeerSessionsFetch, string> = {
+    answered: 'sessions.federated.light.answered',
+    unreachable: 'sessions.federated.light.unreachable',
+    'not-federation': 'sessions.federated.light.not-federation',
+    unknown: 'sessions.federated.light.unknown'
+  };
 
   let {
     /** The node this session lives on, already resolved to a readable label. */
@@ -44,6 +58,15 @@
      */
     pendingAsks,
     /**
+     * Whether this console's last call to that peer worked -- the only liveness it has:
+     * `answered`, `unreachable`, `not-federation`, or `unknown`.
+     *
+     * It belongs to the peer, not to the session: reachability is a property of the machine, so
+     * every row of one peer carries the same light and the label says `peer` out loud rather than
+     * implying the session itself went offline.
+     */
+    fetch = 'unknown',
+    /**
      * What the owner asked for when the peer's own level caps it lower, or `undefined`.
      *
      * The `level` above is the intersection and is always right; this is the half that explains
@@ -51,7 +74,7 @@
      */
     granted
   }: {
-    peer: string; name: string; id: string; level: string; localName?: boolean; fingerprint: string; pendingAsks?: number; granted?: string;
+    peer: string; name: string; id: string; level: string; localName?: boolean; fingerprint: string; pendingAsks?: number; granted?: string; fetch?: PeerSessionsFetch;
   } = $props();
 
   /**
@@ -91,6 +114,16 @@
           </p>
         {/if}
       </div>
+      <!-- A traffic light, and its name is in the DOM: colour alone would be the only carrier for
+           a reader who cannot see it. `unknown` is a state and not a shade to ignore -- it means
+           this console got no answer either way. -->
+      <span
+        class="badge light {fetch}"
+        data-testid="peer-light-{fingerprint}"
+        role="img"
+        aria-label={t(LIGHT_KEY[fetch], { peer })}
+        title={t(LIGHT_KEY[fetch], { peer })}
+      ></span>
       <span class="badge level" class:write={level === 'write'} title={t(sessionLevelKey(level) + '.hint')}>
         {t(sessionLevelKey(level), { peer })}
       </span>
