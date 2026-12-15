@@ -109,6 +109,25 @@ Two delegation attempts stalled for an environmental reason, not a code one: the
 prompt («Allow access outside the session worktree?») that nothing can answer. The worktree was checked afterwards
 and is clean — no partial edits.
 
+### Two shapes for the fix, and the trap in each (added after trying to write it)
+
+`TranscriptPage` is `{ records: Vec<Value>, page_offset: u64, read_to: Option<u64> }` — **the records do not carry
+their own offsets**, only the offset where the page begins. The correct cursor is the offset of one specific entry
+(the store's oldest kept one), so it cannot be built from what the reader returns today.
+
+**A · Per-record offsets:** `records: Vec<(u64, Value)>`, then match the record whose activity `seq` equals the
+store's oldest. **Correct and direct. Cost: touches `read_transcript_page` and `archive_page` — the reader that
+does not currently fail. Risk: fixing pagination by breaking pagination.**
+
+**B · Fix the refill's guard instead:** `has_entries` is not «has a frontier». The refill already replaces the
+window and records its offset in the same write, so a correct predicate closes the cause rather than the symptom.
+**Cost: one predicate. Trap: if the window it re-reads is shorter than what the store already holds, history is
+lost from the top** — so it must re-read at least as much as it holds, or not replace.
+
+**Recommended: B, with that condition written into the code.** It answers the question that is actually wrong, and
+leaves the reader untouched. If the sizes do not work out while implementing it, it can become A without anything
+half-done left behind.
+
 **The diagnosis above is complete and the seam is named**; what remains is running the walk with tests, which needs a
 session with room for `activity.rs` and `main.rs` in context at the same time.
 
