@@ -15,6 +15,7 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
   import { tick } from 'svelte';
+  import { pageKeyDecision } from '#lib/feed-keys.ts';
   import { ApiError, companion } from './companion.svelte.ts';
   import { t, langStore } from './i18n.svelte.ts';
   import {
@@ -347,6 +348,37 @@
     };
   });
 
+  /** The composer's box, so a page key can tell whether it belongs to the feed or to the text. */
+  let composerEl = $state<HTMLTextAreaElement | null>(null);
+
+  /**
+   * Page Up / Page Down over the transcript, using the same decision the own feed uses.
+   *
+   * The wheel works without this because it acts on what is under the pointer; the page keys act
+   * on what has focus, and the focus opens in the composer. So the containment has to be explicit
+   * and narrow -- and it is the same `pageKeyDecision` the own feed calls, so the two surfaces
+   * cannot drift into two different sets of rules.
+   */
+  function onFeedKey(event: KeyboardEvent): void {
+    const element = listEl;
+    if (element === null) return;
+    const active = document.activeElement;
+    const decision = pageKeyDecision({
+      pressed: event.key,
+      focusInFeed: active === element,
+      focusInComposer: active === composerEl,
+      // The honest test for "the composer needs this key itself": it can scroll on its own.
+      composerScrollable: composerEl !== null && composerEl.scrollHeight > composerEl.clientHeight + 1,
+      dialogOpen: element.closest('dialog[open]') !== null || document.querySelector('dialog[open]') !== null,
+      scrollTop: element.scrollTop,
+      clientHeight: element.clientHeight,
+      scrollHeight: element.scrollHeight
+    });
+    if (!decision.handled) return;
+    event.preventDefault();
+    element.scrollTop = decision.top;
+  }
+
   /** True while an older page is in flight, so one gesture cannot ask twice. */
   let loadingOlder = $state(false);
   /** Whether the peer said there is anything before what is rendered. */
@@ -394,8 +426,21 @@
       }
       // Join, then merge deltas again: the boundary line of the older page and the first line of
       // what was rendered can be two halves of one sentence.
+      //
+      // Before prepending, the height and the position are recorded: content above the viewport
+      // moves everything down, and leaving `scrollTop` alone would yank the transcript the reader
+      // was reading. The scroll is re-anchored after the DOM has the new rows.
+      const element = listEl;
+      const before = element === null ? null : { top: element.scrollTop, height: element.scrollHeight };
       lines = mergeFederatedDeltas(mergeFederatedPages(older, lines));
-      hasOlder = olderCursor(lines) !== null;
+      await tick();
+      if (element !== null && before !== null) {
+        element.scrollTop = before.top + Math.max(0, element.scrollHeight - before.height);
+      }
+      // The peer's own answer wins when it says; otherwise the oldest seq decides. Reading it by
+      // equality, because an absent field means «did not say» and must not become a `false` that
+      // stops the feed for good.
+      hasOlder = page.hasMore === false ? false : olderCursor(lines) !== null;
     } catch (cause) {
       const status = cause instanceof ApiError ? cause.status : 0;
       const text = cause instanceof Error ? cause.message : String(cause);
@@ -477,6 +522,10 @@
     $langStore;
   });
 </script>
+
+<!-- The page keys are listened for on the window because the focus opens in the composer, and the
+     decision below hands them back whenever they belong to the text or to a dialog. -->
+<svelte:window onkeydown={onFeedKey} />
 
 <section
   class="federated-feed"
@@ -605,6 +654,7 @@
         id="federated-prompt-{sessionId}"
         class="textarea mono"
         rows="2"
+        bind:this={composerEl}
         bind:value={draft}
         placeholder={t('sessions.federated.write.placeholder')}
         disabled={sending}

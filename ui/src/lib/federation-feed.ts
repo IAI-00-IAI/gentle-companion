@@ -35,6 +35,14 @@ export interface FederatedFeedPage {
   /** Cursor for the next forward page. `null` when there is nothing to page yet. */
   lastSeq: number | null;
   messages: unknown[];
+  /**
+   * Whether the peer says anything precedes this page.
+   *
+   * The peer's own `activity_page` answers with it; whether every hop preserves the field is not
+   * something the console can promise, so it is read when present and never required -- an absent
+   * field means «the peer did not say», and the cursor is the fallback.
+   */
+  hasMore?: boolean;
 }
 
 /**
@@ -193,9 +201,17 @@ export function mergeFederatedPages(older: FederatedFeedLine[], current: Federat
 /** The cursor for the page before these lines, or `null` when there is nothing older to ask for. */
 export function olderCursor(lines: FederatedFeedLine[]): number | null {
   if (lines.length === 0) return null;
-  const first = lines[0].seq;
+  // The oldest line that CARRIES a seq, not necessarily `lines[0]`.
+  //
+  // `lines[0]` is often a boundary record -- two halves of one sentence joined by the merge -- and
+  // a joined line has no seq of its own. Reading `lines[0].seq` then gave `undefined`, and
+  // `undefined > 1` is false, so the feed concluded there was nothing older and stopped: the
+  // transcript stalled before its own beginning. The cursor is about the oldest seq we rendered,
+  // and that is a question to ask of every line rather than of the first one.
+  const first = lines.find((line) => typeof line.seq === 'number');
+  if (first === undefined) return null;
   // `before=1` would answer nothing, and asking again is a request that cannot produce data.
-  return first > 1 ? first : null;
+  return first.seq > 1 ? first.seq : null;
 }
 
 // --- refreshing the feed without a channel -------------------------------------------------
