@@ -91,17 +91,33 @@ test('ANSI text is safe, colors and selection survive, terminal controls are dis
   assert.equal(terminalSpans('\x1b]52;c;secret\x07safe\x1b[2J').map(s => s.text).join(''), 'safe');
 });
 
-test('the Pi cursor pair is discarded whole, not half of it', () => {
+test('the Pi cursor pair becomes a cursor, not text and not nothing', () => {
   // Pi 1.2 wraps the focused cell in an APC pair: ESC _ pi:fc BEL ... ESC _ pi:/fc BEL.
   //
-  // The stripper removed OSC and then any two-character escape, and ESC _ is one of those, so it
-  // ate the introducer and left the payload. The console showed `pi:fc` where a cursor belongs --
-  // a control sequence half-erased is worse than one ignored, because the leftovers are text.
-  const pair = terminalSpans('> hola\x1b_pi:fc\x07 \x1b_pi:/fc\x07').map(s => s.text).join('');
-  assert.equal(pair, '> hola ', 'the pair leaves nothing behind');
-  assert.ok(!pair.includes('pi:fc') && !pair.includes('pi:/fc'), 'no trace of the marker');
-  // The same control string may be terminated by ST instead of BEL; both are legal and both must go.
-  assert.equal(terminalSpans('a\x1b_pi:fc\x1b\\b').map(s => s.text).join(''), 'ab');
+  // What this asserted before, and why it changed twice: first the pair leaked as the literal text
+  // `pi:fc` (the escape stripper ate the introducer and left the payload), then it was removed whole
+  // -- which stopped the lie and also removed the cursor, so nobody could see where they were
+  // typing. The pair is not noise and not text: it marks a cell, and the cell has to be drawn.
+  const spans = terminalSpans('> hola\x1b_pi:fc\x07 \x1b_pi:/fc\x07');
+  const text = spans.map(span => span.text).join('');
+  assert.equal(text, '> hola ', 'the marker itself never becomes text');
+  assert.ok(!text.includes('pi:fc') && !text.includes('pi:/fc'), 'no trace of the marker');
+  const cursor = spans.find(span => span.inverse === true);
+  assert.ok(cursor, 'and something is drawn as the cursor');
+  assert.equal(cursor.text, ' ', 'the cell between the pair, which is where the caret sits');
+
+  // With text on both sides, so the closing half has something to prove: the pair opens and closes
+  // like SGR 7 and 27, and what follows the caret is not inverted.
+  const split = terminalSpans('a\x1b_pi:fc\x07b\x1b_pi:/fc\x07c');
+  assert.equal(split.map(span => span.text).join(''), 'abc', 'the row keeps every real character');
+  assert.deepEqual(
+    split.map(span => [span.text, span.inverse]),
+    [['a', false], ['b', true], ['c', false]],
+    'the caret is the cell between the pair, and only that cell'
+  );
+  // The same control string may be terminated by ST instead of BEL; both are legal and neither may
+  // leave a payload behind.
+  assert.equal(terminalSpans('a\x1b_pi:fc\x1b\\b').map(span => span.text).join(''), 'ab');
 });
 
 test('keyboard forwards terminal sequences, not browser shortcuts', () => {

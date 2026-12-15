@@ -10,7 +10,18 @@ function indexed(n: number): string {
 export function terminalSpans(line: string): TerminalSpan[] {
   const spans: TerminalSpan[] = [];
   let state: Omit<TerminalSpan, 'text'> = { bold: false, inverse: false };
-  const tokens = line.split(/(\x1b\[[0-9;]*m)/g);
+  // Pi 1.2 marks the focused cell with an APC pair -- ESC _ pi:fc BEL ... ESC _ pi:/fc BEL -- which
+  // is the modern spelling of an inverted cell, the `\x1b[7m…\x1b[0m` the shell used before it.
+  //
+  // This renderer had two wrong answers in a row: it leaked the pair as the text `pi:fc` (the
+  // escape stripper ate the introducer and left the payload), and then it removed the pair whole,
+  // which stopped the lie and also removed the cursor, so nobody could see where they were typing.
+  // Neither is a rendering problem to solve by deletion: the pair marks a cell, so it becomes the
+  // SGR that draws one, and the existing parser does the rest.
+  const marked = line
+    .replace(/\x1b_pi:fc\x07/g, '\x1b[7m')
+    .replace(/\x1b_pi:\/fc\x07/g, '\x1b[27m');
+  const tokens = marked.split(/(\x1b\[[0-9;]*m)/g);
   for (const token of tokens) {
     if (/^\x1b\[[0-9;]*m$/.test(token)) {
       const codes = token.slice(2, -1).split(';').map(Number);
