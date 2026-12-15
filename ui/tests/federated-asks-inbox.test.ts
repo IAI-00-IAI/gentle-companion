@@ -56,3 +56,36 @@ test('every key the badge can reach exists in both languages', () => {
     assert.equal(i18n.match(new RegExp(literal, 'g'))?.length, 2, `federated ${key} in en and es`);
   }
 });
+
+// --- the hole that made the badge invisible on the HP --------------------------------
+//
+// The home page split sessions in two: those owing an answer (a `SessionCard`, which carries both
+// badges) and the rest (a `SessionTable`, which carries neither). The split counted LOCAL questions
+// only, so a session where a peer waits on us fell into the table -- and INFRA measured exactly
+// that: the field in the snapshot, the build serving it, and nothing on screen.
+
+const home = readFileSync(new URL('../src/routes/+page.svelte', import.meta.url), 'utf8');
+
+test('a session where a peer waits is filed under «owes an answer», not under «running»', () => {
+  assert.match(
+    home,
+    /const owesAnswer = \(session: Session\) =>\s*companion\.pendingAsks\(session\.id\) > 0 \|\| companion\.federatedAsks\(session\.id\)\.length > 0/,
+    'the predicate counts both directions'
+  );
+  assert.match(home, /const needsAnswer = \$derived\(live\.filter\(owesAnswer\)\)/, 'the card section uses it');
+  assert.match(home, /live\.filter\(\(session\) => !owesAnswer\(session\) &&/, 'and the table takes the rest');
+  assert.doesNotMatch(
+    home,
+    /const needsAnswer = \$derived\(live\.filter\(\(session\) => companion\.pendingAsks\(session\.id\) > 0\)\)/,
+    'the local-only split is gone: it is the one that sent the badge to a table with no badge'
+  );
+});
+
+test('the card is the component that carries the badge, so the split decides visibility', () => {
+  // Documents why the partition matters: this is not a layout preference, it is which component
+  // renders the row, and only one of them knows about federated asks.
+  const card = readFileSync(new URL('../src/lib/SessionCard.svelte', import.meta.url), 'utf8');
+  const table = readFileSync(new URL('../src/lib/SessionTable.svelte', import.meta.url), 'utf8');
+  assert.match(card, /federatedWaiting/, 'the card paints it');
+  assert.doesNotMatch(table, /federatedWaiting/, 'the table does not, so reaching it means not seeing it');
+});
