@@ -28,6 +28,23 @@ top -- the trap a wholesale window replacement produces, and the one no single p
 drop history from the TOP, which no single page can show. Before the fix the walk stops at the tail
 page (~15 entries); after it, it must reach the beginning, and the oldest timestamp it reaches must
 not be newer than it was before.
+
+How to test the fix, and the step that decides whether the test means anything
+--------------------------------------------------------------------------------
+`refill_activity_from_transcript` runs on EVERY activity request, so after a restart with an empty
+store the first read takes the empty-store path -- which works on both the old and the fixed binary.
+A test that reads before a delta has landed passes twice and proves nothing.
+
+  1  deploy the fixed binary
+  2  restart the daemon
+  3  make that session emit at least one message   <- the delta enters the store WITHOUT a frontier
+  4  only then read its activity
+
+Step 3 before step 4, always. And note what the repair does not need: the first GET after a restart
+leaves the session fixed either way -- empty store plus unread deltas refills normally, and a store
+with deltas and no frontier reconciles. Both end with a frontier. What only this procedure
+distinguishes is WHICH branch ran, which is the difference between «it works» and «it was fixed».
+
 """
 
 import json
