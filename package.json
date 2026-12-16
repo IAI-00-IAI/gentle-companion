@@ -14,7 +14,10 @@
     "gentle-pi",
     "session-dashboard",
     "developer-tools",
-    "mobile"
+    "mobile",
+    "gentle-shell-package",
+    "gentle-hub-project",
+    "gentle-shell-extension"
   ],
   "homepage": "https://github.com/IAI-00-IAI/gentle-companion#readme",
   "repository": {
