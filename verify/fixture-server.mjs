@@ -10,6 +10,7 @@ import { extname, join, normalize } from 'node:path';
 
 const ROOT = process.argv[2];
 const PORT = Number(process.argv[3] ?? 48951);
+const ENTRIES = Number(process.argv[4] ?? 200);
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -71,8 +72,8 @@ const routes = {
   '/api/sessions': () => ({ sessions: [session], usageSnapshots: [] }),
   '/api/sessions/fixture-session': () => session,
   '/api/sessions/fixture-session/activity': () => ({
-    seq: 200,
-    messages: activityPage(200),
+    seq: ENTRIES,
+    messages: activityPage(ENTRIES),
     hasMore: false,
     oldestSeq: 1,
     next_before_offset: 0

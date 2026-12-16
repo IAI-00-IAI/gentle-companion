@@ -89,21 +89,32 @@ real de listeners (42 hits de `onDestroy|clearInterval` no dice si faltan).
 | `Cache-Control: immutable` | **confirmado en vivo** en `/_app/immutable/` | `curl -D -` |
 | gzip en el servidor | sólo el runtime Go embebido (`server/src/assets.rs:179`); `precompress: false` en `ui/vite.config.ts` | lectura |
 | Daemon local sirve otro build | los chunks del `web-dist` no existen en el daemon que responde (`BaNbYf_w.js` vs `BQadxuIn.js`) | `curl /` → chunk names |
+| Feed a 300 entradas | **300 entradas, 2.107 nodos en el feed, 7,0 nodos/entrada**, 2.786 nodos en toda la página | `verify/feed-cost.sh 300` |
+| Frame time del feed | **0 frames perdidos** (>25 ms) en reposo y desplazando; avg 16,3 / 16,6 ms, p95 16,7 ms | `verify/feed-cost.mjs` |
 
-Pendiente de Fase 0: nodos DOM y frame time con 300 entradas, contraste 1.73:1, seis de `axe`.
+El arnés `verify/feed-cost.sh [n]` (fixture `verify/fixture-server.mjs`) reproduce la medida. Faltan las
+entradas pesadas (salidas de herramienta con código resaltado) — el fixture actual son mensajes de
+texto plano.
 
 ## Tasks (planificación)
 
 - T1 — S1,S6 — **Fase 0 de medición**: nodos DOM y frame time con 300 entradas; si el daemon
   comprime los assets; peso y desglose de `server/web-dist`; contraste 1.73:1 y las seis de `axe`.
   Hechos: bundle y compresión (ver «Medidas»). [en curso]
-- T2 — S1,S6 — Escribir el arnés de medición reutilizable en `verify/` con los cuatro números. [pendiente]
-- T3 — S4 — Decidir inspector derecho (hoy pestañas activity/files/changes). **Producto.** [pendiente]
-- T4 — S4 — Decidir `?surface=gpui` y quién dibuja el chrome (acuerdo con gentle-shell-gpui). [pendiente]
-- T5 — S4 — Decidir densidad compact/comfortable. [pendiente]
-- T6 — S4 — Decidir alias `--gc-*` vs renombrar los 97 tokens, y limpiar los ~39 hex de componentes. [pendiente]
-- T7 — S1,S7 — Medir el coste de virtualizar (nodos por entrada, frame time, riesgo sobre
-  paginación/scroll/teclas). [pendiente]
+- T2 — S1,S6 — Arnés de medición: **`verify/feed-cost.mjs` + `feed-cost.sh`** (nodos DOM,
+  nodos/entrada, frame time en reposo y desplazando, con el fixture server). [hecho]
+- T3 — S4 — Inspector derecho (hoy pestañas activity/files/changes). **Descartado por ahora**
+  (Ricardo: «puede esperar, no es un cambio que operativamente o visualmente sea significativo»). [descartado]
+- T4 — S4 — `?surface=gpui` y quién dibuja el chrome (acuerdo con gentle-shell-gpui). **Abierta:**
+  Ricardo propone dos superficies (una sola y otra en gpui) o una vía de integración; decide
+  después de ver opciones. [pendiente de decisión]
+- T5 — S4 — Densidad compact/comfortable. **Decidido: sí.** Ricardo: «se desaprovecha mucho el
+  espacio, especialmente en vista mobile, por lo que hay que optimizarla». [decidido, sin ejecutar]
+- T6 — S4 — **Alias `--gc-*`** decidido (Ricardo: «como dices un alias sería suficiente, útil si va
+  integrado en gpui»); limpiar los ~39 hex de componentes más adelante. [decidido, sin ejecutar]
+- T7 — S1,S7 — Medir el coste de virtualizar. **Hecho para el feed de texto**: 7,0 nodos/entrada
+  y 0 frames perdidos a 300 entradas — no hay nada que virtualizar en esa forma. **Falta** medir
+  con entradas pesadas (código resaltado, tablas) antes de cerrar. [en curso]
 - T8 — S1 — Medir si los eventos de progreso inundan (throttle) y si el streaming re-renderiza por
   paquete (batching rAF). [pendiente]
 - T9 — S6 — Fase 3 DevEx: `VITE_MOCK` con fixtures, lint/formatter y presupuesto de bundle en CI.
@@ -135,3 +146,17 @@ Pendiente de Fase 0: nodos DOM y frame time con 300 entradas, contraste 1.73:1, 
   arnés de nodos/frame time queda para T2.
 - L7 — El daemon local sirve un build anterior al `web-dist` del árbol (los chunks de este no
   existen ahí). Es coherente con «los nodos sirven 0.9.1»; no se tomó como medida de versión.
+- L8 (Ricardo, verbatim): «el inspector creo que puede esperar, no es un cambio que operativamente
+  o visualmente sea significativo» · «densidad, si, tal y como está ahora se desaprovecha mucho el
+  espacio, especialmente en vista "mobile", por lo que hay que optimizarla» · «gpui, la idea es
+  que companion tambien pueda integrarse con gentle-shell-gpui por lo cuál o inplementamos una via
+  para que quede integrado o planteamos una versión específica de companion para que vaya
+  integrada con gpui. o quizás podemos plantear dos superficies, una si companion corre sola y
+  otra si companion corre en gpui. ¿?» · «sistema de tokens, tampoco me parece significativo,
+  como dces un alias sería suficiente, útil si va integrado en gpui para facilitar la
+  interacción/reconfiguración» · «virtualización, no me queda claro como nos afecta, una buena
+  parte ya lo trabajamos con la paginación, ¿en que otra operativa sería implementable?»
+- L9 — Medido el feed con el arnés nuevo: 300 entradas → 2.107 nodos dentro del feed (7,0 por
+  entrada), 2.786 nodos en la página, y 0 frames perdidos (>25 ms) tanto en reposo como
+  desplazando, a 16,3/16,6 ms de media. Con el cap de 300 entradas, virtualizar no tiene objetivo
+  en el feed de texto; queda saber cuánto pesa una entrada de herramienta con código resaltado.
