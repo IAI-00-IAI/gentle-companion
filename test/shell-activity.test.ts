@@ -57,8 +57,16 @@ test('session feed separates user messages and hides raw shell scripts behind a 
   assert.match(source, /aria-haspopup="dialog"/);
   assert.match(source, /<dialog class="background-popup"[^>]*aria-labelledby="background-title"/);
   assert.match(source, /backgroundDialog\?\.showModal\(\)/);
-  assert.match(source, /onclose=\{\(\) => \{ backgroundOpen = false; focusSessionMenu\(\); \}\}/);
+  assert.match(source, /onclose=\{\(\) => \{ backgroundOpen = false; selectedBackgroundKey = null; focusSessionMenu\(\); \}\}/);
   assert.match(source, /elapsedTime\(item\.startedAt, backgroundNow\)/);
+  assert.match(source, /let backgroundTab = \$state<'active' \| 'stopped'>\('active'\)/);
+  assert.ok(source.includes("t('session.detail.bg.tabs')"));
+  assert.match(source, /aria-pressed=\{backgroundTab === 'active'\}/);
+  assert.match(source, /aria-pressed=\{backgroundTab === 'stopped'\}/);
+  assert.match(source, /class="background-item"/);
+  assert.ok(source.includes("t('session.detail.bg.details')"));
+  assert.ok(source.includes("t('session.detail.bg.detail.readonly')"));
+  assert.doesNotMatch(source, /ended \? \[\] : session\?\.backgroundWork/);
   assert.match(source, /aria-labelledby="tasks-title"/);
   assert.match(source, /\.task-list\s*\{[^}]*overflow: auto/s);
   assert.ok(source.includes("t('session.detail.bg.close')"));

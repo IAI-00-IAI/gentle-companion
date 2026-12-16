@@ -52,7 +52,8 @@ const extension = dataModule(transpile('../src/index.ts')
   .replace('from "./bridge.js"', `from ${JSON.stringify(bridge)}`)
   .replace('from "./daemon.js"', `from ${JSON.stringify(daemon)}`)
   .replace('from "./automation.ts"', `from ${JSON.stringify(new URL('../src/automation.ts', import.meta.url).href)}`)
-  .replace('from "./provider-status.ts"', `from ${JSON.stringify(new URL('../src/provider-status.ts', import.meta.url).href)}`));
+  .replace('from "./provider-status.ts"', `from ${JSON.stringify(new URL('../src/provider-status.ts', import.meta.url).href)}`)
+  .replace('from "./background-feed.ts"', `from ${JSON.stringify(new URL('../src/background-feed.ts', import.meta.url).href)}`));
 
 const nextTurn = () => new Promise(resolve => setImmediate(resolve));
 
@@ -389,9 +390,9 @@ test('daemon starts privately and remote-control alone shares with safe session 
   } } }, ctx);
   assert.equal(live.frames.at(-1).session.backgroundWork.agents.length, 1);
   events.message_end({ message: { role: 'custom', customType: 'pi-jar.subagent', details: { events: [{ key: 'delegate-a-0', turn: 1 }] } } }, ctx);
-  assert.equal(live.frames.at(-1).session.backgroundWork.agents.length, 0);
+  assert.equal(live.frames.at(-1).session.backgroundWork.agents[0].state, 'idle');
   events.message_end({ message: { role: 'custom', customType: 'pi-jar.shell', details: { events: [{ id: 's1', status: 'exited' }] } } }, ctx);
-  assert.equal(live.frames.at(-1).session.backgroundWork.shells.length, 0);
+  assert.equal(live.frames.at(-1).session.backgroundWork.shells[0].state, 'exited');
 
   const nativeTask = { id: 'native-task', title: 'Review changes', status: 'in_progress' };
   branch.push({ type: 'custom', customType: 'pi-jar.task', data: { v: 1, op: 'write', items: [nativeTask] } });
