@@ -9244,3 +9244,19 @@ async fn the_roster_offers_write_only_where_a_prompt_would_be_accepted() {
         assert_eq!(status, StatusCode::NOT_FOUND, "{name} must still be refused: {reply}");
     }
 }
+
+#[tokio::test]
+async fn a_bridge_patch_carries_the_federated_ask_list_into_the_snapshot() {
+    let state = test_state();
+    let addr = serve(local_router(state.clone())).await;
+    let mut browser = ws_connect(addr, "/ws/browser", Some(CONSOLE_ORIGIN), None).await.unwrap();
+    let mut pi = bridge(addr, "s1", false).await;
+    // federatedAsks and its stale flag ride the generic session.update patch, without a field of
+    // their own in the wire protocol: this test makes that deliberate instead of accidental.
+    send_json(&mut pi, json!({ "type": "session.update", "session": { "federatedAsks": [], "federatedAsksStale": true } })).await;
+    let updated = next_matching(&mut browser, |v| v["type"] == "session.update" && v["patch"]["federatedAsksStale"] == true).await;
+    assert_eq!(updated["patch"]["federatedAsks"], json!([]));
+    let snapshot = state.sessions.read().await["s1"].snapshot.clone();
+    assert_eq!(snapshot["federatedAsks"], json!([]));
+    assert_eq!(snapshot["federatedAsksStale"], true);
+}
