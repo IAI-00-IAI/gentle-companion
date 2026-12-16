@@ -104,6 +104,11 @@ export default function companionExtension(pi: ExtensionAPI) {
   // literal strings, so `gentle-intercom.pending` and `gentle-intercom:pending` are two different channels and
   // a mismatch fails silently -- the event simply never arrives. The colon is the form this file already uses.
   pi.events?.on('gentle-intercom:pending', value => bridge.ingestFederatedPending(value));
+  // **Gentle Shell's desktop snapshot, pushed when its digest changes.** The channel is a literal string
+  // on purpose (gentle-shell lib/desktop-feed.ts DESKTOP_FEED_EVENT): a dot one delivers nothing, with no
+  // error. The payload carries the same jobs and agents objects as the snapshot file, so the same ingest
+  // reads both -- the mtime poller in session_start stays as the startup read.
+  pi.events?.on('gentle-ai:desktop-feed', value => bridge.ingestBackgroundWork(DESKTOP_FEED_TOOL, value));
 
   pi.on("session_start", (_event, ctx) => {
     // Restore only this session's explicit opt-in, never the previous session's.
