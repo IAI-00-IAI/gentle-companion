@@ -183,9 +183,17 @@ export class CompanionBridge implements AskChannel {
    */
   ingestFederatedPending(value: unknown) {
     const items = normalizeFederatedPending(value);
-    if (!items) return;
+    if (!items) {
+      // The kept list is not a current answer: say so. A report that keeps being unreadable does not
+      // send the same flag twice.
+      if (this.snapshot.federatedAsksStale === true) return;
+      this.snapshot.federatedAsksStale = true;
+      this.send({ type: "session.update", session: { federatedAsksStale: true } });
+      return;
+    }
     this.snapshot.federatedAsks = items;
-    this.send({ type: "session.update", session: { federatedAsks: items } });
+    this.snapshot.federatedAsksStale = false;
+    this.send({ type: "session.update", session: { federatedAsks: items, federatedAsksStale: false } });
   }
 
   ingestTasks(value: unknown) {

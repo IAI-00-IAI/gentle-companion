@@ -169,6 +169,7 @@ async function sharedLifecycleSession(options: { models?: Array<{ id: string; pr
   const submissions: Array<{ text: string; options: any }> = [];
   const modelChanges: any[] = [];
   const thinkingLevelChanges: string[] = [];
+  const bus: Record<string, (value: unknown) => void> = {};
   let idle = true;
   let aborts = 0;
   const ctx: any = {
@@ -184,7 +185,7 @@ async function sharedLifecycleSession(options: { models?: Array<{ id: string; pr
     getSessionName: () => undefined, getCommands: () => [], appendEntry() {},
     setModel: async (model: any) => { modelChanges.push(model); ctx.model = model; return true; },
     setThinkingLevel: (level: string) => { thinkingLevelChanges.push(level); ctx.thinkingLevel = level; },
-    events: { on() {}, emit() {} },
+    events: { on: (channel: string, handler: (value: unknown) => void) => { bus[channel] = handler; }, emit() {} },
     on: (name: string, handler: any) => { events[name] = handler; },
     registerCommand: (name: string, command: any) => { commands[name] = command; },
     registerTool() {},
@@ -200,7 +201,7 @@ async function sharedLifecycleSession(options: { models?: Array<{ id: string; pr
   socket.readyState = 1;
   socket.emit('open');
   return {
-    events, ctx, socket, submissions, modelChanges, thinkingLevelChanges,
+    events, ctx, socket, submissions, modelChanges, thinkingLevelChanges, bus,
     get aborts() { return aborts; },
     setIdle(value: boolean) { idle = value; },
     close() {
@@ -661,5 +662,41 @@ test('native model and thinking level commands change only what this Pi session 
     await nextTurn();
     assert.deepEqual(app.thinkingLevelChanges, ['high']);
     assert.equal(app.socket.frames.findLast((frame: any) => frame.event === 'command.result').payload.status, 'rejected');
+  } finally { app.close(); }
+});
+
+test('an unreadable federated pending report marks the kept list stale instead of reading as none', async () => {
+  const app = await sharedLifecycleSession();
+  try {
+    const entry = { peer: 'a'.repeat(64), ask: 'ask-1', session: 's-1' };
+    // Mirrors the daemon: every session.update merges into what an earlier one said.
+    const merged: Record<string, any> = {};
+    const patch = () => {
+      const frame = app.socket.frames.at(-1);
+      assert.equal(frame.type, 'session.update');
+      Object.assign(merged, frame.session);
+      return merged;
+    };
+
+    app.bus['gentle-intercom:pending']({ asks: [entry] });
+    assert.deepEqual(app.socket.frames.at(-1).session, { federatedAsks: [entry], federatedAsksStale: false });
+    patch();
+
+    // A report that cannot be read keeps the list and says it is stale -- it must never look like
+    // «nothing waiting», which is the empty list with stale false.
+    app.bus['gentle-intercom:pending']({ asks: [{ nonsense: true }] });
+    assert.deepEqual(app.socket.frames.at(-1).session, { federatedAsksStale: true });
+    patch();
+    assert.deepEqual(merged.federatedAsks, [entry], 'the last good list survives the refusal');
+    assert.equal(merged.federatedAsksStale, true);
+
+    // The same unreadable report again does not send the flag twice.
+    const before = app.socket.frames.length;
+    app.bus['gentle-intercom:pending']({ asks: [{ nonsense: true }] });
+    assert.equal(app.socket.frames.length, before);
+
+    // An empty but readable report is a fact: nothing waiting, and not stale.
+    app.bus['gentle-intercom:pending']({ asks: [] });
+    assert.deepEqual(app.socket.frames.at(-1).session, { federatedAsks: [], federatedAsksStale: false });
   } finally { app.close(); }
 });

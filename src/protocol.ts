@@ -95,6 +95,12 @@ export type SessionSnapshot = {
    * overlapped in time.
    */
   federatedAsks?: FederatedAsk[];
+  /**
+   * `true` when the last report from the intercom could not be read: `federatedAsks` is then the last
+   * known good list, not a current answer. `false` after any readable report, including `[]`.
+   * Absent means the field was never reported; `[]` with `false` means «none waiting».
+   */
+  federatedAsksStale?: boolean;
 };
 
 /**
