@@ -10,11 +10,15 @@ import { gitChangesError, readGitChanges } from "./git-changes.js";
 import { sessionChangedPaths } from "./session-changes.js";
 import { normalizeTasks, sessionTasks } from "./session-tasks.js";
 import { normalizeFederatedPending } from "./federated-pending.js";
+import { discoverPermissionMode, type PermissionModeAdapter } from "./permission-mode.js";
 import { heuristicTitle, inferTitle, needsInference, promptKey, savedTitles, TITLE_ENTRY } from "./title.js";
-import type { AskAnswers, AskRequest, BridgeMessage, ServerMessage, SessionSnapshot, SessionTask, TempFile } from "./protocol.js";
+import type { AskAnswers, AskRequest, BridgeMessage, PermissionModeName, ServerMessage, SessionSnapshot, SessionTask, TempFile } from "./protocol.js";
 
 /** Pi's ThinkingLevel (pi-agent-core types.d.ts): the names setThinkingLevel accepts. */
 const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/** Gentle Shell's permission modes (gentle-shell lib/permission-mode-policy.ts). */
+const PERMISSION_MODES: readonly PermissionModeName[] = ["normal", "auto", "yolo", "super-yolo"];
 
 export class CompanionBridge implements AskChannel {
   private pendingPrompt?: string;
@@ -37,6 +41,11 @@ export class CompanionBridge implements AskChannel {
   private restoreStatus?: () => void;
   private telemetry = new TelemetryRelay();
   private backgroundWork = new BackgroundWorkTracker();
+  /** gentle-shell's permission mode adapter, when the host answered the request channel. */
+  private permissionModeAdapter?: PermissionModeAdapter;
+  private permissionModeStop?: () => void;
+  private permissionModeProbe?: Promise<void>;
+  private permissionModePublished?: PermissionModeName;
   private taskCache?: { sessionId?: string; leafId: string | null; items: SessionTask[] };
   private closed = false;
   private activated = false;
@@ -73,6 +82,7 @@ export class CompanionBridge implements AskChannel {
     this.ctx = ctx;
     if (this.activated && this.snapshot.remoteEnabled && ctx.hasUI && !this.restoreDialogs) this.restoreDialogs = relayDialogs(ctx.ui, this, this.toolDialogs, this.popups);
     this.refreshMetadata();
+    if (!this.permissionModeAdapter) this.refreshPermissionMode();
   }
 
   setName(name?: string) {
@@ -365,6 +375,10 @@ export class CompanionBridge implements AskChannel {
 
   close() {
     this.closed = true;
+    this.permissionModeStop?.();
+    this.permissionModeStop = undefined;
+    this.permissionModeAdapter?.dispose?.();
+    this.permissionModeAdapter = undefined;
     this.restoreDialogs?.();
     this.restoreDialogs = undefined;
     this.popups.clear();
@@ -480,6 +494,9 @@ export class CompanionBridge implements AskChannel {
       case "thinking_level":
         this.setThinkingLevel(command.level, message.requestId);
         break;
+      case "permission_mode":
+        await this.setPermissionMode(command.mode, message.requestId);
+        break;
       case "popup_input":
         this.popups.input(command.popupId, command.data);
         break;
@@ -569,6 +586,86 @@ export class CompanionBridge implements AskChannel {
     } catch {
       this.receipt(requestId, "rejected", "Pi could not set the thinking level.");
     }
+  }
+
+  /**
+   * **Ask gentle-shell for this session's permission mode.** One discovery per bridge (the adapter
+   * lives with the policy in the host process); after that the adapter's `observe` pushes changes
+   * and we only need to re-read. No adapter, no answer, or `UNAVAILABLE` leaves the snapshot field
+   * absent — «unknown», never a fabricated `normal`.
+   */
+  private refreshPermissionMode() {
+    if (this.closed || !this.ctx || this.permissionModeProbe) return;
+    if (this.permissionModeAdapter) {
+      void this.publishPermissionMode();
+      return;
+    }
+    const ctx = this.ctx;
+    this.permissionModeProbe = discoverPermissionMode(this.pi, ctx).then(adapter => {
+      this.permissionModeProbe = undefined;
+      if (!adapter || this.closed) { adapter?.dispose?.(); return; }
+      this.permissionModeAdapter = adapter;
+      this.permissionModeStop = adapter.observe?.(() => void this.publishPermissionMode());
+      void this.publishPermissionMode();
+    });
+  }
+
+  private async publishPermissionMode() {
+    const adapter = this.permissionModeAdapter;
+    if (!adapter || this.closed) return;
+    let mode: PermissionModeName | undefined;
+    try {
+      const snapshot = adapter.readSnapshot ? await adapter.readSnapshot() : undefined;
+      if (snapshot) {
+        mode = snapshot.yolo === "UNAVAILABLE" ? undefined : snapshot.mode;
+      } else if (adapter.readMode) {
+        mode = await adapter.readMode();
+      }
+    } catch { return; }
+    if (mode !== undefined && !PERMISSION_MODES.includes(mode)) mode = undefined;
+    if (this.permissionModePublished === mode) return;
+    this.permissionModePublished = mode;
+    this.snapshot.permissionMode = mode;
+    this.send({ type: "session.update", session: { permissionMode: mode } });
+  }
+
+  /**
+   * Changing the permission posture is a human act, so the remote door asks for an idle Pi: a turn
+   * already running is not the moment for the posture to move under it. The policy's own bounds
+   * still decide (an interactive primary session with an identifiable workspace) -- we only carry
+   * its `false` back as a rejection.
+   */
+  private async setPermissionMode(mode: string, requestId?: string) {
+    const ctx = this.ctx;
+    if (!ctx || typeof mode !== "string" || !(PERMISSION_MODES as readonly string[]).includes(mode)) {
+      this.receipt(requestId, "rejected", "Choose one of the session permission modes (normal, auto, yolo, super-yolo).");
+      return;
+    }
+    if (!ctx.isIdle() || ctx.hasPendingMessages?.()) {
+      this.receipt(requestId, "rejected", "Wait until Pi is idle and has no queued messages to change the permission mode.");
+      return;
+    }
+    if (!this.permissionModeAdapter) {
+      this.refreshPermissionMode();
+      await this.permissionModeProbe;
+    }
+    const adapter = this.permissionModeAdapter;
+    if (!adapter || typeof adapter.setMode !== "function") {
+      this.receipt(requestId, "rejected", "This Pi host does not let Companion change the session permission mode.");
+      return;
+    }
+    let changed = false;
+    try { changed = await adapter.setMode(mode as PermissionModeName); } catch { changed = false; }
+    if (!changed) {
+      this.receipt(requestId, "rejected", "The permission mode was not changed for this session.");
+      return;
+    }
+    const chosen = mode as PermissionModeName;
+    this.snapshot.permissionMode = chosen;
+    this.permissionModePublished = chosen;
+    this.send({ type: "session.update", session: { permissionMode: chosen } });
+    void this.publishPermissionMode();
+    this.receipt(requestId, "accepted", `Permission mode set to ${mode}.`);
   }
 
   private async sendGitDiff(staged: boolean, worktree?: string, requestId?: string) {

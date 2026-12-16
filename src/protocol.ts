@@ -79,6 +79,12 @@ export type SessionSnapshot = {
   /** Models this Pi session can select (ctx.modelRegistry.getAvailable), bounded to 500. */
   availableModels?: SessionModel[];
   effort?: string | null;
+  /**
+   * Gentle Shell's permission mode for this session (normal/auto/yolo/super-yolo), when the host could
+   * tell. **Absent is «unknown»**: a plain Pi session, or a host that does not answer the
+   * permission-mode channel. Never default it to `normal`.
+   */
+  permissionMode?: PermissionModeName;
   telemetry?: SessionTelemetry;
   remoteEnabled: boolean;
   commands?: { name: string; description?: string; source: 'extension' | 'prompt' | 'skill' }[];
@@ -117,6 +123,9 @@ export type GitChanges = { scope?: 'session'; diff: string; files: { path: strin
 
 export type SessionModel = { id: string; provider: string; name: string };
 
+/** Gentle Shell's per-session permission mode (gentle-shell lib/yolo-session-policy.ts). */
+export type PermissionModeName = "normal" | "auto" | "yolo" | "super-yolo";
+
 export type BrowserCommand =
   | { type: "popup_input"; popupId: string; data: string }
   | { type: "popup_close"; popupId: string }
@@ -127,6 +136,7 @@ export type BrowserCommand =
   | { type: "git_diff"; staged?: boolean; worktree?: string; requestId?: string }
   | { type: "model_select"; modelId: string }
   | { type: "thinking_level"; level: string }
+  | { type: "permission_mode"; mode: string }
   | { type: "ask_answer"; requestId: string; answers: AskAnswers }
   | { type: "ask_cancel"; requestId: string };
 
