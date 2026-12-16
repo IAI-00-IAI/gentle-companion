@@ -59,10 +59,13 @@ test('session feed separates user messages and hides raw shell scripts behind a 
   assert.match(source, /backgroundDialog\?\.showModal\(\)/);
   assert.match(source, /onclose=\{\(\) => \{ backgroundOpen = false; selectedBackgroundKey = null; focusSessionMenu\(\); \}\}/);
   assert.match(source, /elapsedTime\(item\.startedAt, backgroundNow\)/);
-  assert.match(source, /let backgroundTab = \$state<'active' \| 'stopped'>\('active'\)/);
+  // Was `'active' | 'stopped'` and `aria-pressed={backgroundTab === 'stopped'}`; the tab groups
+  // every non-running state (exited, stopped, failed), so its name follows what it groups. The
+  // filter is still !isBackgroundActive, untouched.
+  assert.match(source, /let backgroundTab = \$state<'active' \| 'finished'>\('active'\)/);
   assert.ok(source.includes("t('session.detail.bg.tabs')"));
   assert.match(source, /aria-pressed=\{backgroundTab === 'active'\}/);
-  assert.match(source, /aria-pressed=\{backgroundTab === 'stopped'\}/);
+  assert.match(source, /aria-pressed=\{backgroundTab === 'finished'\}/);
   assert.match(source, /class="background-item"/);
   assert.ok(source.includes("t('session.detail.bg.details')"));
   assert.ok(source.includes("t('session.detail.bg.detail.readonly')"));
@@ -70,6 +73,13 @@ test('session feed separates user messages and hides raw shell scripts behind a 
   assert.match(source, /aria-labelledby="tasks-title"/);
   assert.match(source, /\.task-list\s*\{[^}]*overflow: auto/s);
   assert.ok(source.includes("t('session.detail.bg.close')"));
+});
+test('the finished tab is named for the group it shows, in both catalogues', () => {
+  const i18n = readFileSync(new URL('../ui/src/lib/i18n.svelte.ts', import.meta.url), 'utf8');
+  assert.ok(i18n.includes("'session.detail.bg.tab.finished': 'Finished'"));
+  assert.ok(i18n.includes("'session.detail.bg.tab.finished': 'Finalizados'"));
+  assert.ok(!i18n.includes('session.detail.bg.tab.stopped'));
+  assert.ok(!i18n.includes('session.detail.bg.none.stopped'));
 });
 test('thinking renders markdown with a live animated state', () => {
   const source = readFileSync(new URL('../ui/src/routes/sessions/[id]/+page.svelte', import.meta.url), 'utf8');

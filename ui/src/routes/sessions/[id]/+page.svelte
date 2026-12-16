@@ -145,7 +145,7 @@
   ]);
   const isBackgroundActive = (item: { state?: string }) => item.state === undefined || ['running', 'working', 'queued'].includes(item.state);
   const activeBackgroundItems = $derived(backgroundItems.filter(isBackgroundActive));
-  const stoppedBackgroundItems = $derived(backgroundItems.filter(item => !isBackgroundActive(item)));
+  const finishedBackgroundItems = $derived(backgroundItems.filter(item => !isBackgroundActive(item)));
   const tasks = $derived(session?.tasks ?? []);
   const taskParents = $derived(new Set(tasks.flatMap(task => task.parentId ? [task.parentId] : [])));
   const taskLeaves = $derived(tasks.filter(task => !taskParents.has(task.id)));
@@ -208,8 +208,8 @@
   let backgroundDialog = $state<HTMLDialogElement | null>(null);
   let backgroundOpen = $state(false);
   let backgroundNow = $state(Date.now());
-  let backgroundTab = $state<'active' | 'stopped'>('active');
-  const shownBackgroundItems = $derived(backgroundTab === 'active' ? activeBackgroundItems : stoppedBackgroundItems);
+  let backgroundTab = $state<'active' | 'finished'>('active');
+  const shownBackgroundItems = $derived(backgroundTab === 'active' ? activeBackgroundItems : finishedBackgroundItems);
   let selectedBackgroundKey = $state<{ kind: 'Shell' | 'Subagent'; id: string } | null>(null);
   const selectedBackgroundItem = $derived(backgroundItems.find(item => item.kind === selectedBackgroundKey?.kind && item.id === selectedBackgroundKey?.id));
   $effect(() => {
@@ -805,10 +805,10 @@ $effect(() => { $langStore; });
       <header><div><h2 id="background-title">{t('session.detail.background')}</h2><p>{companion.connection === 'online' ? t('session.detail.bg.online') : t('session.detail.bg.offline')}</p></div><button type="button" class="btn btn-ghost btn-icon" aria-label={t('session.detail.bg.close')} onclick={() => backgroundDialog?.close()}><Icon name="close" /></button></header>
       <nav class="background-tabs" aria-label={t('session.detail.bg.tabs')}>
         <button type="button" class:active={backgroundTab === 'active'} aria-pressed={backgroundTab === 'active'} onclick={() => backgroundTab = 'active'}>{t('session.detail.bg.tab.active')} <span>{activeBackgroundItems.length}</span></button>
-        <button type="button" class:active={backgroundTab === 'stopped'} aria-pressed={backgroundTab === 'stopped'} onclick={() => backgroundTab = 'stopped'}>{t('session.detail.bg.tab.stopped')} <span>{stoppedBackgroundItems.length}</span></button>
+        <button type="button" class:active={backgroundTab === 'finished'} aria-pressed={backgroundTab === 'finished'} onclick={() => backgroundTab = 'finished'}>{t('session.detail.bg.tab.finished')} <span>{finishedBackgroundItems.length}</span></button>
       </nav>
       {#if shownBackgroundItems.length}<ul>{#each shownBackgroundItems as item (item.kind + item.id)}<li><button type="button" class="background-item" onclick={() => selectedBackgroundKey = { kind: item.kind, id: item.id }} aria-label={t('session.detail.bg.view', { kind: backgroundKindLabel(item.kind), name: item.name })}><Icon name={item.icon} size={16} /><div><strong>{item.name}</strong><code>{item.id}</code>{#if isBackgroundActive(item)}<small class="background-elapsed" title={t('session.detail.bg.elapsed')}><Icon name="clock" size={12} />{elapsedTime(item.startedAt, backgroundNow)}{#if item.startedAt !== undefined}<span>{t('session.detail.elapsed')}</span>{/if}</small>{/if}</div><span class="background-state">{backgroundStatus(item, item.kind === 'Shell' ? 'running' : 'working')}</span></button></li>{/each}</ul>
-      {:else}<p class="subtle">{backgroundTab === 'active' ? t('session.detail.bg.none.active') : t('session.detail.bg.none.stopped')}</p>{/if}
+      {:else}<p class="subtle">{backgroundTab === 'active' ? t('session.detail.bg.none.active') : t('session.detail.bg.none.finished')}</p>{/if}
       {#if selectedBackgroundItem}
         <section class="background-detail" aria-label={t('session.detail.bg.details')}>
           <header><div><h3>{t('session.detail.bg.detail.title', { kind: backgroundKindLabel(selectedBackgroundItem.kind) })}</h3><p>{t('session.detail.bg.detail.readonly')}</p></div><button type="button" class="btn btn-ghost btn-icon" aria-label={t('session.detail.bg.detail.close')} onclick={() => selectedBackgroundKey = null}><Icon name="close" /></button></header>
