@@ -309,6 +309,7 @@ const CLOSE_DISCONNECTED: u16 = 4001;
 const CLOSE_REVOKED: u16 = 4003;
 /// Wrong pairing codes tolerated per window before every open invitation is withdrawn.
 const CODE_FAILURE_LIMIT: usize = 10;
+const BROWSER_RECEIPT_CAPACITY: usize = 64;
 const CODE_FAILURE_WINDOW_SECS: u64 = 600;
 
 use config::{Settings, StoredDevice};
@@ -539,6 +540,8 @@ struct DeviceView {
 struct BrowserEnvelope {
     #[serde(rename = "sessionId")]
     session_id: String,
+    #[serde(rename = "requestId", default)]
+    request_id: Option<String>,
     command: Value,
 }
 
@@ -6013,6 +6016,7 @@ async fn browser_socket(socket: WebSocket, state: AppState, device_id: Option<St
     let mut kicks = state.kick_tx.subscribe();
     let mut shutdown = state.shutdown_tx.subscribe();
     let (close_tx, mut close_rx) = mpsc::unbounded_channel::<(u16, &'static str)>();
+    let (receipt_tx, mut receipt_rx) = mpsc::channel::<Value>(BROWSER_RECEIPT_CAPACITY);
     if let Some(id) = &device_id {
         set_device_connection(&state, id, 1).await;
     }
@@ -6038,6 +6042,10 @@ async fn browser_socket(socket: WebSocket, state: AppState, device_id: Option<St
                         let _ = sender.send(Message::Close(Some(frame))).await;
                     }
                     break;
+                }
+                receipt = receipt_rx.recv() => {
+                    let Some(receipt) = receipt else { break };
+                    if sender.send(Message::Text(receipt.to_string().into())).await.is_err() { break; }
                 }
                 event = events.recv() => match event {
                     Ok(value) => {
@@ -6076,7 +6084,11 @@ async fn browser_socket(socket: WebSocket, state: AppState, device_id: Option<St
                     // A watch is not a session command: it carries no `sessionId` and never reaches a
                     // command channel. Intercepted here, before the envelope parse that would drop it.
                     if !handle_feed_watch(&state, &text).await {
-                        forward_browser_command(&state, &text, remote).await;
+                        if let Some(receipt) = forward_browser_command(&state, &text, remote).await {
+                            // Do not turn one slow tab into an unbounded queue or
+                            // silently drop a receipt on an otherwise live socket.
+                            if receipt_tx.try_send(receipt).is_err() { break; }
+                        }
                     }
                 }
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
@@ -6244,23 +6256,57 @@ async fn federated_watch_loop(
     }
 }
 
-async fn forward_browser_command(state: &AppState, text: &str, remote: bool) {
-    let Ok(envelope) = serde_json::from_str::<BrowserEnvelope>(text) else { return };
+async fn forward_browser_command(state: &AppState, text: &str, remote: bool) -> Option<Value> {
+    let envelope = serde_json::from_str::<BrowserEnvelope>(text).ok()?;
+    if envelope.request_id.as_ref().is_some_and(|id| {
+        id.is_empty() || id.len() > 128
+            || !id.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.:".contains(&c))
+            || !valid_session_id(&envelope.session_id)
+    }) {
+        return None; // malformed correlation IDs are never echoed or forwarded
+    }
+    let receipt = |queued: bool| {
+        envelope.request_id.as_ref().map(|request_id| {
+            let mut receipt = serde_json::json!({
+                "type": "command.receipt", "sessionId": envelope.session_id, "requestId": request_id,
+                "status": if queued { "queued" } else { "rejected" },
+            });
+            if !queued {
+                // Same answer for foreign, absent, closed or read-only sessions.
+                // In particular, never echo the prompt or draft being rejected.
+                receipt["message"] = Value::String("Session is unavailable for this command.".into());
+            }
+            receipt
+        })
+    };
     let sessions = state.sessions.read().await;
-    let Some(session) = sessions.get(&envelope.session_id) else { return };
+    let Some(session) = sessions.get(&envelope.session_id) else { return receipt(false) };
     if remote && session.snapshot.get("remoteEnabled").and_then(Value::as_bool) != Some(true) {
-        return;
+        return receipt(false);
     }
     if session.snapshot.get("readOnly").and_then(Value::as_bool) == Some(true)
-        && !matches!(envelope.command.get("type").and_then(Value::as_str), Some("ask_answer" | "ask_cancel")) { return; }
-    let Some(command_tx) = &session.command_tx else { return };
-    if command_tx.send(serde_json::json!({ "type": "command", "command": envelope.command.clone() })).is_err() { return; }
+        && !matches!(envelope.command.get("type").and_then(Value::as_str), Some("ask_answer" | "ask_cancel")) {
+        return receipt(false);
+    }
+    if envelope.request_id.is_some()
+        && matches!(session.snapshot.get("status").and_then(Value::as_str), Some("stopped" | "disconnected" | "reconnecting")) {
+        return receipt(false);
+    }
+    let Some(command_tx) = &session.command_tx else { return receipt(false) };
+    let mut command = serde_json::json!({ "type": "command", "command": envelope.command.clone() });
+    if let Some(ref request_id) = envelope.request_id {
+        command["requestId"] = Value::String(request_id.clone());
+    }
+    if command_tx.send(command).is_err() { return receipt(false); }
+    // Keep the user activity ordered with the routed command. The receipt only
+    // describes a daemon queue handoff, never Pi acceptance or execution.
     // Show what was sent on every open companion (and after a reload), not just the sender's tab.
     if let Some(entry) = activity::user_message(&envelope.command) {
         let mut log = state.activity.write().await;
         let message = log.record(&envelope.session_id, entry);
         broadcast(state, serde_json::json!({ "type": "bridge.event", "sessionId": envelope.session_id, "message": message }));
     }
+    receipt(true)
 }
 
 async fn bridge_ws(

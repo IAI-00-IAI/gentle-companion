@@ -9102,3 +9102,54 @@ async fn bridge_command_results_are_relayed_but_never_recorded_as_activity() {
     assert!(!events.contains(&"command.result"), "command results are display-only: {events:?}");
     assert!(!events.contains(&"quota.refresh.result"), "quota results are display-only: {events:?}");
 }
+
+#[tokio::test]
+async fn command_receipt_is_correlated_private_and_only_reports_a_queue_handoff() {
+    let state = test_state();
+    let address = serve(local_router(state.clone())).await;
+    let mut browser = ws_connect(address, "/ws/browser", Some(CONSOLE_ORIGIN), None).await.unwrap();
+    let mut another_tab = ws_connect(address, "/ws/browser", Some(CONSOLE_ORIGIN), None).await.unwrap();
+    let mut pi = bridge(address, "s1", false).await;
+
+    send_json(&mut browser, json!({"sessionId":"s1","requestId":"submit-1","command":{"type":"compact"}})).await;
+    let command = next_matching(&mut pi, |v| v["type"] == "command").await;
+    assert_eq!(command, json!({"type":"command","requestId":"submit-1","command":{"type":"compact"}}));
+    let receipt = next_matching(&mut browser, |v| v["type"] == "command.receipt").await;
+    assert_eq!(receipt, json!({"type":"command.receipt","sessionId":"s1","requestId":"submit-1","status":"queued"}));
+
+    state.sessions.write().await.get_mut("s1").unwrap().snapshot["readOnly"] = json!(true);
+    send_json(&mut browser, json!({"sessionId":"s1","requestId":"submit-2","command":{"type":"prompt","text":"sensitive draft"}})).await;
+    let receipt = next_matching(&mut browser, |v| v["type"] == "command.receipt").await;
+    assert_eq!(receipt["status"], "rejected");
+    assert_eq!(receipt["requestId"], "submit-2");
+    assert!(!receipt.to_string().contains("sensitive draft"));
+    assert_no_frame(&mut pi, 100, |v| v["type"] == "command" && v["requestId"] == "submit-2").await;
+
+    send_json(&mut browser, json!({"sessionId":"missing","requestId":"submit-3","command":{"type":"quota_refresh"}})).await;
+    let receipt = next_matching(&mut browser, |v| v["type"] == "command.receipt").await;
+    assert_eq!(receipt["status"], "rejected");
+    assert_eq!(receipt["sessionId"], "missing");
+    assert_no_frame(&mut another_tab, 100, |v| v["type"] == "command.receipt").await;
+}
+
+#[tokio::test]
+async fn command_receipt_does_not_expose_an_unshared_session_to_a_paired_device() {
+    let state = test_state();
+    let (_, token) = pair(&state).await;
+    let local = serve(local_router(state.clone())).await;
+    let remote = serve(remote_router(state.clone())).await;
+    let protocols = format!("pi-companion, token.{token}");
+    let mut phone = ws_connect(remote, "/ws/browser", Some(DEVICE_ORIGIN), Some(&protocols)).await.unwrap();
+    let mut pi = bridge(local, "private", false).await;
+    let mut messages = Vec::new();
+    for session in ["private", "missing"] {
+        send_json(&mut phone, json!({"sessionId":session,"requestId":"try-prompt","command":{"type":"prompt","text":"private draft"}})).await;
+        let receipt = next_matching(&mut phone, |v| v["type"] == "command.receipt").await;
+        assert_eq!(receipt["status"], "rejected");
+        assert_eq!(receipt["sessionId"], session);
+        assert!(!receipt.to_string().contains("private draft"));
+        messages.push(receipt["message"].clone());
+    }
+    assert_eq!(messages[0], messages[1]);
+    assert_no_frame(&mut pi, 100, |v| v["type"] == "command").await;
+}
