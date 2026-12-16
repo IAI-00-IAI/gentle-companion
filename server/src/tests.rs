@@ -840,8 +840,8 @@ async fn bridge_reconnect_keeps_the_session_and_its_files() {
     assert_eq!(status, StatusCode::OK);
 
     pi.close(None).await.unwrap();
-    let stopped = next_matching(&mut browser, |v| v["type"] == "session.update" && v["patch"]["status"] == "stopped").await;
-    assert_eq!(stopped["sessionId"], "s1");
+    let reconnecting = next_matching(&mut browser, |v| v["type"] == "session.update" && v["patch"]["status"] == "reconnecting").await;
+    assert_eq!(reconnecting["sessionId"], "s1");
 
     let mut pi = ws_connect(addr, "/ws/bridge/s1", None, None).await.unwrap();
     send_json(&mut pi, json!({ "type": "register", "session": { "id": "s1", "remoteEnabled": false, "status": "idle" } })).await;
@@ -9152,4 +9152,36 @@ async fn command_receipt_does_not_expose_an_unshared_session_to_a_paired_device(
     }
     assert_eq!(messages[0], messages[1]);
     assert_no_frame(&mut pi, 100, |v| v["type"] == "command").await;
+}
+
+#[tokio::test]
+async fn only_the_current_disconnected_epoch_can_expire_the_grace() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let address = serve(local.clone()).await;
+    let mut browser = ws_connect(address, "/ws/browser", Some(CONSOLE_ORIGIN), None).await.unwrap();
+    let mut first = bridge(address, "s1", false).await;
+    first.close(None).await.unwrap();
+    next_matching(&mut browser, |v| v["patch"]["status"] == "reconnecting").await;
+    let first_epoch = state.reconnect_epochs.lock().await["s1"].clone();
+    let mut second = bridge(address, "s1", false).await;
+    let (status, _) = call(&local, upload("/api/sessions/s1/files", Some(CONSOLE_ORIGIN), None, "latest.txt", "text/plain", b"second epoch")).await;
+    assert_eq!(status, StatusCode::OK);
+    second.close(None).await.unwrap();
+    next_matching(&mut browser, |v| v["patch"]["status"] == "reconnecting").await;
+    let second_epoch = state.reconnect_epochs.lock().await["s1"].clone();
+
+    finish_bridge_disconnect(&state, "s1", &first_epoch).await;
+    assert_eq!(state.sessions.read().await["s1"].snapshot["status"], "reconnecting");
+    let files = session_files(&state, "s1").await;
+    assert_eq!(files.len(), 1);
+    assert_eq!(fs::read(&files[0].path).await.unwrap(), b"second epoch");
+
+    finish_bridge_disconnect(&state, "s1", &second_epoch).await;
+    let stopped = next_matching(&mut browser, |v| v["patch"]["status"] == "stopped").await;
+    assert_eq!(stopped["sessionId"], "s1");
+    assert!(stopped["patch"]["disconnectedAt"].as_u64().is_some());
+    assert!(session_files(&state, "s1").await.is_empty());
+    assert!(!state.temp_root.join("s1").exists());
+    assert_eq!(delete_session(&state, "s1", false).await.unwrap(), StatusCode::NO_CONTENT);
 }
