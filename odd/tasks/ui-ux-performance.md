@@ -171,3 +171,12 @@ texto plano.
   entrada), 2.786 nodos en la página, y 0 frames perdidos (>25 ms) tanto en reposo como
   desplazando, a 16,3/16,6 ms de media. Con el cap de 300 entradas, virtualizar no tiene objetivo
   en el feed de texto; queda saber cuánto pesa una entrada de herramienta con código resaltado.
+
+- L10 — T5 implementado en `feat/density-compact` (commit `b821015`, rama publicada en `dev` y
+  `forgejo`; `main` sin tocar): 945 declaraciones de espaciado en 43 ficheros pasan a
+  `calc(Npx * var(--dens))`, `--dens` 0.82 por defecto y 1 en cómodo, control en Ajustes con
+  `pi-companion-density` y script de primer pintado en `app.html`. Medido en navegador: padding
+  12px → 9,84px y margin 8px → 6,56px en compacto a 375 y a 1280. Checks: `npm run check` 0/0,
+  `test:extension` 816/816, `ui:build`, `verify/feed-keys.sh`. Queda la prueba en pantalla de
+  Ricardo antes de mergear a `main`.
+
