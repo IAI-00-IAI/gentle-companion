@@ -2158,11 +2158,9 @@ async fn federation_session_prompt(
         name
     );
     let text = format!("{origin} {}", prompt.text);
-    let mut command = serde_json::json!({ "type": "prompt", "text": text });
-    // Carried with the text, so the agent on this side can see which question it is answering.
-    if let Some(reply_to) = reply_to {
-        command["replyTo"] = serde_json::json!(reply_to);
-    }
+    // No `replyTo` sibling on the command: the agent's input event carries text only, so a
+    // structured copy would be a field nobody reads. The prefix above is the carrier.
+    let command = serde_json::json!({ "type": "prompt", "text": text });
     if command_tx.send(serde_json::json!({ "type": "command", "command": command.clone() })).is_err() {
         return (
             axum::http::StatusCode::CONFLICT,

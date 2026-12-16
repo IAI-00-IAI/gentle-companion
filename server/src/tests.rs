@@ -7007,8 +7007,9 @@ async fn the_console_aggregate_carries_the_peers_open_questions() {
 ///
 /// **A test that puts the field in a struct and reads it from the same struct proves nothing** -- it is
 /// the phone calling itself, which is how `pendingAsks` passed while the console could not see it.
-/// This one sends through the console's door and asserts the field arrives at the *far* end, in the
-/// command the peer hands its own agent.
+/// This one sends through the console's door and asserts the id arrives at the *far* end, in the
+/// prefix the peer's agent reads: the command's text is the only carrier, because Pi's input event
+/// carries text only and a structured sibling would be a field nobody reads.
 ///
 /// And an invalid target is **refused, not dropped**: dropping it would answer nobody while looking
 /// like an answer, which is the silent loss the shared body exists to prevent.
@@ -7061,9 +7062,14 @@ async fn a_reply_target_crosses_the_hop_and_an_invalid_one_is_refused() {
     // **The assertion this test exists for.** Without it the test passes with the client not sending
     // `replyTo` at all — which is exactly the mutation it was written to fail on.
     let command = rx.try_recv().expect("the command reached the peer's session");
-    assert_eq!(
-        command["command"]["replyTo"], "ask-42",
-        "the reply target must cross both processes: {command}"
+    let command_text = command["command"]["text"].as_str().unwrap_or_default();
+    assert!(
+        command_text.contains("ask=ask-42"),
+        "the reply target must cross both processes in the prefix the agent reads: {command}"
+    );
+    assert!(
+        command["command"].get("replyTo").is_none(),
+        "and not in a structured field nobody reads: {command}"
     );
 
     // An invalid target is refused at this door, before any call.
@@ -8158,8 +8164,12 @@ async fn a_federated_prompt_that_answers_an_ask_carries_the_id_in_its_prefix() {
         "a reader capturing session= up to the bracket gets the name alone: {text}"
     );
 
-    // The structured half is unchanged: the text is derived from it, not the other way round.
-    assert_eq!(delivered["command"]["replyTo"], "ask-42");
+    // The prefix is the only carrier: no structured sibling rides on the command, because the
+    // agent's input event carries text only and nothing on the far side reads one.
+    assert!(
+        delivered["command"].get("replyTo").is_none(),
+        "the prefix carries the id, not a field nobody reads: {delivered}"
+    );
 }
 
 /// **A prompt that answers nothing is byte-for-byte what it was before this field existed.**
