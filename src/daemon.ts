@@ -85,15 +85,18 @@ function onPath() {
   return null;
 }
 
-async function newest(paths: string[]) {
-  let best: { path: string; mtime: number } | null = null;
-  for (const path of paths) {
-    try {
-      const info = await stat(path);
-      if (!best || info.mtimeMs > best.mtime) best = { path, mtime: info.mtimeMs };
-    } catch { /* missing */ }
+/**
+ * The local cargo build this checkout should run: release first, debug only as a fallback for a
+ * checkout that has no release build. Release wins regardless of mtime: after a deploy the debug
+ * copy is the newer file, and picking it would run whatever an unrelated `cargo build` or
+ * `cargo test` left in target/debug.
+ */
+export function localDaemonBinary(root: string = PACKAGE_ROOT) {
+  for (const profile of ["release", "debug"]) {
+    const candidate = join(root, "server", "target", profile, EXE);
+    if (existsSync(candidate)) return candidate;
   }
-  return best?.path ?? null;
+  return null;
 }
 
 /** Download the release binary matching this package version and verify it against SHA256SUMS. */
@@ -136,17 +139,14 @@ async function downloadRelease(version: string, log: DaemonLog) {
 /**
  * Binary resolution order:
  * 1. PI_COMPANION_SERVER (explicit override)
- * 2. a local cargo build inside this package checkout (newest of release/debug) — dev workflow
+ * 2. a local cargo build inside this package checkout: release, then debug as a fallback — dev workflow
  * 3. cached release download for this package version
  * 4. pi-companion-server on PATH
  * 5. download the matching GitHub release (sha256-verified) into the cache
  */
 export async function resolveDaemonBinary(log: DaemonLog) {
   if (process.env.PI_COMPANION_SERVER) return process.env.PI_COMPANION_SERVER;
-  const dev = await newest([
-    join(PACKAGE_ROOT, "server", "target", "release", EXE),
-    join(PACKAGE_ROOT, "server", "target", "debug", EXE)
-  ]);
+  const dev = localDaemonBinary();
   if (dev) return dev;
   const version = packageVersion();
   const cached = join(cacheDir(version), EXE);
