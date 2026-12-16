@@ -159,7 +159,7 @@ test('daemon-owned RPC automation can ask without activating a companion bridge'
   }
 });
 
-async function sharedLifecycleSession() {
+async function sharedLifecycleSession(options: { models?: Array<{ id: string; provider: string; name: string }> } = {}) {
   const socketCount = state.sockets.length;
   const probeCount = state.probes;
   (globalThis as any).__companionLifecycleTest = state;
@@ -167,10 +167,13 @@ async function sharedLifecycleSession() {
   const events: Record<string, (event: any, ctx: any) => any> = {};
   const commands: Record<string, any> = {};
   const submissions: Array<{ text: string; options: any }> = [];
+  const modelChanges: any[] = [];
+  const thinkingLevelChanges: string[] = [];
   let idle = true;
   let aborts = 0;
   const ctx: any = {
     cwd: '/project/demo', hasUI: true, isIdle: () => idle,
+    modelRegistry: { getAvailable: () => options.models ?? [] },
     // The session's own abort: the bridge calls `ctx.abort()` for the `abort` command, and a fake
     // ctx without it made that frame indistinguishable from one nobody handled.
     abort: () => { aborts += 1; },
@@ -179,6 +182,8 @@ async function sharedLifecycleSession() {
   };
   install({
     getSessionName: () => undefined, getCommands: () => [], appendEntry() {},
+    setModel: async (model: any) => { modelChanges.push(model); ctx.model = model; return true; },
+    setThinkingLevel: (level: string) => { thinkingLevelChanges.push(level); ctx.thinkingLevel = level; },
     events: { on() {}, emit() {} },
     on: (name: string, handler: any) => { events[name] = handler; },
     registerCommand: (name: string, command: any) => { commands[name] = command; },
@@ -195,7 +200,7 @@ async function sharedLifecycleSession() {
   socket.readyState = 1;
   socket.emit('open');
   return {
-    events, ctx, socket, submissions,
+    events, ctx, socket, submissions, modelChanges, thinkingLevelChanges,
     get aborts() { return aborts; },
     setIdle(value: boolean) { idle = value; },
     close() {
@@ -621,4 +626,40 @@ test('model-written titles are saved once and reused on resume without another m
     app.events.session_shutdown({}, ctx);
     delete (globalThis as any).__companionLifecycleTest;
   }
+});
+
+test('native model and thinking level commands change only what this Pi session offers', async () => {
+  const models = [{ id: 'gpt-test', provider: 'openai-codex', name: 'GPT Test' }];
+  const app = await sharedLifecycleSession({ models });
+  try {
+    const registered = app.socket.frames.findLast((frame: any) => frame.type === 'register').session;
+    assert.deepEqual(registered.availableModels, models, 'the snapshot lists the models this session can select');
+    assert.equal(registered.mainModelProvider, null, 'no model yet is an explicit null, not a missing field');
+
+    // A model this session has: selected, accepted with its requestId.
+    app.socket.emit('message', JSON.stringify({ type: 'command', requestId: 'model-select-1', command: { type: 'model_select', modelId: 'openai-codex/gpt-test' } }));
+    await nextTurn();
+    assert.equal(app.modelChanges[0]?.id, 'gpt-test');
+    assert.equal(app.socket.frames.findLast((frame: any) => frame.event === 'command.result').payload.status, 'accepted');
+
+    // One it does not: refused before Pi is touched.
+    app.socket.emit('message', JSON.stringify({ type: 'command', requestId: 'model-select-2', command: { type: 'model_select', modelId: 'not-available' } }));
+    await nextTurn();
+    assert.equal(app.modelChanges.length, 1);
+    assert.equal(app.socket.frames.findLast((frame: any) => frame.event === 'command.result').payload.status, 'rejected');
+
+    // Thinking effort: a name from Pi's ThinkingLevel is passed through and the snapshot's effort follows.
+    app.ctx.thinkingLevel = 'medium';
+    app.socket.emit('message', JSON.stringify({ type: 'command', requestId: 'think-level-1', command: { type: 'thinking_level', level: 'high' } }));
+    await nextTurn();
+    assert.deepEqual(app.thinkingLevelChanges, ['high']);
+    assert.equal(app.socket.frames.findLast((frame: any) => frame.event === 'command.result').payload.status, 'accepted');
+    assert.equal(app.socket.frames.findLast((frame: any) => frame.session?.effort).session.effort, 'high');
+
+    // A name outside the enum never reaches Pi.
+    app.socket.emit('message', JSON.stringify({ type: 'command', requestId: 'think-level-2', command: { type: 'thinking_level', level: 'turbo' } }));
+    await nextTurn();
+    assert.deepEqual(app.thinkingLevelChanges, ['high']);
+    assert.equal(app.socket.frames.findLast((frame: any) => frame.event === 'command.result').payload.status, 'rejected');
+  } finally { app.close(); }
 });
