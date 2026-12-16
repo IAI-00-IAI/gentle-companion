@@ -25,30 +25,40 @@
    */
   let federated = $state<{ peer: string; row: FederatedPeerRow }[]>([]);
   let aliases = $state<AliasMap>({});
+  let federatedLoad = 0;
+
+  /**
+   * The daemon answers this live, one call per peer; a cached row is how a session that no longer
+   * exists went on being offered as writable after a peer restarted. So it is asked again on mount,
+   * on refresh, and whenever the daemon connection or the local sessions change.
+   */
+  async function loadFederated(): Promise<void> {
+    const token = ++federatedLoad;
+    try {
+      const answer = await companion.request<{ peers: unknown[] }>('/api/federation/sessions');
+      if (token !== federatedLoad) return;
+      federated = (answer.peers ?? [])
+        .map(readFederatedPeer)
+        .filter((row): row is FederatedPeerRow => row !== null && row.fetch === 'answered' && (row.sessions?.length ?? 0) > 0)
+        .map((row) => ({ peer: row.label || row.fingerprint.slice(0, 8), row }));
+    } catch {
+      if (token !== federatedLoad) return;
+      // No federated block rather than a broken list: this screen's own job is the sessions of
+      // this daemon, and a federation route that fails must not take it down.
+      federated = [];
+    }
+  }
 
   $effect(() => {
     aliases = readAliases(typeof localStorage === 'undefined' ? null : localStorage);
   });
 
   $effect(() => {
-    let cancelled = false;
-    void (async () => {
-      try {
-        const answer = await companion.request<{ peers: unknown[] }>('/api/federation/sessions');
-        if (cancelled) return;
-        federated = (answer.peers ?? [])
-          .map(readFederatedPeer)
-          .filter((row): row is FederatedPeerRow => row !== null && row.fetch === 'answered' && (row.sessions?.length ?? 0) > 0)
-          .map((row) => ({ peer: row.label || row.fingerprint.slice(0, 8), row }));
-      } catch {
-        // No federated block rather than a broken list: this screen's own job is the sessions of
-        // this daemon, and a federation route that fails must not take it down.
-        federated = [];
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
+    // Read so the effect re-runs when the connection state or the set of sessions moves, not on
+    // every status letter: a peer's row does not change because one local session became active.
+    void companion.connection;
+    void companion.sessions.map((session) => session.id).join('|');
+    void loadFederated();
   });
 
   /** Every foreign session, flattened, so one list can render both kinds. */
@@ -100,7 +110,7 @@ $effect(() => { $langStore; });
 
 <svelte:head><title>{t('sessions.title')} · Gentle Companion</title></svelte:head>
 
-<PullToRefresh onrefresh={() => companion.refresh()} />
+<PullToRefresh onrefresh={() => Promise.all([companion.refresh(), loadFederated()])} />
 <div class="page automation-workspace">
   <PageHero icon={clayIcon} eyebrow={t('sessions.eyebrow')} title={t('sessions.title')} subtitle={t('sessions.subtitle')} />
 
