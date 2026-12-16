@@ -52,7 +52,8 @@ const extension = dataModule(transpile('../src/index.ts')
   .replace('from "./bridge.js"', `from ${JSON.stringify(bridge)}`)
   .replace('from "./daemon.js"', `from ${JSON.stringify(daemon)}`)
   .replace('from "./automation.ts"', `from ${JSON.stringify(new URL('../src/automation.ts', import.meta.url).href)}`)
-  .replace('from "./provider-status.ts"', `from ${JSON.stringify(new URL('../src/provider-status.ts', import.meta.url).href)}`));
+  .replace('from "./provider-status.ts"', `from ${JSON.stringify(new URL('../src/provider-status.ts', import.meta.url).href)}`)
+  .replace('from "./background-feed.ts"', `from ${JSON.stringify(new URL('../src/background-feed.ts', import.meta.url).href)}`));
 
 const nextTurn = () => new Promise(resolve => setImmediate(resolve));
 
@@ -389,9 +390,18 @@ test('daemon starts privately and remote-control alone shares with safe session 
   } } }, ctx);
   assert.equal(live.frames.at(-1).session.backgroundWork.agents.length, 1);
   events.message_end({ message: { role: 'custom', customType: 'pi-jar.subagent', details: { events: [{ key: 'delegate-a-0', turn: 1 }] } } }, ctx);
-  assert.equal(live.frames.at(-1).session.backgroundWork.agents.length, 0);
+  assert.equal(live.frames.at(-1).session.backgroundWork.agents[0].state, 'idle');
   events.message_end({ message: { role: 'custom', customType: 'pi-jar.shell', details: { events: [{ id: 's1', status: 'exited' }] } } }, ctx);
-  assert.equal(live.frames.at(-1).session.backgroundWork.shells.length, 0);
+  assert.equal(live.frames.at(-1).session.backgroundWork.shells[0].state, 'exited');
+  // Gentle Shell's desktop feed pushes the same jobs and agents objects its snapshot file holds.
+  bus['gentle-ai:desktop-feed']({
+    digest: 'abc', identity: { sessionId: 'x', agentDir: '/tmp' },
+    jobs: { running: [{ id: 'g1', label: 'cargo test', startedAt: 1_700_000_000_000, elapsedMs: 10 }], recent: [] },
+    agents: { items: [{ id: 'ga1', name: 'scout', state: 'running' }], active: 1, spend: { runs: 1, tokens: 0, cost: 0 } }
+  });
+  const fed = live.frames.at(-1).session.backgroundWork;
+  assert.ok(fed.shells.some((item: any) => item.id === 'g1' && item.name === 'cargo test' && item.state === 'running'), 'desktop feed jobs reach the card under their label');
+  assert.ok(fed.agents.some((item: any) => item.id === 'ga1' && item.state === 'working'), 'desktop feed agent states map onto the card');
 
   const nativeTask = { id: 'native-task', title: 'Review changes', status: 'in_progress' };
   branch.push({ type: 'custom', customType: 'pi-jar.task', data: { v: 1, op: 'write', items: [nativeTask] } });

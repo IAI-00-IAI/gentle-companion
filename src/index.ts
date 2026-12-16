@@ -4,6 +4,7 @@ import { formatAnswers, toQuestions } from "./ask.js";
 import { CompanionBridge } from "./bridge.js";
 import { adminHttpUrl, ensureDaemon } from "./daemon.js";
 import { ProviderQuotaPoller, providerError } from "./provider-status.ts";
+import { DESKTOP_FEED_TOOL, desktopFeedPath, desktopFeedStamp, readDesktopFeed } from "./background-feed.ts";
 import { automationTool, executeAutomation, type AutomationParams } from "./automation.ts";
 
 const AskOptionParam = Type.Union([
@@ -80,6 +81,7 @@ export default function companionExtension(pi: ExtensionAPI) {
   let quotas = new ProviderQuotaPoller(value => bridge.ingestTelemetry(value, 'subscription limits'));
   let daemonCheck: Promise<boolean> | undefined;
   let daemonMonitor: ReturnType<typeof setInterval> | undefined;
+  let desktopFeedPoller: ReturnType<typeof setInterval> | undefined;
   const checkDaemon = (ctx: ExtensionContext) => {
     if (process.env.PI_COMPANION_AUTOSTART === "0") return Promise.resolve(false);
     if (!daemonCheck) {
@@ -102,6 +104,11 @@ export default function companionExtension(pi: ExtensionAPI) {
   // literal strings, so `gentle-intercom.pending` and `gentle-intercom:pending` are two different channels and
   // a mismatch fails silently -- the event simply never arrives. The colon is the form this file already uses.
   pi.events?.on('gentle-intercom:pending', value => bridge.ingestFederatedPending(value));
+  // **Gentle Shell's desktop snapshot, pushed when its digest changes.** The channel is a literal string
+  // on purpose (gentle-shell lib/desktop-feed.ts DESKTOP_FEED_EVENT): a dot one delivers nothing, with no
+  // error. The payload carries the same jobs and agents objects as the snapshot file, so the same ingest
+  // reads both -- the mtime poller in session_start stays as the startup read.
+  pi.events?.on('gentle-ai:desktop-feed', value => bridge.ingestBackgroundWork(DESKTOP_FEED_TOOL, value));
 
   pi.on("session_start", (_event, ctx) => {
     // Restore only this session's explicit opt-in, never the previous session's.
@@ -127,6 +134,25 @@ export default function companionExtension(pi: ExtensionAPI) {
       if (bridge.isRemoteEnabled()) void quotas.refresh(ctx);
     }, 30_000);
     daemonMonitor.unref();
+    // Gentle Shell publishes background work as a desktop snapshot file, never as an event
+    // carrying both jobs and agents. Poll its mtime; the writer replaces it atomically and only
+    // when the content changed, so an unchanged mtime costs one stat and no read.
+    if (desktopFeedPoller) clearInterval(desktopFeedPoller);
+    desktopFeedPoller = undefined;
+    if (bridge.sessionId) {
+      const feedPath = desktopFeedPath(bridge.sessionId);
+      let stamp = -1;
+      const poll = () => {
+        const next = desktopFeedStamp(feedPath);
+        if (next === stamp) return;
+        stamp = next;
+        const snapshot = readDesktopFeed(feedPath);
+        if (snapshot) bridge.ingestBackgroundWork(DESKTOP_FEED_TOOL, snapshot);
+      };
+      desktopFeedPoller = setInterval(poll, 1000);
+      desktopFeedPoller.unref();
+      poll();
+    }
   });
   pi.on("input", (event, ctx) => {
     bridge.setContext(ctx);
@@ -210,6 +236,8 @@ export default function companionExtension(pi: ExtensionAPI) {
     quotas.stop();
     if (daemonMonitor) clearInterval(daemonMonitor);
     daemonMonitor = undefined;
+    if (desktopFeedPoller) clearInterval(desktopFeedPoller);
+    desktopFeedPoller = undefined;
     sharingGeneration += 1;
     bridge.updateStatus("stopped");
     bridge.emit("session.shutdown", event);
