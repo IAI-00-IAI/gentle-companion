@@ -100,20 +100,27 @@
   --text: #1a161a;
   --text-2: #6d5f6a;
   --text-3: #90818c;
-  --accent: #C96AA2;
+  --accent: #C5609C;
   --accent-hover: #F095C8;
   --accent-ink: #28121E;
   --selection: #A8517E;
   --accent-text: #A8517E;
-  --accent-soft: rgb(201 106 162 / 0.14);
-  --accent-line: rgb(201 106 162 / 0.4);
-  --ok: #17824f;
-  --ok-soft: rgb(23 130 79 / 0.1);
-  --danger: #c2372d;
-  --danger-soft: rgb(194 55 45 / 0.08);
+  --accent-soft: rgb(197 96 156 / 0.14);
+  --accent-line: rgb(197 96 156 / 0.4);
+  --ok: #157547;
+  --ok-soft: rgb(21 117 71 / 0.1);
+  --danger: #be362c;
+  --danger-soft: rgb(190 54 44 / 0.08);
+  /* Light needs its own amber. Inheriting the dark #e0c27a put 1.57-1.73:1 on paper; an amber
+     that clears 4.5:1 on paper is necessarily dark, so only the lightness moves and the hue (40)
+     keeps it the same family. Measured on the surfaces it paints: --bg 5.62, --surface 6.08,
+     --surface-2 5.53, --surface-3 5.05 (the last one is the .closed-note border in the federated
+     feed). Pinned by test/contrast-tokens.test.ts. */
+  --warning: #825b0d;
+  --warning-soft: rgb(130 91 13 / 0.14);
   --code-bg: #fbf9fb;
-  --diff-add: rgb(23 130 79 / 0.1);
-  --diff-del: rgb(194 55 45 / 0.08);
+  --diff-add: rgb(21 117 71 / 0.1);
+  --diff-del: rgb(190 54 44 / 0.08);
   --shadow-sm: 0 1px 2px rgb(26 24 21 / 0.05);
   --shadow: 0 1px 2px rgb(26 24 21 / 0.05), 0 14px 32px -16px rgb(26 24 21 / 0.18);
   --overlay: rgb(26 24 21 / 0.35);
