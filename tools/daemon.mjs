@@ -8,7 +8,7 @@
 // precedence of src/home.ts, without depending on TypeScript at runtime.
 
 import { spawn, execFile } from "node:child_process";
-import { existsSync, readFileSync, readlinkSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readlinkSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -96,26 +96,17 @@ function onPath() {
 /**
  * Binary resolution order (same precedence as resolveDaemonBinary in src/daemon.ts):
  * 1. PI_COMPANION_SERVER (explicit override)
- * 2. local cargo build: newest of server/target/{release,debug}
+ * 2. local cargo build: release, then debug as a fallback (release wins regardless of mtime)
  * 3. cached release download: <companion home>/cache/<version>/
  * 4. gentle-companion-server on PATH
  */
-export function resolveDaemonBinary() {
+export function resolveDaemonBinary(root = PACKAGE_ROOT) {
   if (process.env.PI_COMPANION_SERVER) return process.env.PI_COMPANION_SERVER;
 
-  let dev = null;
-  let devMtime = -1;
   for (const profile of ["release", "debug"]) {
-    const path = join(PACKAGE_ROOT, "server", "target", profile, EXE);
-    try {
-      const mtime = statSync(path).mtimeMs;
-      if (mtime > devMtime) {
-        dev = path;
-        devMtime = mtime;
-      }
-    } catch { /* missing */ }
+    const candidate = join(root, "server", "target", profile, EXE);
+    if (existsSync(candidate)) return candidate;
   }
-  if (dev) return dev;
 
   const cached = join(resolveCompanionHome(), "cache", packageVersion(), EXE);
   if (existsSync(cached)) return cached;
