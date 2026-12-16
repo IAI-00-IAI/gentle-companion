@@ -1012,8 +1012,8 @@
 
   .summary {
     display: grid;
-    gap: 14px;
-    padding: 20px;
+    gap: calc(14px * var(--dens));
+    padding: calc(20px * var(--dens));
   }
 
   .summary h2 {
@@ -1023,7 +1023,7 @@
   .counters {
     display: flex;
     flex-wrap: wrap;
-    gap: 10px;
+    gap: calc(10px * var(--dens));
   }
 
   .counter-item {
@@ -1031,14 +1031,14 @@
     min-width: 0;
     display: grid;
     align-content: start;
-    gap: 8px;
+    gap: calc(8px * var(--dens));
   }
 
   .counter {
     display: grid;
-    gap: 2px;
+    gap: calc(2px * var(--dens));
     justify-items: start;
-    padding: 12px 14px;
+    padding: calc(12px * var(--dens)) calc(14px * var(--dens));
     border: 1px solid var(--border);
     border-radius: var(--radius);
     background: var(--surface-2);
@@ -1096,9 +1096,9 @@
 
   .breakdown {
     display: grid;
-    gap: 2px;
+    gap: calc(2px * var(--dens));
     margin: 0;
-    padding: 0 2px;
+    padding: 0 calc(2px * var(--dens));
     font-size: 0.76rem;
     color: var(--text-2);
   }
@@ -1119,8 +1119,8 @@
 
   .peer {
     display: grid;
-    gap: 10px;
-    padding: 16px 20px;
+    gap: calc(10px * var(--dens));
+    padding: calc(16px * var(--dens)) calc(20px * var(--dens));
     border-top: 1px solid var(--border);
   }
 
@@ -1131,7 +1131,7 @@
   .peer-head {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: calc(10px * var(--dens));
     flex-wrap: wrap;
   }
 
@@ -1143,7 +1143,7 @@
   .state {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: calc(8px * var(--dens));
     margin: 0;
     flex-wrap: wrap;
   }
@@ -1163,7 +1163,7 @@
   .level {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: calc(6px * var(--dens));
     margin: 0 0 0 auto;
     font-size: 0.82rem;
   }
@@ -1190,7 +1190,7 @@
   .peer-actions {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: calc(8px * var(--dens));
     flex-wrap: wrap;
   }
 
@@ -1206,7 +1206,7 @@
   .accept-key-action {
     min-height: 44px;
     min-width: 44px;
-    padding: 0 16px;
+    padding: 0 calc(16px * var(--dens));
   }
 
   .measure:focus-visible,
@@ -1231,7 +1231,7 @@
     flex: 1;
     min-width: 0;
     display: grid;
-    gap: 4px;
+    gap: calc(4px * var(--dens));
   }
 
   .accept-key .head-copy h2:focus-visible {
@@ -1248,13 +1248,13 @@
 
   .accept-key .pairs {
     display: grid;
-    gap: 10px;
+    gap: calc(10px * var(--dens));
     margin: 0;
   }
 
   .accept-key .pair {
     display: grid;
-    gap: 3px;
+    gap: calc(3px * var(--dens));
   }
 
   .accept-key .pair dt {
@@ -1282,7 +1282,7 @@
      expected fingerprint is the baseline the reader arrived with. */
   .accept-key .pair.answered dd code {
     display: inline-block;
-    padding: 2px 6px;
+    padding: calc(2px * var(--dens)) calc(6px * var(--dens));
     border-left: 2px solid var(--accent);
     border-radius: 4px;
     background: var(--accent-soft);
@@ -1291,7 +1291,7 @@
 
   .accept-key .field {
     display: grid;
-    gap: 6px;
+    gap: calc(6px * var(--dens));
   }
 
   .accept-key .field label {
@@ -1314,9 +1314,9 @@
 
   .accept-key .blocked {
     display: grid;
-    gap: 6px;
+    gap: calc(6px * var(--dens));
     justify-items: start;
-    padding: 12px;
+    padding: calc(12px * var(--dens));
     border: 1px solid var(--border-strong);
     border-radius: var(--radius-sm);
     background: var(--surface-2);
@@ -1330,7 +1330,7 @@
 
   .accept-key .backend {
     display: block;
-    padding: 6px 8px;
+    padding: calc(6px * var(--dens)) calc(8px * var(--dens));
     border-radius: var(--radius-sm);
     background: var(--code-bg);
     color: var(--text-2);
@@ -1347,9 +1347,9 @@
   .confirm {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: calc(8px * var(--dens));
     flex-wrap: wrap;
-    padding: 8px 10px;
+    padding: calc(8px * var(--dens)) calc(10px * var(--dens));
     border: 1px solid var(--border-strong);
     border-radius: var(--radius-sm);
     background: var(--surface-2);
@@ -1366,7 +1366,7 @@
   .hero-actions {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: calc(10px * var(--dens));
     flex-wrap: wrap;
   }
 
@@ -1375,7 +1375,7 @@
      job, never a verdict on a peer (spec S5). */
   .refusal {
     display: grid;
-    gap: 2px;
+    gap: calc(2px * var(--dens));
     border-left-color: var(--border-strong);
   }
 
@@ -1385,7 +1385,7 @@
 
   .fingerprints {
     display: grid;
-    gap: 6px;
+    gap: calc(6px * var(--dens));
     margin: 0;
   }
 
@@ -1393,7 +1393,7 @@
     display: grid;
     grid-template-columns: 92px minmax(0, 1fr);
     align-items: baseline;
-    gap: 10px;
+    gap: calc(10px * var(--dens));
   }
 
   .fingerprint dt {
@@ -1417,7 +1417,7 @@
      the expected one is the baseline the reader arrived with. */
   .fingerprint.answered dd code {
     display: inline-block;
-    padding: 2px 6px;
+    padding: calc(2px * var(--dens)) calc(6px * var(--dens));
     border-left: 2px solid var(--accent);
     border-radius: 4px;
     background: var(--accent-soft);
@@ -1428,7 +1428,7 @@
      row and not as something this console is saying. */
   .note {
     margin: 0;
-    padding-left: 10px;
+    padding-left: calc(10px * var(--dens));
     border-left: 2px solid var(--border-strong);
     color: var(--text-2);
     font-size: 0.76rem;
@@ -1459,7 +1459,7 @@
 
   .error-detail {
     display: block;
-    padding: 8px 10px;
+    padding: calc(8px * var(--dens)) calc(10px * var(--dens));
     border-radius: var(--radius-sm);
     background: var(--code-bg);
     color: var(--text-2);
@@ -1469,7 +1469,7 @@
 
   @media (max-width: 760px) {
     .summary {
-      padding: 16px;
+      padding: calc(16px * var(--dens));
     }
 
     .counter-item {
@@ -1477,12 +1477,12 @@
     }
 
     .peer {
-      padding: 14px 16px;
+      padding: calc(14px * var(--dens)) calc(16px * var(--dens));
     }
 
     .fingerprint {
       grid-template-columns: minmax(0, 1fr);
-      gap: 2px;
+      gap: calc(2px * var(--dens));
     }
 
     .level {

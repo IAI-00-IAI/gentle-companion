@@ -400,7 +400,7 @@
     flex: 1;
     min-width: 0;
     display: grid;
-    gap: 4px;
+    gap: calc(4px * var(--dens));
   }
 
   .head-copy h2:focus-visible {
@@ -417,7 +417,7 @@
 
   .field {
     display: grid;
-    gap: 6px;
+    gap: calc(6px * var(--dens));
   }
 
   .field label {
@@ -440,7 +440,7 @@
 
   .backend {
     display: block;
-    padding: 6px 8px;
+    padding: calc(6px * var(--dens)) calc(8px * var(--dens));
     border-radius: var(--radius-sm);
     background: var(--code-bg);
     color: var(--text-2);
@@ -452,9 +452,9 @@
      block the settings panel uses for the same event. */
   .blocked {
     display: grid;
-    gap: 6px;
+    gap: calc(6px * var(--dens));
     justify-items: start;
-    padding: 12px;
+    padding: calc(12px * var(--dens));
     border: 1px solid var(--border-strong);
     border-radius: var(--radius-sm);
     background: var(--surface);

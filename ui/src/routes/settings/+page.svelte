@@ -5,7 +5,7 @@
   import Icon, { type IconName } from '#lib/Icon.svelte';
   import { companion } from '#lib/companion.svelte.ts';
   import DevicePermissions from '#lib/DevicePermissions.svelte';
-  import { theme, CATALOGUE_THEMES, type ThemePreference, type CatalogueTheme } from '#lib/theme.svelte.ts';
+  import { theme, CATALOGUE_THEMES, DENSITIES, type ThemePreference, type CatalogueTheme } from '#lib/theme.svelte.ts';
   import { langStore, setLang, LOCALES, localeName, t } from '#lib/i18n.svelte.ts';
   import { errorMessage, toasts } from '#lib/toast.svelte.ts';
   import type { Settings, SettingsResponse, TailcatStatus } from '#lib/types.ts';
@@ -80,6 +80,18 @@
       value,
       label: t(`settings.catalogue.${value}.label`),
       hint: t(`settings.catalogue.${value}.hint`)
+    }))
+  );
+
+  // Compact vs comfortable spacing. Ricardo: "se desaprovecha mucho el espacio,
+  // especialmente en vista mobile". The store owns the attribute; the label says
+  // what each mode does to the numbers instead of leaving it to guesswork.
+  const densities = $derived(
+    DENSITIES.map((value) => ({
+      value,
+      label: t(`settings.density.${value}.label`),
+      hint: t(`settings.density.${value}.hint`),
+      icon: (value === 'compact' ? 'minimize' : 'maximize') as IconName
     }))
   );
 
@@ -211,6 +223,22 @@
     {#if theme.resolved !== 'dark'}
       <p class="muted catalogue-note">{t('settings.catalogue.darkonly')}</p>
     {/if}
+  </section>
+
+  <section class="card tile section" aria-labelledby="density">
+    <div class="section-copy">
+      <h2 id="density">{t('settings.density.label')}</h2>
+      <p class="muted">{t('settings.density.hint')}</p>
+    </div>
+    <div class="themes density" role="radiogroup" aria-labelledby="density">
+      {#each densities as option (option.value)}
+        <button class="theme-option" role="radio" aria-checked={theme.density === option.value} onclick={() => theme.setDensity(option.value)}>
+          <span class="swatch" aria-hidden="true"><Icon name={option.icon} /></span>
+          <strong>{option.label}</strong>
+          <span class="subtle">{option.hint}</span>
+        </button>
+      {/each}
+    </div>
   </section>
 
   <section class="card tile section" aria-labelledby="language">
@@ -455,7 +483,7 @@
   .check-field {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: calc(10px * var(--dens));
     min-height: 44px;
   }
 
@@ -483,52 +511,52 @@
 
   .stack {
     display: grid;
-    gap: 24px;
+    gap: calc(24px * var(--dens));
   }
 
   .settings-panel[hidden] { display: none; }
-  .settings-tabs { display: flex; gap: 8px; padding: 6px; border: 1px solid var(--border); border-radius: 18px; background: var(--surface); box-shadow: var(--clay-soft); }
-  .settings-tabs button { min-height: 44px; padding: 10px 20px; border: 1px solid transparent; border-radius: 12px; background: transparent; color: var(--text-2); font: inherit; font-weight: 600; cursor: pointer; }
+  .settings-tabs { display: flex; gap: calc(8px * var(--dens)); padding: calc(6px * var(--dens)); border: 1px solid var(--border); border-radius: 18px; background: var(--surface); box-shadow: var(--clay-soft); }
+  .settings-tabs button { min-height: 44px; padding: calc(10px * var(--dens)) calc(20px * var(--dens)); border: 1px solid transparent; border-radius: 12px; background: transparent; color: var(--text-2); font: inherit; font-weight: 600; cursor: pointer; }
   .settings-tabs button[aria-selected='true'] { border-color: var(--border-strong); background: var(--surface-2); color: var(--text); box-shadow: var(--clay-soft); }
   .settings-tabs button:focus-visible, .usage-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
-  .usage-section { display: grid; gap: 20px; padding: 24px; min-width: 0; }
+  .usage-section { display: grid; gap: calc(20px * var(--dens)); padding: calc(24px * var(--dens)); min-width: 0; }
   .usage-scroll { max-width: 100%; overflow-x: auto; border: 1px solid var(--border); border-radius: 12px; }
   .usage-cards { display: none; }
   .usage-table { width: 100%; min-width: 850px; border-collapse: collapse; text-align: left; font-size: 0.88rem; }
-  .usage-table caption { padding: 12px 16px; text-align: left; color: var(--text-2); font-size: 0.82rem; }
-  .usage-table th, .usage-table td { padding: 14px 16px; border-top: 1px solid var(--border); vertical-align: top; }
+  .usage-table caption { padding: calc(12px * var(--dens)) calc(16px * var(--dens)); text-align: left; color: var(--text-2); font-size: 0.82rem; }
+  .usage-table th, .usage-table td { padding: calc(14px * var(--dens)) calc(16px * var(--dens)); border-top: 1px solid var(--border); vertical-align: top; }
   .usage-table thead { color: var(--text-2); background: var(--surface-2); }
   .usage-table tbody th { font-weight: 400; }
-  .usage-table .subtle { display: block; margin-top: 5px; font-size: 0.76rem; font-weight: 400; overflow-wrap: anywhere; }
+  .usage-table .subtle { display: block; margin-top: calc(5px * var(--dens)); font-size: 0.76rem; font-weight: 400; overflow-wrap: anywhere; }
   .usage-table strong { font-variant-numeric: tabular-nums; }
-  .usage-notice { padding: 12px 16px; border: 1px solid var(--border); border-radius: 12px; color: var(--text-2); background: var(--surface-2); font-size: 0.88rem; }
-  .usage-empty { display: grid; gap: 8px; padding: 16px 0; justify-items: start; }
+  .usage-notice { padding: calc(12px * var(--dens)) calc(16px * var(--dens)); border: 1px solid var(--border); border-radius: 12px; color: var(--text-2); background: var(--surface-2); font-size: 0.88rem; }
+  .usage-empty { display: grid; gap: calc(8px * var(--dens)); padding: calc(16px * var(--dens)) 0; justify-items: start; }
   .usage-empty h3 { margin: 0; font-size: 1rem; }
   @media (max-width: 760px) {
     .usage-scroll { display: none; }
-    .usage-cards { display: grid; gap: 12px; min-width: 0; }
-    .usage-card { display: grid; gap: 14px; padding: 16px; border: 1px solid var(--border); border-radius: 18px; background: var(--surface); box-shadow: var(--clay-soft); }
-    .usage-card-head { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+    .usage-cards { display: grid; gap: calc(12px * var(--dens)); min-width: 0; }
+    .usage-card { display: grid; gap: calc(14px * var(--dens)); padding: calc(16px * var(--dens)); border: 1px solid var(--border); border-radius: 18px; background: var(--surface); box-shadow: var(--clay-soft); }
+    .usage-card-head { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: calc(8px * var(--dens)); }
     .usage-card-head strong { font-size: .95rem; overflow-wrap: anywhere; }
     .usage-card-head .subtle { font-size: .72rem; }
-    .usage-card dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin: 0; }
-    .usage-card dt { color: var(--text-2); font-size: .72rem; margin-bottom: 5px; }
+    .usage-card dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: calc(14px * var(--dens)); margin: 0; }
+    .usage-card dt { color: var(--text-2); font-size: .72rem; margin-bottom: calc(5px * var(--dens)); }
     .usage-card dd { margin: 0; font-size: 1rem; font-weight: 650; overflow-wrap: anywhere; }
-    .usage-card dd small { display: block; margin-top: 4px; font-size: .7rem; font-weight: 400; color: var(--text-2); }
-    .usage-card-foot { padding-top: 10px; border-top: 1px solid var(--border); font-size: .71rem; color: var(--text-2); }
+    .usage-card dd small { display: block; margin-top: calc(4px * var(--dens)); font-size: .7rem; font-weight: 400; color: var(--text-2); }
+    .usage-card-foot { padding-top: calc(10px * var(--dens)); border-top: 1px solid var(--border); font-size: .71rem; color: var(--text-2); }
   }
 
   .section {
     display: grid;
     grid-template-columns: minmax(0, 240px) minmax(0, 1fr);
-    gap: 24px;
-    padding: 24px;
+    gap: calc(24px * var(--dens));
+    padding: calc(24px * var(--dens));
   }
 
   .section-copy {
     display: grid;
     align-content: start;
-    gap: 4px;
+    gap: calc(4px * var(--dens));
   }
 
   .section-copy p {
@@ -546,11 +574,11 @@
   .field {
     display: grid;
     align-content: start;
-    gap: 7px;
+    gap: calc(7px * var(--dens));
   }
   .fields {
     display: grid;
-    gap: 20px;
+    gap: calc(20px * var(--dens));
   }
 
   .short {
@@ -560,7 +588,7 @@
   .unit {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: calc(10px * var(--dens));
   }
 
   .unit .input {
@@ -577,14 +605,14 @@
   .themes {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 10px;
+    gap: calc(10px * var(--dens));
   }
 
   .theme-option {
     display: grid;
     justify-items: start;
-    gap: 2px;
-    padding: 12px;
+    gap: calc(2px * var(--dens));
+    padding: calc(12px * var(--dens));
     border: 1px solid var(--border);
     border-radius: var(--radius);
     background: var(--surface);
@@ -607,8 +635,8 @@
 
   .lang {
     display: flex;
-    gap: 6px;
-    padding: 5px;
+    gap: calc(6px * var(--dens));
+    padding: calc(5px * var(--dens));
     border-radius: 14px;
     background: var(--surface-2);
     border: 1px solid var(--border);
@@ -647,7 +675,7 @@
     place-items: center;
     width: 100%;
     height: 56px;
-    margin-bottom: 8px;
+    margin-bottom: calc(8px * var(--dens));
     border-radius: 9px;
     border: 1px solid var(--border);
   }
@@ -671,6 +699,11 @@
    * put four cards in a three-column grid. */
   .themes.catalogue {
     grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  /* Two options, not three: same grid, one column fewer. */
+  .themes.density {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .theme-option:disabled {
@@ -701,7 +734,7 @@
   }
 
   .catalogue-note {
-    margin: 10px 0 0;
+    margin: calc(10px * var(--dens)) 0 0;
     font-size: 0.82rem;
   }
 
@@ -712,8 +745,8 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    padding: 10px 10px 10px 16px;
+    gap: calc(12px * var(--dens));
+    padding: calc(10px * var(--dens)) calc(10px * var(--dens)) calc(10px * var(--dens)) calc(16px * var(--dens));
     border: 1px solid var(--accent-line);
     border-radius: var(--radius-bento);
     background: var(--surface);
@@ -727,7 +760,7 @@
 
   .savebar-actions {
     display: flex;
-    gap: 8px;
+    gap: calc(8px * var(--dens));
   }
 
   .savebar-actions .btn {
@@ -744,22 +777,22 @@
   .error {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: calc(6px * var(--dens));
     color: var(--danger);
     font-size: 0.9rem;
   }
 
   @media (max-width: 760px) {
-    .usage-section { padding: 18px; }
+    .usage-section { padding: calc(18px * var(--dens)); }
     .settings-tabs button { flex: 1; }
     .section {
       grid-template-columns: minmax(0, 1fr);
-      gap: 16px;
-      padding: 18px;
+      gap: calc(16px * var(--dens));
+      padding: calc(18px * var(--dens));
     }
 
     .themes {
-      gap: 8px;
+      gap: calc(8px * var(--dens));
     }
 
     .short {
@@ -777,7 +810,7 @@
     .savebar {
       flex-direction: column;
       align-items: stretch;
-      padding: 12px;
+      padding: calc(12px * var(--dens));
     }
 
     .savebar-actions .btn {
@@ -788,7 +821,7 @@
 
   .tailcat-qr {
     width: 180px;
-    margin: 10px 0 6px;
+    margin: calc(10px * var(--dens)) 0 calc(6px * var(--dens));
   }
   .tailcat-qr :global(svg) {
     width: 100%;
@@ -799,9 +832,9 @@
   .tailcat-status {
     display: inline-flex;
     align-items: center;
-    gap: 8px;
+    gap: calc(8px * var(--dens));
     font-size: 0.9rem;
-    margin: 6px 0 2px;
+    margin: calc(6px * var(--dens)) 0 calc(2px * var(--dens));
   }
   .tailcat-status .dot {
     width: 12px;
@@ -814,6 +847,6 @@
   .tailcat-status.error .dot { background: #ef4444; }
   .tailcat-status.pending .dot { background: #eab308; }
   .tailcat-status.off .dot { background: #94a3b8; }
-  .tailcat-status-hint { margin-top: 2px; font-size: 0.85rem; }
+  .tailcat-status-hint { margin-top: calc(2px * var(--dens)); font-size: 0.85rem; }
   .field-error .hint { color: var(--danger); }
 </style>

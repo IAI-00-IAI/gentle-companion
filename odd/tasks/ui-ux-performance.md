@@ -33,6 +33,15 @@ federado.
 - **S9** — Queda fuera de este plan lo que ya tiene trabajo abierto: contraste 1.73:1 y las seis
   de `axe` (`odd/tasks/accessibility.md`). Se enlaza, no se duplica.
 - **S10** — El orden es por valor/esfuerzo con el porqué escrito; lo que se descarta se justifica.
+- **S11** — Densidad proporcional en todos los modos de renderizado: un factor `--dens` sobre los
+  espaciados de la consola (`padding`, `margin`, `gap` en px en `ui/src/**`), aplicado con
+  `calc(Npx * var(--dens))`; compacto por defecto (`0.82`) y conmutable a cómodo (`1`).
+- **S12** — Fuera del factor: `min-height`/`min-width` (áreas táctiles de 44px), `%`, `auto`, `0`,
+  `border-radius`, `font-size`, `height`, `width` y cualquier valor dentro de `calc()`/`var()`/`clamp()`.
+- **S13** — El ajuste se persiste en `localStorage` (`pi-companion-density`) y el script de primer
+  pintado de `ui/src/app.html` lo aplica antes de pintar, igual que el tema; el control vive en
+  Ajustes, con claves i18n en `en` y `es`.
+- **S14** — `npm run check` y `npm run test:extension` en verde; `verify/feed-keys.sh` sigue pasando.
 
 ## Valoración
 
@@ -108,8 +117,10 @@ texto plano.
 - T4 — S4 — `?surface=gpui` y quién dibuja el chrome (acuerdo con gentle-shell-gpui). **Abierta:**
   Ricardo propone dos superficies (una sola y otra en gpui) o una vía de integración; decide
   después de ver opciones. [pendiente de decisión]
-- T5 — S4 — Densidad compact/comfortable. **Decidido: sí.** Ricardo: «se desaprovecha mucho el
-  espacio, especialmente en vista mobile, por lo que hay que optimizarla». [decidido, sin ejecutar]
+- T5 — S4,S11–S14 — Densidad proporcional en todos los modos de renderizado, rama `feat/density-compact`.
+  **Decidido: sí.** Ricardo: «se desaprovecha mucho el espacio, especialmente en vista mobile, por
+  lo que hay que optimizarla» y «no solo para mobile, para todos los modos de renderizado
+  (proporcional)». [en curso]
 - T6 — S4 — **Alias `--gc-*`** decidido (Ricardo: «como dices un alias sería suficiente, útil si va
   integrado en gpui»); limpiar los ~39 hex de componentes más adelante. [decidido, sin ejecutar]
 - T7 — S1,S7 — Medir el coste de virtualizar. **Hecho para el feed de texto**: 7,0 nodos/entrada

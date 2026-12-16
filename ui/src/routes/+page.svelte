@@ -243,8 +243,8 @@ $effect(() => { $langStore; });
     z-index: 1;
     display: grid;
     align-content: center;
-    gap: 16px;
-    padding: 40px;
+    gap: calc(16px * var(--dens));
+    padding: calc(40px * var(--dens));
   }
 
   .hero h1 {
@@ -266,15 +266,15 @@ $effect(() => { $langStore; });
   .cta {
     display: flex;
     flex-wrap: wrap;
-    gap: 10px;
-    margin-top: 4px;
+    gap: calc(10px * var(--dens));
+    margin-top: calc(4px * var(--dens));
   }
 
   .journey {
     display: flex;
     flex-wrap: wrap;
-    gap: 6px;
-    margin: 6px 0 0;
+    gap: calc(6px * var(--dens));
+    margin: calc(6px * var(--dens)) 0 0;
     padding: 0;
     list-style: none;
     font: 600 0.72rem/1 var(--mono);
@@ -285,7 +285,7 @@ $effect(() => { $langStore; });
 
   .journey li:not(:last-child)::after {
     content: '→';
-    margin-left: 6px;
+    margin-left: calc(6px * var(--dens));
     color: var(--accent-text);
   }
 
@@ -293,14 +293,14 @@ $effect(() => { $langStore; });
     position: relative;
     z-index: 1;
     min-height: 360px;
-    margin: 20px 28px 20px 0;
+    margin: calc(20px * var(--dens)) calc(28px * var(--dens)) calc(20px * var(--dens)) 0;
     pointer-events: none;
   }
 
   .stats {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-    gap: 12px;
+    gap: calc(12px * var(--dens));
   }
 
   .stat {
@@ -308,8 +308,8 @@ $effect(() => { $langStore; });
     grid-template-columns: auto 1fr;
     grid-template-areas: 'icon label' 'value value' 'hint hint';
     align-items: center;
-    gap: 4px 10px;
-    padding: 16px;
+    gap: calc(4px * var(--dens)) calc(10px * var(--dens));
+    padding: calc(16px * var(--dens));
     text-decoration: none;
     transition: border-color 150ms var(--ease);
   }
@@ -339,7 +339,7 @@ $effect(() => { $langStore; });
   .stat .badge {
     grid-area: value;
     justify-self: start;
-    margin-top: 8px;
+    margin-top: calc(8px * var(--dens));
   }
 
   .stat .subtle {
@@ -352,54 +352,54 @@ $effect(() => { $langStore; });
     align-items: center;
     justify-content: space-between;
     flex-wrap: wrap;
-    gap: 12px;
-    margin-bottom: 16px;
+    gap: calc(12px * var(--dens));
+    margin-bottom: calc(16px * var(--dens));
   }
 
-  .session-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
-  .home-panel { display: grid; gap: 14px; padding: 20px; border: 1px solid var(--border); border-radius: 24px; background: var(--clay-surface); box-shadow: var(--clay-raised); min-width: 0; }
-  .panel-topline { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
-  .panel-topline .section-head { display: grid; gap: 2px; margin: 0; }
+  .session-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: calc(14px * var(--dens)); }
+  .home-panel { display: grid; gap: calc(14px * var(--dens)); padding: calc(20px * var(--dens)); border: 1px solid var(--border); border-radius: 24px; background: var(--clay-surface); box-shadow: var(--clay-raised); min-width: 0; }
+  .panel-topline { display: flex; align-items: center; justify-content: space-between; gap: calc(14px * var(--dens)); flex-wrap: wrap; }
+  .panel-topline .section-head { display: grid; gap: calc(2px * var(--dens)); margin: 0; }
   .panel-topline .section-head h2 { margin: 0; }
   .panel-topline .section-head p { font-size: .78rem; }
-  .panel-controls { display: flex; gap: 6px; padding: 5px; border-radius: 14px; background: var(--surface-2); border: 1px solid var(--border); width: fit-content; max-width: 100%; }
+  .panel-controls { display: flex; gap: calc(6px * var(--dens)); padding: calc(5px * var(--dens)); border-radius: 14px; background: var(--surface-2); border: 1px solid var(--border); width: fit-content; max-width: 100%; }
   .panel-controls .btn { min-height: 38px; border-color: transparent; background: transparent; border-radius: 10px; padding-inline: 14px; font-size: .78rem; }
   .panel-controls .btn.active { background: var(--surface); border-color: var(--border); color: var(--accent-text); box-shadow: var(--clay-soft); font-weight: 700; }
-  .panel-empty { border: 1px dashed var(--border-strong); border-radius: 16px; background: var(--surface); padding: 22px; font-size: .85rem; }
+  .panel-empty { border: 1px dashed var(--border-strong); border-radius: 16px; background: var(--surface); padding: calc(22px * var(--dens)); font-size: .85rem; }
   .home-panel :global(.session-table), .home-panel :global(.routine-table) { background: var(--surface); }
-  @media (max-width: 600px) { .home-panel { padding: 14px; border-radius: 20px; } .panel-topline { align-items: stretch; } .panel-topline .view-all { width: 100%; } .panel-controls { width: 100%; } .panel-controls .btn { flex: 1; padding-inline: 8px; } }
+  @media (max-width: 600px) { .home-panel { padding: calc(14px * var(--dens)); border-radius: 20px; } .panel-topline { align-items: stretch; } .panel-topline .view-all { width: 100%; } .panel-controls { width: 100%; } .panel-controls .btn { flex: 1; padding-inline: 8px; } }
 
 
   .guide-tile {
     display: grid;
     grid-template-columns: auto minmax(0, 1fr) auto;
     align-items: center;
-    gap: 18px;
-    padding: 20px;
+    gap: calc(18px * var(--dens));
+    padding: calc(20px * var(--dens));
     border-radius: 22px;
     box-shadow: var(--clay-raised);
   }
   .guide-art { display: grid; place-items: center; width: 68px; height: 68px; border-radius: 20px; background: var(--accent-soft); box-shadow: var(--clay-pressed); }
   .guide-art img, .section-head h2 img, .empty .empty-icon img { filter: sepia(0.55) saturate(1.65) hue-rotate(350deg); }
   .guide-art img { width: 58px; height: 58px; object-fit: contain; }
-  .guide-copy { display: grid; gap: 6px; min-width: 0; }
+  .guide-copy { display: grid; gap: calc(6px * var(--dens)); min-width: 0; }
   .guide-copy h2 { font-size: 1.05rem; line-height: 1.35; }
   .guide-copy p { max-width: 54ch; margin: 0; color: var(--text-2); font-size: 0.9rem; line-height: 1.6; }
-  .guide-action, .view-all { min-height: 44px; padding: 11px 16px; border-radius: 16px; background: var(--surface-2); box-shadow: var(--clay-soft); }
+  .guide-action, .view-all { min-height: 44px; padding: calc(11px * var(--dens)) calc(16px * var(--dens)); border-radius: 16px; background: var(--surface-2); box-shadow: var(--clay-soft); }
   .guide-action:hover, .view-all:hover { border-color: var(--accent-line); background: var(--surface-3); }
   .guide-action:active, .view-all:active { box-shadow: var(--clay-pressed); }
-  .section-head h2 { display: flex; align-items: center; gap: 10px; }
+  .section-head h2 { display: flex; align-items: center; gap: calc(10px * var(--dens)); }
   .section-head h2 img { width: 48px; height: 48px; object-fit: contain; flex: none; }
   .empty .empty-icon img { width: 64px; height: 64px; object-fit: contain; }
   .empty .btn { justify-self: start; }
   @media (max-width: 600px) {
-    .guide-tile { grid-template-columns: auto minmax(0, 1fr); gap: 14px; padding: 16px; }
+    .guide-tile { grid-template-columns: auto minmax(0, 1fr); gap: calc(14px * var(--dens)); padding: calc(16px * var(--dens)); }
     .guide-art { width: 54px; height: 54px; border-radius: 16px; }
     .guide-art img { width: 46px; height: 46px; }
     .guide-action { grid-column: 1 / -1; width: 100%; justify-content: center; }
     .guide-copy p { font-size: 0.85rem; }
     .view-all { width: 100%; justify-content: center; }
-    .section-head { gap: 10px; }
+    .section-head { gap: calc(10px * var(--dens)); }
   }
   @media (max-width: 900px) {
     .hero {
@@ -416,13 +416,13 @@ $effect(() => { $langStore; });
     .hero-visual {
       grid-row: 1;
       min-height: 0;
-      margin: 16px 16px 0;
+      margin: calc(16px * var(--dens)) calc(16px * var(--dens)) 0;
     }
 
     .hero-copy {
       grid-row: 2;
-      padding: 8px 20px 24px;
-      gap: 12px;
+      padding: calc(8px * var(--dens)) calc(20px * var(--dens)) calc(24px * var(--dens));
+      gap: calc(12px * var(--dens));
     }
 
   }
@@ -430,11 +430,11 @@ $effect(() => { $langStore; });
   @media (max-width: 520px) {
     .stats {
       grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 8px;
+      gap: calc(8px * var(--dens));
     }
 
     .stat {
-      padding: 12px;
+      padding: calc(12px * var(--dens));
     }
 
 

@@ -14,8 +14,18 @@ export type CatalogueTheme = 'cute' | 'gentle' | 'sexy' | 'none';
 
 export const CATALOGUE_THEMES: readonly CatalogueTheme[] = ['none', 'cute', 'gentle', 'sexy'];
 
+/**
+ * Spacing density, orthogonal to both of the above: it only moves
+ * `--dens`, which every padding/margin/gap in the stylesheets multiplies.
+ * Compact is the default because space was being wasted, especially on a phone.
+ */
+export type Density = 'compact' | 'comfortable';
+
+export const DENSITIES: readonly Density[] = ['compact', 'comfortable'];
+
 const KEY = 'pi-companion-theme';
 const CATALOGUE_KEY = 'pi-companion-catalogue';
+const DENSITY_KEY = 'pi-companion-density';
 
 class Theme {
   preference = $state<ThemePreference>('system');
@@ -26,6 +36,8 @@ class Theme {
    * variant - the catalogue has no light blocks).
    */
   catalogue = $state<CatalogueTheme>('none');
+  /** 'compact' unless the user picked the roomier spacing in Settings. */
+  density = $state<Density>('compact');
   private media: MediaQueryList | null = null;
 
   init() {
@@ -37,6 +49,10 @@ class Theme {
     if (savedCatalogue && (CATALOGUE_THEMES as readonly string[]).includes(savedCatalogue)) {
       this.catalogue = savedCatalogue as CatalogueTheme;
     }
+    const savedDensity = localStorage.getItem(DENSITY_KEY);
+    if (savedDensity && (DENSITIES as readonly string[]).includes(savedDensity)) {
+      this.density = savedDensity as Density;
+    }
     this.media.addEventListener('change', () => this.apply());
     // Keep several open tabs in sync.
     addEventListener('storage', (event) => {
@@ -46,6 +62,10 @@ class Theme {
       }
       if (event.key === CATALOGUE_KEY && event.newValue) {
         this.catalogue = event.newValue as CatalogueTheme;
+        this.apply();
+      }
+      if (event.key === DENSITY_KEY && event.newValue) {
+        this.density = event.newValue as Density;
         this.apply();
       }
     });
@@ -64,6 +84,12 @@ class Theme {
     this.apply();
   }
 
+  setDensity(density: Density) {
+    this.density = density;
+    localStorage.setItem(DENSITY_KEY, density);
+    this.apply();
+  }
+
   toggle() {
     this.set(this.resolved === 'dark' ? 'light' : 'dark');
   }
@@ -72,6 +98,10 @@ class Theme {
     const dark = this.preference === 'dark' || (this.preference === 'system' && Boolean(this.media?.matches));
     this.resolved = dark ? 'dark' : 'light';
     document.documentElement.dataset.theme = this.resolved;
+
+    // Density is independent of the theme. The same attribute is written by the
+    // pre-paint script in app.html, so there is no flash on reload.
+    document.documentElement.dataset.density = this.density;
 
     // The catalogue only defines dark palettes: [data-catalogue='cute'] etc.
     // Applying one in the light theme would flip tokens the light palette owns,

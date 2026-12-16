@@ -707,10 +707,10 @@
        with the content was the missing subpanel. */
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: calc(10px * var(--dens));
     min-height: 0;
     overflow: hidden;
-    padding: 12px;
+    padding: calc(12px * var(--dens));
     /* The same well an own session's feed sits in (`--code-bg`), so the transcript reads like a
        transcript. The panel's identity comes from the band, never from the fill. */
     background: var(--code-bg);
@@ -726,8 +726,8 @@
   .node-band {
     flex: none;
     display: grid;
-    gap: 6px;
-    padding: 10px 12px;
+    gap: calc(6px * var(--dens));
+    padding: calc(10px * var(--dens)) calc(12px * var(--dens));
     border: 1px solid var(--border-strong);
     border-left: 3px solid var(--accent);
     border-radius: var(--radius-md);
@@ -737,7 +737,7 @@
   .band-top {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: calc(8px * var(--dens));
     flex-wrap: wrap;
   }
 
@@ -774,7 +774,7 @@
     display: flex;
     align-items: flex-start;
     justify-content: space-between;
-    gap: 10px;
+    gap: calc(10px * var(--dens));
     flex-wrap: wrap;
   }
 
@@ -786,9 +786,9 @@
   .node-line {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: calc(6px * var(--dens));
     flex-wrap: wrap;
-    margin: 4px 0 0;
+    margin: calc(4px * var(--dens)) 0 0;
     font-size: 0.8125rem;
     color: var(--text-2);
   }
@@ -805,7 +805,7 @@
 
   .closed-note {
     flex: none;
-    padding: 8px 10px;
+    padding: calc(8px * var(--dens)) calc(10px * var(--dens));
     border: 1px solid var(--border-strong);
     border-left: 3px solid var(--warning);
     border-radius: var(--radius-md);
@@ -819,7 +819,7 @@
   }
 
   .closed-note p {
-    margin: 4px 0 0;
+    margin: calc(4px * var(--dens)) 0 0;
     font-size: 0.79rem;
     color: var(--text-2);
   }
@@ -860,7 +860,7 @@
     /* No scroll of its own: the wrapper is the scroller, and two nested scrollers make a wheel
        gesture ambiguous. */
     display: grid;
-    gap: 6px;
+    gap: calc(6px * var(--dens));
     margin: 0;
     padding: 0;
     list-style: none;
@@ -871,7 +871,7 @@
   .feed-line {
     display: grid;
     grid-template-columns: auto 1.2ch minmax(0, 1fr);
-    gap: 8px;
+    gap: calc(8px * var(--dens));
     align-items: baseline;
   }
 
@@ -897,8 +897,8 @@
   .composer {
     flex: none;
     display: grid;
-    gap: 8px;
-    margin-top: 6px;
+    gap: calc(8px * var(--dens));
+    margin-top: calc(6px * var(--dens));
   }
 
   .composer .textarea {
@@ -907,10 +907,10 @@
   }
 
   .badge.failed {
-    margin-left: 6px;
+    margin-left: calc(6px * var(--dens));
     border: 1px solid var(--border-1);
     border-radius: 6px;
-    padding: 0 6px;
+    padding: 0 calc(6px * var(--dens));
     font-size: 0.75rem;
   }
 </style>

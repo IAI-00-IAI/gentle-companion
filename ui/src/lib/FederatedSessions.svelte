@@ -460,12 +460,12 @@
 <style>
   .federated {
     display: grid;
-    gap: 16px;
+    gap: calc(16px * var(--dens));
   }
 
   .peer-rows {
     display: grid;
-    gap: 10px;
+    gap: calc(10px * var(--dens));
     margin: 0;
     padding: 0;
     list-style: none;
@@ -473,8 +473,8 @@
 
   .peer-row {
     display: grid;
-    gap: 8px;
-    padding: 10px;
+    gap: calc(8px * var(--dens));
+    padding: calc(10px * var(--dens));
     border: 1px solid var(--border-1);
     border-radius: 10px;
   }
@@ -487,22 +487,22 @@
   .peer-head {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: calc(8px * var(--dens));
     flex-wrap: wrap;
   }
 
   .session-grants {
     display: grid;
-    gap: 6px;
+    gap: calc(6px * var(--dens));
     margin: 0;
-    padding: 0 0 0 2px;
+    padding: 0 0 0 calc(2px * var(--dens));
     list-style: none;
   }
 
   .session-grants li {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: calc(8px * var(--dens));
   }
 
   .session-name {
@@ -511,7 +511,7 @@
 
   .candidate {
     display: flex;
-    gap: 6px;
+    gap: calc(6px * var(--dens));
     align-items: baseline;
     min-width: 0;
   }
@@ -533,8 +533,8 @@
   .modes,
   .picks {
     display: grid;
-    gap: 6px;
-    margin: 0 0 12px;
+    gap: calc(6px * var(--dens));
+    margin: 0 0 calc(12px * var(--dens));
     padding: 0;
     border: 0;
     min-width: 0;
@@ -543,8 +543,8 @@
   .option {
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding: 8px;
+    gap: calc(8px * var(--dens));
+    padding: calc(8px * var(--dens));
     border: 1px solid var(--border-1);
     border-radius: 8px;
     cursor: pointer;
@@ -557,11 +557,11 @@
 
   .add-row {
     display: flex;
-    gap: 8px;
+    gap: calc(8px * var(--dens));
   }
 
   .editor {
     display: grid;
-    gap: 12px;
+    gap: calc(12px * var(--dens));
   }
 </style>

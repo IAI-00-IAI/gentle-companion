@@ -179,7 +179,7 @@
   .federated-head {
     display: flex;
     align-items: center;
-    gap: 12px;
+    gap: calc(12px * var(--dens));
     flex-wrap: wrap;
     min-width: 0;
   }
