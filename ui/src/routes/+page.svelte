@@ -363,7 +363,7 @@ $effect(() => { $langStore; });
   .panel-topline .section-head h2 { margin: 0; }
   .panel-topline .section-head p { font-size: .78rem; }
   .panel-controls { display: flex; gap: calc(6px * var(--dens)); padding: calc(5px * var(--dens)); border-radius: 14px; background: var(--surface-2); border: 1px solid var(--border); width: fit-content; max-width: 100%; }
-  .panel-controls .btn { min-height: 38px; border-color: transparent; background: transparent; border-radius: 10px; padding-inline: 14px; font-size: .78rem; }
+  .panel-controls .btn { min-height: calc(38px * var(--dens)); border-color: transparent; background: transparent; border-radius: 10px; padding-inline: 14px; font-size: calc(.78rem * var(--dens-fs)); }
   .panel-controls .btn.active { background: var(--surface); border-color: var(--border); color: var(--accent-text); box-shadow: var(--clay-soft); font-weight: 700; }
   .panel-empty { border: 1px dashed var(--border-strong); border-radius: 16px; background: var(--surface); padding: calc(22px * var(--dens)); font-size: .85rem; }
   .home-panel :global(.session-table), .home-panel :global(.routine-table) { background: var(--surface); }

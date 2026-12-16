@@ -36,8 +36,12 @@ federado.
 - **S11** — Densidad proporcional en todos los modos de renderizado: un factor `--dens` sobre los
   espaciados de la consola (`padding`, `margin`, `gap` en px en `ui/src/**`), aplicado con
   `calc(Npx * var(--dens))`; compacto por defecto (`0.82`) y conmutable a cómodo (`1`).
-- **S12** — Fuera del factor: `min-height`/`min-width` (áreas táctiles de 44px), `%`, `auto`, `0`,
-  `border-radius`, `font-size`, `height`, `width` y cualquier valor dentro de `calc()`/`var()`/`clamp()`.
+- **S12** — Fuera del factor: `min-width` y las áreas táctiles de 44px (`@media (pointer: coarse)`),
+  `%`, `auto`, `0`, `border-radius`, `height`, `width`, `font-size` de texto general y cualquier valor
+  dentro de `calc()`/`var()`/`clamp()`. **Enmienda (16 dic, Ricardo: «¿no le cambias los tamaños a
+  los botones…?»):** los controles SÍ entran: `min-height` de `.btn`/`.btn-sm`/`.btn-bento`/`.chip`/
+  `.segmented button`/`.input`/`.textarea` con `--dens`, y su `font-size` con un segundo factor más
+  suave `--dens-fs: 0.92` (0.82 dejaría 0.9rem en 11px); `.btn-icon` es cuadrado con la misma escala.
 - **S13** — El ajuste se persiste en `localStorage` (`pi-companion-density`) y el script de primer
   pintado de `ui/src/app.html` lo aplica antes de pintar, igual que el tema; el control vive en
   Ajustes, con claves i18n en `en` y `es`.
@@ -180,3 +184,9 @@ texto plano.
   `test:extension` 816/816, `ui:build`, `verify/feed-keys.sh`. Queda la prueba en pantalla de
   Ricardo antes de mergear a `main`.
 
+- L11 — Segunda vuelta de densidad (commit siguiente): Ricardo no veía diferencia porque el primer
+  pase sólo movía `padding`/`margin`/`gap`. Ahora los controles también encogen: `--dens-fs` 0.92,
+  `.btn` min-height 36→29,5px y font-size 13,5→12,42px en compacto (cómodo idéntico al de antes),
+  `.btn-sm` 24,6px/11,3px, `.chip` 23,0px/11,0px, `.btn-icon` 36→29,5px cuadrado. El bloque
+  `@media (pointer: coarse)` sigue en 44/38px (objetivo táctil no es densidad). Checks: check 0/0,
+  test:extension 816/816, ui:build; medido en CDP a 375x812 con 300 entradas renderizadas.

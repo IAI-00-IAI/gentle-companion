@@ -645,13 +645,13 @@
   }
 
   .lang-btn {
-    min-height: 34px;
+    min-height: calc(34px * var(--dens));
     border-color: transparent;
     background: transparent;
     border-radius: 9px;
     padding-inline: 14px;
     font: inherit;
-    font-size: .82rem;
+    font-size: calc(.82rem * var(--dens-fs));
     font-weight: 600;
     color: var(--text-2);
     cursor: pointer;

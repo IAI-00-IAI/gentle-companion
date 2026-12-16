@@ -142,8 +142,17 @@
      spacing declaration ships as calc(Npx * var(--dens)), so one attribute on
      <html> rescales the whole UI and no rule knows which mode is active.
      Compact is the default; comfortable is 1, i.e. the numbers as authored.
-     Touch targets are NOT part of this: min-height/min-width keep their 44px. */
+     Touch targets are NOT part of this: min-width and the 44px touch sizes keep
+     their px. */
   --dens: 0.82;
+  /* Second, milder factor, for the text of controls only (button, chip, segmented
+     and input labels). Ricardo: "¿no le cambias los tamaños a los botones para que
+     en la versión compacta sean más pequeños y/o alineados cuando sea posible?".
+     It cannot ride on --dens: 0.82 over 0.9rem lands at 11px, which is under the
+     12px floor a label needs to stay readable. 0.92 only trims ~1px, exactly the
+     nudge between "barely visible" and "too small". Body, headings, prose, feed
+     entries and code blocks keep their authored size. */
+  --dens-fs: 0.92;
   font-family: var(--font);
   font-size: 15px;
   line-height: 1.5;
@@ -155,10 +164,12 @@
 /* Written by lib/theme.svelte.ts and by the pre-paint script in app.html. */
 html[data-density='comfortable'] {
   --dens: 1;
+  --dens-fs: 1;
 }
 
 html[data-density='compact'] {
   --dens: 0.82;
+  --dens-fs: 0.92;
 }
 
 *,
@@ -339,13 +350,13 @@ pre,
   align-items: center;
   justify-content: center;
   gap: calc(8px * var(--dens));
-  min-height: 36px;
+  min-height: calc(36px * var(--dens));
   padding: 0 calc(14px * var(--dens));
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-sm);
   background: var(--surface);
   color: var(--text);
-  font-size: 0.9rem;
+  font-size: calc(0.9rem * var(--dens-fs));
   font-weight: 550;
   text-decoration: none;
   white-space: nowrap;
@@ -409,13 +420,14 @@ pre,
 }
 
 .btn-sm {
-  min-height: 30px;
+  min-height: calc(30px * var(--dens));
   padding: 0 calc(10px * var(--dens));
-  font-size: 0.82rem;
+  font-size: calc(0.82rem * var(--dens-fs));
 }
 
+/* Square: the width follows the same factor as .btn's min-height, so it stays square. */
 .btn-icon {
-  width: 36px;
+  width: calc(36px * var(--dens));
   padding: 0;
 }
 
@@ -425,13 +437,13 @@ pre,
   align-items: center;
   justify-content: center;
   gap: calc(10px * var(--dens));
-  min-height: 52px;
+  min-height: calc(52px * var(--dens));
   padding: 0 calc(18px * var(--dens));
   border: 1px solid var(--border);
   border-radius: var(--radius-bento);
   background: var(--surface-2);
   color: var(--text);
-  font-size: 0.9rem;
+  font-size: calc(0.9rem * var(--dens-fs));
   font-weight: 600;
   text-align: left;
   text-decoration: none;
@@ -479,7 +491,7 @@ pre,
 .input,
 .textarea {
   width: 100%;
-  min-height: 40px;
+  min-height: calc(40px * var(--dens));
   padding: calc(9px * var(--dens)) calc(12px * var(--dens));
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-sm);
@@ -545,13 +557,13 @@ pre,
   display: inline-flex;
   align-items: center;
   gap: calc(6px * var(--dens));
-  min-height: 30px;
+  min-height: calc(30px * var(--dens));
   padding: 0 calc(12px * var(--dens));
   border: 0;
   border-radius: 7px;
   background: transparent;
   color: var(--text-2);
-  font-size: 0.85rem;
+  font-size: calc(0.85rem * var(--dens-fs));
   font-weight: 550;
   white-space: nowrap;
 }
@@ -642,13 +654,13 @@ pre,
   gap: calc(6px * var(--dens));
   min-width: 0;
   max-width: 100%;
-  min-height: 28px;
+  min-height: calc(28px * var(--dens));
   padding: 0 calc(11px * var(--dens));
   border: 1px solid var(--border);
   border-radius: 999px;
   background: var(--surface-2);
   color: var(--text-2);
-  font-size: 0.8rem;
+  font-size: calc(0.8rem * var(--dens-fs));
   font-weight: 550;
   white-space: nowrap;
 }
@@ -679,7 +691,7 @@ button.chip:hover {
 
 .chip.mono {
   font-family: var(--mono);
-  font-size: 0.76rem;
+  font-size: calc(0.76rem * var(--dens-fs));
 }
 
 .badge.count {
