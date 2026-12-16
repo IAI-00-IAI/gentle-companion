@@ -5900,25 +5900,24 @@ async fn delete_file_remote(
 async fn delete_temp_file(state: &AppState, session_id: &str, file_id: &str) -> ApiResult<()> {
     check_session_id(session_id)?;
     require_interactive_session(state, session_id).await?;
-    let file = {
+    {
+        // Keep the exact metadata registered until disk deletion succeeds. An
+        // I/O error must leave a repeatable delete, not an orphaned disk file.
         let mut files = state.files.write().await;
         let session_files = files.get_mut(session_id)
             .ok_or((StatusCode::NOT_FOUND, "Temporary file not found.".into()))?;
         let index = session_files.iter().position(|f| f.id == file_id)
             .ok_or((StatusCode::NOT_FOUND, "Temporary file not found.".into()))?;
-        session_files.remove(index)
-    };
-
-    let expected_root = state.temp_root.join(session_id);
-    let path = PathBuf::from(&file.path);
-    if !path.starts_with(&expected_root) {
-        return Err((StatusCode::FORBIDDEN, "Refusing to delete outside the session sandbox.".into()));
-    }
-
-    match fs::remove_file(&path).await {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(internal_error(error)),
+        let path = PathBuf::from(&session_files[index].path);
+        if !path.starts_with(state.temp_root.join(session_id)) {
+            return Err((StatusCode::FORBIDDEN, "Refusing to delete outside the session sandbox.".into()));
+        }
+        match fs::remove_file(&path).await {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(internal_error(error)),
+        }
+        session_files.remove(index);
     }
 
     notify_session_files(state, session_id).await;

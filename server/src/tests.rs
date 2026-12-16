@@ -9029,3 +9029,22 @@ async fn an_unflushed_entry_is_not_replaced_away_by_a_re_read_window() {
     drop(store);
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[tokio::test]
+async fn temporary_file_delete_preserves_metadata_after_disk_failure_for_exact_retry() {
+    let state = test_state();
+    add_session(&state, "s1", false).await;
+    let local = local_router(state.clone());
+    let (status, _) = call(&local, upload("/api/sessions/s1/files", Some(CONSOLE_ORIGIN), None, "retry.txt", "text/plain", b"fixture")).await;
+    assert_eq!(status, StatusCode::OK);
+    let file = session_files(&state, "s1").await.pop().expect("registered upload");
+    fs::remove_file(&file.path).await.unwrap();
+    fs::create_dir(&file.path).await.unwrap(); // remove_file must reject a directory, even as root
+    assert_eq!(delete_temp_file(&state, "s1", &file.id).await.unwrap_err().0, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(session_files(&state, "s1").await[0].id, file.id);
+    fs::remove_dir(&file.path).await.unwrap();
+    fs::write(&file.path, b"fixture").await.unwrap();
+    delete_temp_file(&state, "s1", &file.id).await.unwrap();
+    assert!(session_files(&state, "s1").await.is_empty());
+    assert!(!PathBuf::from(&file.path).exists());
+}
