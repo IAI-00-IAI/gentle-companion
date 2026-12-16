@@ -52,7 +52,8 @@ const extension = dataModule(transpile('../src/index.ts')
   .replace('from "./bridge.js"', `from ${JSON.stringify(bridge)}`)
   .replace('from "./daemon.js"', `from ${JSON.stringify(daemon)}`)
   .replace('from "./automation.ts"', `from ${JSON.stringify(new URL('../src/automation.ts', import.meta.url).href)}`)
-  .replace('from "./provider-status.ts"', `from ${JSON.stringify(new URL('../src/provider-status.ts', import.meta.url).href)}`));
+  .replace('from "./provider-status.ts"', `from ${JSON.stringify(new URL('../src/provider-status.ts', import.meta.url).href)}`)
+  .replace('from "./background-feed.ts"', `from ${JSON.stringify(new URL('../src/background-feed.ts', import.meta.url).href)}`));
 
 const nextTurn = () => new Promise(resolve => setImmediate(resolve));
 

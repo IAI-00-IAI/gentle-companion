@@ -4,6 +4,7 @@ import { formatAnswers, toQuestions } from "./ask.js";
 import { CompanionBridge } from "./bridge.js";
 import { adminHttpUrl, ensureDaemon } from "./daemon.js";
 import { ProviderQuotaPoller, providerError } from "./provider-status.ts";
+import { DESKTOP_FEED_TOOL, desktopFeedPath, desktopFeedStamp, readDesktopFeed } from "./background-feed.ts";
 import { automationTool, executeAutomation, type AutomationParams } from "./automation.ts";
 
 const AskOptionParam = Type.Union([
@@ -80,6 +81,7 @@ export default function companionExtension(pi: ExtensionAPI) {
   let quotas = new ProviderQuotaPoller(value => bridge.ingestTelemetry(value, 'subscription limits'));
   let daemonCheck: Promise<boolean> | undefined;
   let daemonMonitor: ReturnType<typeof setInterval> | undefined;
+  let desktopFeedPoller: ReturnType<typeof setInterval> | undefined;
   const checkDaemon = (ctx: ExtensionContext) => {
     if (process.env.PI_COMPANION_AUTOSTART === "0") return Promise.resolve(false);
     if (!daemonCheck) {
@@ -127,6 +129,25 @@ export default function companionExtension(pi: ExtensionAPI) {
       if (bridge.isRemoteEnabled()) void quotas.refresh(ctx);
     }, 30_000);
     daemonMonitor.unref();
+    // Gentle Shell publishes background work as a desktop snapshot file, never as an event
+    // carrying both jobs and agents. Poll its mtime; the writer replaces it atomically and only
+    // when the content changed, so an unchanged mtime costs one stat and no read.
+    if (desktopFeedPoller) clearInterval(desktopFeedPoller);
+    desktopFeedPoller = undefined;
+    if (bridge.sessionId) {
+      const feedPath = desktopFeedPath(bridge.sessionId);
+      let stamp = -1;
+      const poll = () => {
+        const next = desktopFeedStamp(feedPath);
+        if (next === stamp) return;
+        stamp = next;
+        const snapshot = readDesktopFeed(feedPath);
+        if (snapshot) bridge.ingestBackgroundWork(DESKTOP_FEED_TOOL, snapshot);
+      };
+      desktopFeedPoller = setInterval(poll, 1000);
+      desktopFeedPoller.unref();
+      poll();
+    }
   });
   pi.on("input", (event, ctx) => {
     bridge.setContext(ctx);
@@ -210,6 +231,8 @@ export default function companionExtension(pi: ExtensionAPI) {
     quotas.stop();
     if (daemonMonitor) clearInterval(daemonMonitor);
     daemonMonitor = undefined;
+    if (desktopFeedPoller) clearInterval(desktopFeedPoller);
+    desktopFeedPoller = undefined;
     sharingGeneration += 1;
     bridge.updateStatus("stopped");
     bridge.emit("session.shutdown", event);
