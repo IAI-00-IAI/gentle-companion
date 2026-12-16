@@ -309,6 +309,10 @@ const CLOSE_DISCONNECTED: u16 = 4001;
 const CLOSE_REVOKED: u16 = 4003;
 /// Wrong pairing codes tolerated per window before every open invitation is withdrawn.
 const CODE_FAILURE_LIMIT: usize = 10;
+/// A federated prompt's text is another machine's prose: bounded here, because the router's generic
+/// body limit is tens of megabytes and a peer must not write an arbitrarily large history into
+/// someone else's session.
+const MAX_FEDERATED_TEXT_BYTES: usize = 32 * 1024;
 const BROWSER_RECEIPT_CAPACITY: usize = 64;
 const BRIDGE_RECONNECT_GRACE: Duration = Duration::from_secs(30);
 const CODE_FAILURE_WINDOW_SECS: u64 = 600;
@@ -2093,6 +2097,14 @@ async fn federation_session_prompt(
             return (axum::http::StatusCode::BAD_REQUEST, format!("invalid body: {error}")).into_response()
         }
     };
+    // Refused before anything is recorded or routed, and the refusal names the field.
+    if prompt.text.len() > MAX_FEDERATED_TEXT_BYTES {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            format!("invalid body: text exceeds {MAX_FEDERATED_TEXT_BYTES} bytes"),
+        )
+            .into_response();
+    }
     // **Refused, not dropped.** A `replyTo` that cannot name a question would answer nobody while
     // looking like an answer, which is the silent loss this struct exists to prevent.
     let reply_to = match checked_reply_to(prompt.reply_to.as_deref()) {

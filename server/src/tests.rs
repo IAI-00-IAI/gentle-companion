@@ -9244,3 +9244,30 @@ async fn the_roster_offers_write_only_where_a_prompt_would_be_accepted() {
         assert_eq!(status, StatusCode::NOT_FOUND, "{name} must still be refused: {reply}");
     }
 }
+
+#[tokio::test]
+async fn a_federated_prompt_over_32_kib_is_refused_naming_the_field() {
+    let host = test_state();
+    let guest = test_state();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    host.sessions.write().await.insert(
+        "open".to_string(),
+        crate::Session {
+            snapshot: json!({ "id": "open", "remoteEnabled": true, "status": "idle" }),
+            command_tx: Some(tx),
+        },
+    );
+    register_peer_at_level(&host, &guest, "write", Some("http://127.0.0.1:1"));
+    let router = federation_router(host.clone());
+
+    let exact = "x".repeat(32 * 1024);
+    let (status, reply) = call(&router, signed_post(&guest, "/federation/sessions/open/prompt", &json!({ "text": exact }).to_string())).await;
+    assert_eq!(status, StatusCode::OK, "the limit itself is accepted: {reply}");
+    assert!(rx.recv().await.is_some(), "the accepted prompt reaches the bridge");
+
+    let over = "x".repeat(32 * 1024 + 1);
+    let (status, reply) = call(&router, signed_post(&guest, "/federation/sessions/open/prompt", &json!({ "text": over }).to_string())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+    assert!(reply.contains("text"), "the refusal names the field: {reply}");
+    assert!(rx.try_recv().is_err(), "and the refused prompt never reaches the bridge");
+}
