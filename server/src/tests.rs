@@ -9076,3 +9076,29 @@ async fn a_bridge_socket_registers_once_and_a_foreign_session_id_is_refused() {
     assert!(closed, "a foreign session id must end the bridge socket");
     assert!(!state.sessions.read().await.contains_key("s2"));
 }
+
+#[tokio::test]
+async fn bridge_command_results_are_relayed_but_never_recorded_as_activity() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let addr = serve(local.clone()).await;
+    let mut browser = ws_connect(addr, "/ws/browser", Some(CONSOLE_ORIGIN), None).await.unwrap();
+    let mut pi = bridge(addr, "s1", true).await;
+
+    send_json(&mut pi, json!({ "type": "event", "event": "command.result", "payload": { "requestId": "r1", "status": "ok" } })).await;
+    let relayed = next_matching(&mut browser, |v| v["type"] == "bridge.event" && v["message"]["event"] == "command.result").await;
+    assert_eq!(relayed["message"]["payload"]["status"], "ok", "the result still reaches every browser");
+    send_json(&mut pi, json!({ "type": "event", "event": "quota.refresh.result", "payload": { "ok": true } })).await;
+    next_matching(&mut browser, |v| v["type"] == "bridge.event" && v["message"]["event"] == "quota.refresh.result").await;
+    send_json(&mut pi, json!({ "type": "event", "event": "tool.start", "payload": { "toolName": "bash" } })).await;
+    next_matching(&mut browser, |v| v["type"] == "bridge.event" && v["message"]["event"] == "tool.start").await;
+
+    let (status, body) = call(&local, get("/api/sessions/s1/activity", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let page: Value = serde_json::from_str(&body).unwrap();
+    let events: Vec<&str> = page["messages"].as_array().unwrap().iter()
+        .filter_map(|message| message["event"].as_str()).collect();
+    assert!(events.contains(&"tool.start"), "real activity is still recorded: {events:?}");
+    assert!(!events.contains(&"command.result"), "command results are display-only: {events:?}");
+    assert!(!events.contains(&"quota.refresh.result"), "quota results are display-only: {events:?}");
+}

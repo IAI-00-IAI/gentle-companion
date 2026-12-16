@@ -6377,7 +6377,10 @@ async fn bridge_socket(socket: WebSocket, session_id: String, state: AppState) {
             _ => {
                 // Hold the log lock while publishing so seq order matches broadcast order.
                 let mut log = state.activity.write().await;
-                let message = if activity::is_activity(&value) { log.record(&session_id, value) } else { value };
+                let message = if activity::is_activity(&value)
+                    && !matches!(value.get("event").and_then(Value::as_str), Some("command.result" | "quota.refresh.result")) {
+                    log.record(&session_id, value)
+                } else { value };
                 broadcast(&state, serde_json::json!({
                     "type": "bridge.event",
                     "sessionId": session_id,
