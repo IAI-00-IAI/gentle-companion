@@ -72,21 +72,23 @@ Known violations, each recorded by a test that fails the day it is fixed:
 | --- | --- |
 | `--text-3` metadata tier, 28 uses | 2.60–3.68:1 on the four surfaces |
 | `--text-3` placeholders (`--bg-sunken`, `--field-bg`) | 3.69/3.08 and 3.69/2.82 |
-| light `--warning`: never overridden, inherits the dark `#e0c27a` | 1.57–1.73:1 on paper |
-| light `--accent` focus border on `--bg-sunken` | 2.89:1 (needs 3) |
-| light `--ok` on `--surface-2` / `--surface-3` | 4.40 / 4.01:1 |
-| light `--danger` on `--surface-3` | 4.49:1 |
-| `gentle` catalogue `--text-2` (= its `--text-3`) | 3.24:1 |
+
+Fixed on `fix/contrast-known` (see L5): light `--warning` (`#825b0d`: 5.05–6.08:1 on
+`--bg`/`--surface`/`--surface-2`/`--surface-3`), light `--accent` focus border on `--bg-sunken`
+(2.89 → 3.18:1), light `--ok` on `--surface-2`/`--surface-3` (5.21/4.75:1), light `--danger` on
+`--surface-3` (4.64:1), `gentle` `--text-2` (3.24 → 6.37:1 on its surface, ≥4.71 on the
+catalogue surfaces it paints).
 
 Not asserted yet, because the file parses opaque hex and these paint through a tint: `--accent-text`
-on `--accent-soft` (light 4.22:1 on `--surface`, 3.84:1 on `--surface-2`), `--danger` on
-`--danger-soft` (light 4.39:1), `--ok` on `--ok-soft` (light 3.88:1). Disabled text at
-`opacity: 0.45` is left out on purpose: WCAG exempts inactive components and it is not a token pair.
+on `--accent-soft` (light 4.32:1 on `--surface`, 3.94:1 on `--surface-2`), `--danger` on
+`--danger-soft` (light 4.97:1 on `--surface`, 4.53 on `--surface-2`), `--ok` on `--ok-soft` (light
+4.97/4.53). Disabled text at `opacity: 0.45` is left out on purpose: WCAG exempts inactive
+components and it is not a token pair.
 
 ## Remaining
 
-1. Light theme: give `--warning` its own value, and decide `--ok`/`--danger` against the tinted and
-   `--surface-3` backgrounds (A4).
+1. ~~Light theme: give `--warning` its own value, and decide `--ok`/`--danger` against the tinted
+   and `--surface-3` backgrounds (A4).~~ Done on `fix/contrast-known` (L5).
 2. Tinted status and accent pairs, once the test file models alpha compositing (A4).
 3. Keyboard audit of the 39 screens, recording `path:line` per finding, including the 6
    `a11y_no_noninteractive_tabindex` suppressions (A1, A2, A3, A7, A9).
@@ -127,3 +129,14 @@ assertions, none skipped.
 - `npm run test:extension` — the full extension suite.
 - Each new assertion was proved to bite by mutating the token it measures and observing the
   failure; see the work-unit log.
+L5 — `fix/contrast-known` (Ricardo vía ORQ: «arregla el contraste»): el tema claro estrena
+`--warning` (`#825b0d`, 1.73 → 6.08:1 sobre `--surface`), `--accent` `#C96AA2` → `#C5609C`
+(foco sobre `--bg-sunken` 2.89 → 3.18:1), `--ok` → `#157547` (4.40/4.01 → 5.21/4.75), `--danger`
+→ `#be362c` (4.49 → 4.64) y `gentle` `--text-2` → `#8C91A1` (3.24 → 6.37). Las seis alfa derivadas
+(`--accent-soft/line`, `--ok-soft`, `--diff-add`, `--danger-soft`, `--diff-del`) siguen el mismo
+RGB para que el tinte siga siendo su color de estado. `--text-3` NO se toca: a 4.5:1 queda a
+1.01–1.08:1 de `--text-2` — borraría el escalón en sus 28 usos; el informe deja candidatos
+(`#6E5E6A` claro, `#9E8993` oscuro) para una decisión de producto. `catalogue.css` es generado
+(`tools/theme-catalogue.mjs`): el cambio del `gentle --text-2` es manual y se pierde si se
+regenera — arreglo durable arriba, en Gentle Shell, o override explícito del generador.
+`ci` no regenera hoy, así que ningún test falla mientras tanto.
