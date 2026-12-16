@@ -2802,9 +2802,16 @@ function storedLocale(): Locale {
 
 const initialLocale = storedLocale();
 export const langStore = writable<Locale>(initialLocale);
-(globalThis as { $state?: (value: Locale) => Locale }).$state =
-  (globalThis as { $state?: (value: Locale) => Locale }).$state ??
-  ((value: Locale) => value);
+// The node --test path imports this module without Svelte's compiler, so `$state` has to exist
+// as a global identity function.
+try {
+  const shim = globalThis as { $state?: (value: Locale) => Locale };
+  shim.$state = shim.$state ?? ((value: Locale) => value);
+} catch {
+  // In a Svelte dev build `globalThis.$state` is a getter that throws rune_outside_svelte when
+  // read outside a compiled module; the compiled module uses its own runes, so the shim is not
+  // needed there. Without this guard the console is a black page before first paint.
+}
 
 let currentLang: Locale = $state(initialLocale);
 
