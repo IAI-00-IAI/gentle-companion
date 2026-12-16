@@ -1782,12 +1782,31 @@ async fn federation_sessions(
             Some((id.clone(), asks.len()))
         })
         .collect();
+    // **A session that cannot accept input now is not advertised as writable.**
+    //
+    // The prompt route (`federation_session_prompt`) requires a shared, readable session with a
+    // command channel; listing one as `write` and refusing its prompt was the asymmetry that made
+    // the roster lie. `write` is what the caller may do *now*: a stopped or reconnecting session
+    // (no `command_tx`), a readOnly one, or one whose channel is gone arrives as `read`.
+    let writable: std::collections::HashSet<String> = held
+        .iter()
+        .filter(|(_, session)| {
+            session.command_tx.is_some()
+                && session.snapshot.get("readOnly").and_then(serde_json::Value::as_bool) != Some(true)
+                && !matches!(session.snapshot.get("status").and_then(serde_json::Value::as_str), Some("stopped" | "disconnected" | "reconnecting"))
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
     drop(held);
 
     let visible = visible_sessions(&shared, &caller.level, record.meta.sessions.as_deref());
     let reports: Vec<serde_json::Value> = visible
         .into_iter()
         .map(|(id, level)| {
+            // The grant and the peer's own level can both allow write; the session's liveness is
+            // the third gate the prompt route enforces. A write the route would refuse is not lost
+            // silently: `granted` still says what the grant asked for when the two differ.
+            let level = if level == "write" && !writable.contains(&id) { "read" } else { level };
             let alias = aliases.get(&id).cloned();
             // **What the grant asked for, when the peer's own level makes it unreachable.**
             // The effective level is the intersection, so a session granted `write` under a peer held

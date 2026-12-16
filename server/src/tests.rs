@@ -435,6 +435,17 @@ async fn add_session(state: &AppState, id: &str, remote: bool) {
     );
 }
 
+/// A session whose Pi bridge is alive: `command_tx` present and idle. The roster only calls a
+/// session writable when it could actually take a prompt now, so any test asserting `write` needs
+/// this, not `add_session` (which models a session with no channel).
+async fn add_live_session(state: &AppState, id: &str, remote: bool) {
+    let (tx, _rx) = mpsc::unbounded_channel();
+    state.sessions.write().await.insert(
+        id.to_string(),
+        Session { snapshot: json!({ "id": id, "remoteEnabled": remote, "status": "idle" }), command_tx: Some(tx) },
+    );
+}
+
 fn is_companion_port(port: u16) -> bool {
     [local_addr(), remote_addr()]
         .into_iter()
@@ -5769,13 +5780,11 @@ async fn the_sessions_route_answers_with_the_level_that_applies_to_each_session(
     let host = test_state();
     let guest = test_state();
 
-    // Two shared sessions and one that is not shared at all.
-    for (name, shared) in [("alpha", true), ("beta", true), ("secret", false)] {
-        host.sessions.write().await.insert(
-            name.to_string(),
-            crate::Session { snapshot: serde_json::json!({ "id": name, "remoteEnabled": shared }), command_tx: None },
-        );
+    // Two shared sessions with a live bridge and one that is not shared at all.
+    for (name, shared) in [("alpha", true), ("beta", true)] {
+        add_live_session(&host, name, shared).await;
     }
+    add_session(&host, "secret", false).await;
 
     // The guest holds `write` on this daemon, narrowed to `read` on `beta`.
     let fingerprint = register_peer_at_level(&host, &guest, "write", Some("http://127.0.0.1:1"));
@@ -6258,13 +6267,16 @@ async fn a_grant_by_display_name_grants_nothing() {
     let id = "01a25363-ebf5-7028-9a6a-0b3842682f58";
     let label = "BONSAI: Fotografia e Imagen.2";
 
-    state.sessions.write().await.insert(
-        id.to_string(),
-        crate::Session {
-            snapshot: serde_json::json!({ "id": id, "name": label, "remoteEnabled": true }),
-            command_tx: None,
-        },
-    );
+    {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        state.sessions.write().await.insert(
+            id.to_string(),
+            crate::Session {
+                snapshot: serde_json::json!({ "id": id, "name": label, "remoteEnabled": true, "status": "idle" }),
+                command_tx: Some(tx),
+            },
+        );
+    }
 
     let fingerprint = register_peer_at_level(&state, &peer, "write", Some("http://127.0.0.1:1"));
     let meta_path = state.data_dir.join("peers").join(&fingerprint).join("meta.json");
@@ -9184,4 +9196,51 @@ async fn only_the_current_disconnected_epoch_can_expire_the_grace() {
     assert!(session_files(&state, "s1").await.is_empty());
     assert!(!state.temp_root.join("s1").exists());
     assert_eq!(delete_session(&state, "s1", false).await.unwrap(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn the_roster_offers_write_only_where_a_prompt_would_be_accepted() {
+    let host = test_state();
+    let guest = test_state();
+    add_live_session(&host, "live", true).await;
+    // A stopped session keeps its entry (and remoteEnabled) with no channel: the prompt route
+    // refuses it, and the roster used to advertise it writable anyway.
+    host.sessions.write().await.insert(
+        "halted".to_string(),
+        crate::Session {
+            snapshot: json!({ "id": "halted", "remoteEnabled": true, "status": "stopped" }),
+            command_tx: None,
+        },
+    );
+    {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        host.sessions.write().await.insert(
+            "automated".to_string(),
+            crate::Session {
+                snapshot: json!({ "id": "automated", "remoteEnabled": true, "status": "idle", "readOnly": true }),
+                command_tx: Some(tx),
+            },
+        );
+    }
+    register_peer_at_level(&host, &guest, "write", Some("http://127.0.0.1:1"));
+
+    let router = federation_router(host.clone());
+    let (status, body) = call(&router, signed_get(&guest, "/federation/sessions")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+    let levels: Vec<(String, String)> = answer["sessions"].as_array().expect("sessions").iter()
+        .map(|row| (row["id"].as_str().unwrap_or_default().to_string(), row["level"].as_str().unwrap_or_default().to_string()))
+        .collect();
+    assert_eq!(levels, vec![
+        ("automated".to_string(), "read".to_string()),
+        ("halted".to_string(), "read".to_string()),
+        ("live".to_string(), "write".to_string()),
+    ], "write only where a prompt would be accepted: {body}");
+
+    // And the prompt still refuses exactly the two the roster no longer calls writable.
+    let prompt = json!({ "text": "hello from the peer" }).to_string();
+    for name in ["automated", "halted"] {
+        let (status, reply) = call(&router, signed_post(&guest, &format!("/federation/sessions/{name}/prompt"), &prompt)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{name} must still be refused: {reply}");
+    }
 }

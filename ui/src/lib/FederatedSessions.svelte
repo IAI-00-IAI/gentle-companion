@@ -144,6 +144,10 @@
   }
 
   $effect(() => {
+    // The roster is a live answer from each peer. When this console's own connection moves (a
+    // reconnection after a daemon restart, or coming back online), rows kept from the previous
+    // one are stale: a session that no longer exists would go on being offered as writable.
+    void companion.connection;
     void ask();
     void loadGrants();
     void loadCandidates();
