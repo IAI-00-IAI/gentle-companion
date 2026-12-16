@@ -6291,6 +6291,7 @@ async fn bridge_socket(socket: WebSocket, session_id: String, state: AppState) {
         }
     });
 
+    let mut registered = false;
     let mut last_received = tokio::time::Instant::now();
     let mut liveness = tokio::time::interval(Duration::from_secs(15));
     loop {
@@ -6320,7 +6321,13 @@ async fn bridge_socket(socket: WebSocket, session_id: String, state: AppState) {
         }
         match value.get("type").and_then(Value::as_str) {
             Some("register") => {
-                let snapshot = value.get("session").cloned().unwrap_or(Value::Null);
+                // Pi registers once per socket. A retired socket cannot
+                // reclaim ownership by issuing a second registration.
+                if registered { continue; }
+                let Some(snapshot) = value.get("session").filter(|s| {
+                    s.get("id").and_then(Value::as_str) == Some(session_id.as_str())
+                }).cloned() else { break };
+                registered = true;
                 {
                     let mut sessions = state.sessions.write().await;
                     sessions.insert(session_id.clone(), Session { snapshot: snapshot.clone(), command_tx: Some(command_tx.clone()) });

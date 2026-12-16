@@ -9048,3 +9048,31 @@ async fn temporary_file_delete_preserves_metadata_after_disk_failure_for_exact_r
     assert!(session_files(&state, "s1").await.is_empty());
     assert!(!PathBuf::from(&file.path).exists());
 }
+
+#[tokio::test]
+async fn a_bridge_socket_registers_once_and_a_foreign_session_id_is_refused() {
+    let state = test_state();
+    let addr = serve(local_router(state.clone())).await;
+    let mut browser = ws_connect(addr, "/ws/browser", Some(CONSOLE_ORIGIN), None).await.unwrap();
+    let mut pi = bridge(addr, "s1", false).await;
+    next_matching(&mut browser, |v| v["type"] == "session.register").await;
+
+    // A second register on the same socket neither replaces the session nor is announced.
+    send_json(&mut pi, json!({ "type": "register", "session": { "id": "s1", "remoteEnabled": true, "status": "stopped" } })).await;
+    assert_no_frame(&mut browser, 100, |v| v["type"] == "session.register").await;
+    assert_eq!(state.sessions.read().await["s1"].snapshot["remoteEnabled"], false);
+
+    // A register whose session id is not the socket's own is refused and the socket ends.
+    let mut foreign = ws_connect(addr, "/ws/bridge/s2", None, None).await.unwrap();
+    send_json(&mut foreign, json!({ "type": "register", "session": { "id": "someone-else", "remoteEnabled": true, "status": "idle" } })).await;
+    let closed = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match foreign.next().await {
+                None | Some(Ok(WsMessage::Close(_))) | Some(Err(_)) => break true,
+                Some(Ok(_)) => continue,
+            }
+        }
+    }).await.unwrap_or(false);
+    assert!(closed, "a foreign session id must end the bridge socket");
+    assert!(!state.sessions.read().await.contains_key("s2"));
+}
