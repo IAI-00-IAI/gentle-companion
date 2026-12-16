@@ -74,6 +74,10 @@ export type SessionSnapshot = {
   shortTitle: string;
   status: "active" | "idle" | "stopped";
   mainModel?: string | null;
+  /** The model's provider, separate from its id: two providers can serve the same id. */
+  mainModelProvider?: string | null;
+  /** Models this Pi session can select (ctx.modelRegistry.getAvailable), bounded to 500. */
+  availableModels?: SessionModel[];
   effort?: string | null;
   telemetry?: SessionTelemetry;
   remoteEnabled: boolean;
@@ -91,6 +95,12 @@ export type SessionSnapshot = {
    * overlapped in time.
    */
   federatedAsks?: FederatedAsk[];
+  /**
+   * `true` when the last report from the intercom could not be read: `federatedAsks` is then the last
+   * known good list, not a current answer. `false` after any readable report, including `[]`.
+   * Absent means the field was never reported; `[]` with `false` means «none waiting».
+   */
+  federatedAsksStale?: boolean;
 };
 
 /**
@@ -105,6 +115,8 @@ export type FederatedAsk = { peer: string; ask: string; session: string };
 export type GitWorktree = { path: string; branch: string; changedFiles: number | null; stagedFiles: number | null; unstagedFiles: number | null; error?: string };
 export type GitChanges = { scope?: 'session'; diff: string; files: { path: string; untracked: boolean }[]; worktree: string; branch: string; worktrees: GitWorktree[]; warnings: string[] };
 
+export type SessionModel = { id: string; provider: string; name: string };
+
 export type BrowserCommand =
   | { type: "popup_input"; popupId: string; data: string }
   | { type: "popup_close"; popupId: string }
@@ -113,6 +125,8 @@ export type BrowserCommand =
   | { type: "abort" }
   | { type: "plan"; text?: string }
   | { type: "git_diff"; staged?: boolean; worktree?: string; requestId?: string }
+  | { type: "model_select"; modelId: string }
+  | { type: "thinking_level"; level: string }
   | { type: "ask_answer"; requestId: string; answers: AskAnswers }
   | { type: "ask_cancel"; requestId: string };
 
@@ -125,7 +139,9 @@ export type BridgeMessage =
   | { type: "error"; message: string };
 
 export type ServerMessage =
-  | { type: "command"; command: BrowserCommand }
+  // `requestId` arrives when the console asked for a correlated receipt (the server's
+  // command.receipt): it is the top-level one, apart from any id inside the command.
+  | { type: "command"; command: BrowserCommand; requestId?: string }
   | { type: "temp.files"; files: TempFile[] }
   | { type: "file.delete.result"; requestId: string; ok: boolean; error?: string }
   | { type: "ping" };

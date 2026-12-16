@@ -129,32 +129,24 @@ test('the metadata tier is a known contrast violation, recorded rather than hidd
 });
 
 test('the focus indicator clears 3:1 on the surfaces it is drawn on', () => {
-  // `:focus-visible` draws a 2px `--accent` outline (app.css:232-236) around controls that sit on
-  // the page background, on cards and on `--surface-2` rows, so those three are the adjacencies
-  // WCAG 1.4.11 measures. The outline is the only thing that says "this is focused" for a keyboard
-  // user, which is why it is held to 3:1 rather than to the text rule.
+  // `:focus-visible` draws a 2px `--accent` outline (app.css:239-241) around controls that sit on
+  // the page background, on cards and on `--surface-2` rows. `.input:focus` recolours the border of
+  // the `--bg-sunken` field to the same `--accent` (app.css:493-496), and that border is the only
+  // thing that says "this field is focused" for a keyboard user -- so it is held to the same 3:1 as
+  // the ring, rather than to the text rule. WCAG 1.4.11 measures the boundary of the control.
   const failures: string[] = [];
   for (const [theme, tokens] of [['dark', dark], ['light', light]] as const) {
-    for (const surface of ['bg', 'surface', 'surface-2'] as const) {
+    for (const surface of ['bg', 'surface', 'surface-2', 'bg-sunken'] as const) {
       const measured = ratio(tokens['accent'], tokens[surface]);
       if (measured < 3) failures.push(`${theme}: --accent on --${surface} is ${measured.toFixed(2)}:1`);
     }
   }
   assert.deepEqual(failures, [], failures.join('\n'));
-
-  // Recorded exception: the field's focus state does not use the outline. `.input:focus` recolours
-  // the border to `--accent` on the `--bg-sunken` field (app.css:486-490), and in light that is
-  // 2.89:1 -- below the 3:1 a focused control's boundary needs. Visible here, not skipped.
-  const lightFocusBorder = ratio(light['accent'], light['bg-sunken']);
-  assert.ok(
-    lightFocusBorder < 3,
-    `light --accent on --bg-sunken is now ${lightFocusBorder.toFixed(2)}:1: the focused field clears 3:1, so delete this note`,
-  );
 });
 
 test('primary button text stays readable in its hover state', () => {
   // `.btn-primary:hover` swaps the fill to `--accent-hover` while the label keeps `--accent-ink`
-  // (app.css:354-364), and `.btn-bento.primary:hover` does the same (app.css:439-447). The resting
+  // (app.css:368-371), and `.btn-bento.primary:hover` does the same (app.css:452-454). The resting
   // pair is measured above; hover is not, and hover is exactly where a fill change hides the ink.
   for (const [theme, tokens] of [['dark', dark], ['light', light]] as const) {
     const measured = ratio(tokens['accent-ink'], tokens['accent-hover']);
@@ -163,8 +155,8 @@ test('primary button text stays readable in its hover state', () => {
 });
 
 test('text inside a field clears 4.5:1 on the sunken surface it is typed on', () => {
-  // Three pairs, three consumers: the value inside `.input`/`.textarea` (app.css:470-471), the
-  // segmented control's resting label on its sunken track (app.css:525-537), and the composer,
+  // Three pairs, three consumers: the value inside `.input`/`.textarea` (app.css:477-478), the
+  // segmented control's resting label on its sunken track (app.css:535-545), and the composer,
   // whose textarea paints `--field-bg` and takes `--text` through `--term-text`
   // (ui/src/routes/sessions/[id]/+page.svelte:2133-2136, 1274).
   const pairs = [
@@ -182,7 +174,7 @@ test('text inside a field clears 4.5:1 on the sunken surface it is typed on', ()
   assert.deepEqual(failures, [], failures.join('\n'));
 
   // Placeholders are the same metadata tier in a different place: `.input::placeholder` paints
-  // `--text-3` on `--bg-sunken` (app.css:481-484), and the composer's placeholder does the same on
+  // `--text-3` on `--bg-sunken` (app.css:488-490), and the composer's placeholder does the same on
   // `--field-bg` (ui/src/routes/sessions/[id]/+page.svelte:2147 over 2133). Both are below 4.5:1 in
   // both themes, so they extend the `--text-3` record above instead of pretending to pass.
   for (const [theme, tokens] of [['dark', dark], ['light', light]] as const) {
@@ -201,16 +193,21 @@ test('text inside a field clears 4.5:1 on the sunken surface it is typed on', ()
 });
 
 test('the danger and ok status colours clear 4.5:1 where they paint text', () => {
-  // `--danger` paints the field error (app.css:514-517), the danger badge label on its own tint
-  // (app.css:800-804), and the terminal's error lines, which take `--danger` through `--term-err`
+  // `--danger` paints the field error (app.css:521-523), the danger badge label on its own tint
+  // (app.css:824-828), and the terminal's error lines, which take `--danger` through `--term-err`
   // on the `--code-bg` transcript (ui/src/routes/sessions/[id]/+page.svelte:1272-1286, 1515).
   // `--ok` paints the success toast label on `--surface` (ui/src/routes/+layout.svelte:720-722) and
-  // the terminal's success lines on `--code-bg` (same file, 1519).
+  // the terminal's success lines on `--code-bg` (same file, 1519). Both also label the diff header's
+  // change-count chips (ui/src/routes/sessions/[id]/+page.svelte:2100-2101 over the `.chip` fill at
+  // app.css:640), inside a header that is `--surface-2` and turns `--surface-3` on hover (2122, 2124).
   const pairs = [
     ['danger', 'surface'],
     ['danger', 'surface-2'],
+    ['danger', 'surface-3'],
     ['danger', 'code-bg'],
     ['ok', 'surface'],
+    ['ok', 'surface-2'],
+    ['ok', 'surface-3'],
     ['ok', 'code-bg'],
   ] as const;
   const failures: string[] = [];
@@ -221,47 +218,23 @@ test('the danger and ok status colours clear 4.5:1 where they paint text', () =>
     }
   }
   assert.deepEqual(failures, [], failures.join('\n'));
-
-  // Recorded exceptions, all in the light theme and all in the diff header: the two change-count
-  // chips keep their status colour while the header darkens on hover, and `--ok` is already close
-  // on the resting `--surface-2` chip fill. Measured today: 4.40, 4.01 and 4.49:1.
-  for (const [fg, bg] of [['ok', 'surface-2'], ['ok', 'surface-3'], ['danger', 'surface-3']] as const) {
-    const measured = ratio(light[fg], light[bg]);
-    assert.ok(
-      measured < 4.5,
-      `light --${fg} on --${bg} is now ${measured.toFixed(2)}:1: move it into the list above and delete this note`,
-    );
-  }
 });
 
-test('the warning tier is a known contrast failure in the light theme, recorded rather than hidden', () => {
-  // `--warning` is declared once, in the dark palette (app.css:54). The light block (app.css:85-125)
-  // never overrides it, so in light mode the dark #e0c27a lands on paper: 1.73:1 on `--surface`,
-  // 1.57:1 on `--surface-2`. It paints the diff warning line
-  // (ui/src/routes/sessions/[id]/+page.svelte:980) inside the review panel, whose body is
-  // `--surface` (same file, 2005-2007). A skip on a missing token would hide exactly this, so the
-  // inherited value is measured on purpose.
-  const warning = root['warning'];
-  assert.ok(warning, ':root must declare --warning');
-  for (const surface of ['bg', 'surface', 'surface-2'] as const) {
-    const measured = ratio(warning, dark[surface]);
-    assert.ok(measured >= 4.5, `dark: --warning on --${surface} is ${measured.toFixed(2)}:1`);
+test('the warning tier clears 4.5:1 in both themes', () => {
+  // `--warning` paints the diff warning line (ui/src/routes/sessions/[id]/+page.svelte:2093), the
+  // "not federated" dot on a `--surface-2` row (app.css:815) and the `.closed-note` border against
+  // `--surface-3` (ui/src/lib/FederatedFeed.svelte:806-812). The light block used to declare no
+  // `--warning` at all, so the dark #e0c27a landed on paper at 1.73:1 on `--surface` and 1.57:1 on
+  // `--surface-2`. A missing override is a contrast failure like any other, which is why both
+  // themes are measured now instead of whichever one happens to declare the token.
+  for (const [theme, tokens] of [['dark', dark], ['light', light]] as const) {
+    const warning = tokens['warning'];
+    assert.ok(warning, `${theme} must declare --warning`);
+    for (const surface of ['bg', 'surface', 'surface-2'] as const) {
+      const measured = ratio(warning, tokens[surface]);
+      assert.ok(measured >= 4.5, `${theme}: --warning on --${surface} is ${measured.toFixed(2)}:1`);
+    }
   }
-
-  assert.equal(
-    light['warning'],
-    undefined,
-    'the light block now declares --warning: measure it, then delete this note',
-  );
-  const onPaper = ['bg', 'surface', 'surface-2'].map((surface) => ratio(warning, light[surface]));
-  assert.ok(
-    Math.max(...onPaper) < 4.5,
-    `light --warning now clears 4.5:1 (${Math.max(...onPaper).toFixed(2)}:1): add it to the assertions above and delete this note`,
-  );
-  assert.ok(
-    Math.min(...onPaper) >= 1.4,
-    `light --warning dropped to ${Math.min(...onPaper).toFixed(2)}:1; it must at least stay distinguishable from the surface`,
-  );
 });
 
 test('every catalogue keeps body and secondary text readable on its own surface', () => {
@@ -271,9 +244,10 @@ test('every catalogue keeps body and secondary text readable on its own surface'
   const blocks = [...catalogue.matchAll(/\[data-theme='dark'\]\[data-catalogue='([a-z]+)'\]\s*\{([\s\S]*?)\n\}/g)];
   assert.ok(blocks.length >= 3, `expected the catalogue blocks, found ${blocks.length}`);
 
-  // Recorded violation: `gentle` sets `--text-2` and `--text-3` to the same #5C6170, which on its
-  // #06080f surface measures 3.24:1 -- the secondary tier is as unreadable as the metadata one.
-  const known = new Set(['gentle:--text-2']);
+  // `gentle` used to set `--text-2` and `--text-3` to the same #5C6170, which on its #06080f surface
+  // measured 3.24:1 -- the secondary tier as unreadable as the metadata one. Its `--text-3` is still
+  // that colour: it is the same metadata tier recorded above, and raising it is the same product
+  // call, so only the secondary tier is asserted here.
   const failures: string[] = [];
   for (const [, name, body] of blocks) {
     const read = (token: string): string => {
@@ -283,13 +257,6 @@ test('every catalogue keeps body and secondary text readable on its own surface'
     };
     for (const tier of ['text', 'text-2'] as const) {
       const measured = ratio(read(tier), read('surface'));
-      if (known.has(`${name}:--${tier}`)) {
-        assert.ok(
-          measured < 4.5,
-          `${name}: --${tier} now clears 4.5:1 on its surface: move it into the measured list and delete this note`,
-        );
-        continue;
-      }
       if (measured < 4.5) failures.push(`${name}: --${tier} on --surface is ${measured.toFixed(2)}:1`);
     }
   }

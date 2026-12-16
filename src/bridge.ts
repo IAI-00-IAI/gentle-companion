@@ -13,6 +13,9 @@ import { normalizeFederatedPending } from "./federated-pending.js";
 import { heuristicTitle, inferTitle, needsInference, promptKey, savedTitles, TITLE_ENTRY } from "./title.js";
 import type { AskAnswers, AskRequest, BridgeMessage, ServerMessage, SessionSnapshot, SessionTask, TempFile } from "./protocol.js";
 
+/** Pi's ThinkingLevel (pi-agent-core types.d.ts): the names setThinkingLevel accepts. */
+const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
 export class CompanionBridge implements AskChannel {
   private pendingPrompt?: string;
   /** Titles keyed by promptKey(); seeded once from the session file so resume never re-queries. */
@@ -146,11 +149,14 @@ export class CompanionBridge implements AskChannel {
     if (!ctx || this.closed) return;
     const cwd = ctx.cwd || ctx.sessionManager?.getCwd?.() || process.cwd();
     const name = this.pi.getSessionName() ?? null;
-    if ((this.snapshot.mainModel ?? null) !== (ctx.model?.id ?? null)) this.telemetry.invalidateContext();
+    if ((this.snapshot.mainModel ?? null) !== (ctx.model?.id ?? null)
+      || (this.snapshot.mainModelProvider ?? null) !== (ctx.model?.provider ?? null)) this.telemetry.invalidateContext();
     const next = {
       name, cwd,
       shortTitle: this.contextTitle(name, cwd),
       mainModel: ctx.model?.id ?? null,
+      mainModelProvider: ctx.model?.provider ?? null,
+      availableModels: this.availableModels(ctx),
       effort: ctx.thinkingLevel ?? this.pi.getThinkingLevel?.() ?? null,
       telemetry: this.telemetry.snapshot(ctx),
       tasks: this.projectedTasks(ctx),
@@ -177,9 +183,17 @@ export class CompanionBridge implements AskChannel {
    */
   ingestFederatedPending(value: unknown) {
     const items = normalizeFederatedPending(value);
-    if (!items) return;
+    if (!items) {
+      // The kept list is not a current answer: say so. A report that keeps being unreadable does not
+      // send the same flag twice.
+      if (this.snapshot.federatedAsksStale === true) return;
+      this.snapshot.federatedAsksStale = true;
+      this.send({ type: "session.update", session: { federatedAsksStale: true } });
+      return;
+    }
     this.snapshot.federatedAsks = items;
-    this.send({ type: "session.update", session: { federatedAsks: items } });
+    this.snapshot.federatedAsksStale = false;
+    this.send({ type: "session.update", session: { federatedAsks: items, federatedAsksStale: false } });
   }
 
   ingestTasks(value: unknown) {
@@ -460,6 +474,12 @@ export class CompanionBridge implements AskChannel {
       case "git_diff":
         await this.sendGitDiff(Boolean(command.staged), command.worktree, command.requestId);
         break;
+      case "model_select":
+        await this.selectModel(command.modelId, message.requestId);
+        break;
+      case "thinking_level":
+        this.setThinkingLevel(command.level, message.requestId);
+        break;
       case "popup_input":
         this.popups.input(command.popupId, command.data);
         break;
@@ -472,6 +492,82 @@ export class CompanionBridge implements AskChannel {
       case "ask_cancel":
         this.asks.get(command.requestId)?.settle(null);
         break;
+    }
+  }
+
+  /**
+   * A per-command answer. A correlating id (the console's requestId) becomes a `command.result` event,
+   * which the daemon relays but never records as activity; an uncorrelated rejection becomes a notice.
+   */
+  private receipt(requestId: string | undefined, status: "accepted" | "rejected", message?: string) {
+    if (requestId && /^[a-zA-Z0-9_-]{8,80}$/.test(requestId)) this.emit("command.result", { requestId, status, message });
+    else if (status === "rejected" && message) this.emit("command.notice", { text: message });
+  }
+
+  private availableModels(ctx: ExtensionContext) {
+    try {
+      return (ctx.modelRegistry?.getAvailable?.() ?? []).slice(0, 500).map(model => ({
+        id: model.id, provider: model.provider, name: model.name
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  private async selectModel(modelId: string, requestId?: string) {
+    const ctx = this.ctx;
+    if (!ctx || typeof modelId !== 'string' || !modelId || modelId.length > 300 || typeof this.pi.setModel !== "function") {
+      this.receipt(requestId, "rejected", "Select an available model for this Pi session.");
+      return;
+    }
+    if (!ctx.isIdle() || ctx.hasPendingMessages?.()) {
+      this.receipt(requestId, "rejected", "Wait until Pi is idle and has no queued messages to change models.");
+      return;
+    }
+    try {
+      const available = ctx.modelRegistry.getAvailable();
+      const qualified = available.find(candidate => `${candidate.provider}/${candidate.id}` === modelId);
+      const matchingIds = available.filter(candidate => candidate.id === modelId);
+      let model = qualified;
+      if (!model && matchingIds.length === 1) model = matchingIds[0];
+      if (!model) {
+        let message = "That model is not available in this Pi session.";
+        if (matchingIds.length > 1) message = "That model ID is ambiguous. Select it from the picker or use provider/model.";
+        this.receipt(requestId, "rejected", message);
+        return;
+      }
+      const changed = await this.pi.setModel(model);
+      if (!changed) {
+        this.receipt(requestId, "rejected", "Pi could not select this model. Check provider authentication.");
+        return;
+      }
+      this.refreshMetadata();
+      this.receipt(requestId, "accepted", `Model changed to ${model.name}.`);
+    } catch {
+      this.receipt(requestId, "rejected", "Pi could not select this model. Check provider authentication.");
+    }
+  }
+
+  /**
+   * Thinking effort. The accepted names are Pi's `ThinkingLevel` (pi-agent-core, off..max); anything
+   * else is refused here, before Pi clamps or misreads it. The snapshot's `effort` is the answer.
+   */
+  private setThinkingLevel(level: string, requestId?: string) {
+    const ctx = this.ctx;
+    if (!ctx || typeof level !== "string" || !THINKING_LEVELS.includes(level) || typeof this.pi.setThinkingLevel !== "function") {
+      this.receipt(requestId, "rejected", "Choose one of Pi's thinking levels for this session.");
+      return;
+    }
+    if (!ctx.isIdle() || ctx.hasPendingMessages?.()) {
+      this.receipt(requestId, "rejected", "Wait until Pi is idle and has no queued messages to change the thinking level.");
+      return;
+    }
+    try {
+      this.pi.setThinkingLevel(level as Parameters<ExtensionAPI["setThinkingLevel"]>[0]);
+      this.refreshMetadata();
+      this.receipt(requestId, "accepted", `Thinking level set to ${level}.`);
+    } catch {
+      this.receipt(requestId, "rejected", "Pi could not set the thinking level.");
     }
   }
 

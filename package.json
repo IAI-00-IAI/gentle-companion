@@ -1,6 +1,6 @@
 {
   "name": "gentle-companion",
-  "version": "0.9.4",
+  "version": "0.9.5",
   "description": "Local-first remote control for Gentle Shell sessions: live activity feed, steering, git diff, file drop and phone pairing from a single Rust daemon.",
   "keywords": [
     "pi-package",
@@ -14,7 +14,10 @@
     "gentle-pi",
     "session-dashboard",
     "developer-tools",
-    "mobile"
+    "mobile",
+    "gentle-shell-package",
+    "gentle-hub-project",
+    "gentle-shell-extension"
   ],
   "homepage": "https://github.com/IAI-00-IAI/gentle-companion#readme",
   "repository": {

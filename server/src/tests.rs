@@ -435,6 +435,17 @@ async fn add_session(state: &AppState, id: &str, remote: bool) {
     );
 }
 
+/// A session whose Pi bridge is alive: `command_tx` present and idle. The roster only calls a
+/// session writable when it could actually take a prompt now, so any test asserting `write` needs
+/// this, not `add_session` (which models a session with no channel).
+async fn add_live_session(state: &AppState, id: &str, remote: bool) {
+    let (tx, _rx) = mpsc::unbounded_channel();
+    state.sessions.write().await.insert(
+        id.to_string(),
+        Session { snapshot: json!({ "id": id, "remoteEnabled": remote, "status": "idle" }), command_tx: Some(tx) },
+    );
+}
+
 fn is_companion_port(port: u16) -> bool {
     [local_addr(), remote_addr()]
         .into_iter()
@@ -840,8 +851,8 @@ async fn bridge_reconnect_keeps_the_session_and_its_files() {
     assert_eq!(status, StatusCode::OK);
 
     pi.close(None).await.unwrap();
-    let stopped = next_matching(&mut browser, |v| v["type"] == "session.update" && v["patch"]["status"] == "stopped").await;
-    assert_eq!(stopped["sessionId"], "s1");
+    let reconnecting = next_matching(&mut browser, |v| v["type"] == "session.update" && v["patch"]["status"] == "reconnecting").await;
+    assert_eq!(reconnecting["sessionId"], "s1");
 
     let mut pi = ws_connect(addr, "/ws/bridge/s1", None, None).await.unwrap();
     send_json(&mut pi, json!({ "type": "register", "session": { "id": "s1", "remoteEnabled": false, "status": "idle" } })).await;
@@ -5769,13 +5780,11 @@ async fn the_sessions_route_answers_with_the_level_that_applies_to_each_session(
     let host = test_state();
     let guest = test_state();
 
-    // Two shared sessions and one that is not shared at all.
-    for (name, shared) in [("alpha", true), ("beta", true), ("secret", false)] {
-        host.sessions.write().await.insert(
-            name.to_string(),
-            crate::Session { snapshot: serde_json::json!({ "id": name, "remoteEnabled": shared }), command_tx: None },
-        );
+    // Two shared sessions with a live bridge and one that is not shared at all.
+    for (name, shared) in [("alpha", true), ("beta", true)] {
+        add_live_session(&host, name, shared).await;
     }
+    add_session(&host, "secret", false).await;
 
     // The guest holds `write` on this daemon, narrowed to `read` on `beta`.
     let fingerprint = register_peer_at_level(&host, &guest, "write", Some("http://127.0.0.1:1"));
@@ -6258,13 +6267,16 @@ async fn a_grant_by_display_name_grants_nothing() {
     let id = "01a25363-ebf5-7028-9a6a-0b3842682f58";
     let label = "BONSAI: Fotografia e Imagen.2";
 
-    state.sessions.write().await.insert(
-        id.to_string(),
-        crate::Session {
-            snapshot: serde_json::json!({ "id": id, "name": label, "remoteEnabled": true }),
-            command_tx: None,
-        },
-    );
+    {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        state.sessions.write().await.insert(
+            id.to_string(),
+            crate::Session {
+                snapshot: serde_json::json!({ "id": id, "name": label, "remoteEnabled": true, "status": "idle" }),
+                command_tx: Some(tx),
+            },
+        );
+    }
 
     let fingerprint = register_peer_at_level(&state, &peer, "write", Some("http://127.0.0.1:1"));
     let meta_path = state.data_dir.join("peers").join(&fingerprint).join("meta.json");
@@ -6995,8 +7007,9 @@ async fn the_console_aggregate_carries_the_peers_open_questions() {
 ///
 /// **A test that puts the field in a struct and reads it from the same struct proves nothing** -- it is
 /// the phone calling itself, which is how `pendingAsks` passed while the console could not see it.
-/// This one sends through the console's door and asserts the field arrives at the *far* end, in the
-/// command the peer hands its own agent.
+/// This one sends through the console's door and asserts the id arrives at the *far* end, in the
+/// prefix the peer's agent reads: the command's text is the only carrier, because Pi's input event
+/// carries text only and a structured sibling would be a field nobody reads.
 ///
 /// And an invalid target is **refused, not dropped**: dropping it would answer nobody while looking
 /// like an answer, which is the silent loss the shared body exists to prevent.
@@ -7049,9 +7062,14 @@ async fn a_reply_target_crosses_the_hop_and_an_invalid_one_is_refused() {
     // **The assertion this test exists for.** Without it the test passes with the client not sending
     // `replyTo` at all — which is exactly the mutation it was written to fail on.
     let command = rx.try_recv().expect("the command reached the peer's session");
-    assert_eq!(
-        command["command"]["replyTo"], "ask-42",
-        "the reply target must cross both processes: {command}"
+    let command_text = command["command"]["text"].as_str().unwrap_or_default();
+    assert!(
+        command_text.contains("ask=ask-42"),
+        "the reply target must cross both processes in the prefix the agent reads: {command}"
+    );
+    assert!(
+        command["command"].get("replyTo").is_none(),
+        "and not in a structured field nobody reads: {command}"
     );
 
     // An invalid target is refused at this door, before any call.
@@ -8146,8 +8164,12 @@ async fn a_federated_prompt_that_answers_an_ask_carries_the_id_in_its_prefix() {
         "a reader capturing session= up to the bracket gets the name alone: {text}"
     );
 
-    // The structured half is unchanged: the text is derived from it, not the other way round.
-    assert_eq!(delivered["command"]["replyTo"], "ask-42");
+    // The prefix is the only carrier: no structured sibling rides on the command, because the
+    // agent's input event carries text only and nothing on the far side reads one.
+    assert!(
+        delivered["command"].get("replyTo").is_none(),
+        "the prefix carries the id, not a field nobody reads: {delivered}"
+    );
 }
 
 /// **A prompt that answers nothing is byte-for-byte what it was before this field existed.**
@@ -9028,4 +9050,250 @@ async fn an_unflushed_entry_is_not_replaced_away_by_a_re_read_window() {
     );
     drop(store);
     let _ = std::fs::remove_dir_all(&home);
+}
+
+#[tokio::test]
+async fn temporary_file_delete_preserves_metadata_after_disk_failure_for_exact_retry() {
+    let state = test_state();
+    add_session(&state, "s1", false).await;
+    let local = local_router(state.clone());
+    let (status, _) = call(&local, upload("/api/sessions/s1/files", Some(CONSOLE_ORIGIN), None, "retry.txt", "text/plain", b"fixture")).await;
+    assert_eq!(status, StatusCode::OK);
+    let file = session_files(&state, "s1").await.pop().expect("registered upload");
+    fs::remove_file(&file.path).await.unwrap();
+    fs::create_dir(&file.path).await.unwrap(); // remove_file must reject a directory, even as root
+    assert_eq!(delete_temp_file(&state, "s1", &file.id).await.unwrap_err().0, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(session_files(&state, "s1").await[0].id, file.id);
+    fs::remove_dir(&file.path).await.unwrap();
+    fs::write(&file.path, b"fixture").await.unwrap();
+    delete_temp_file(&state, "s1", &file.id).await.unwrap();
+    assert!(session_files(&state, "s1").await.is_empty());
+    assert!(!PathBuf::from(&file.path).exists());
+}
+
+#[tokio::test]
+async fn a_bridge_socket_registers_once_and_a_foreign_session_id_is_refused() {
+    let state = test_state();
+    let addr = serve(local_router(state.clone())).await;
+    let mut browser = ws_connect(addr, "/ws/browser", Some(CONSOLE_ORIGIN), None).await.unwrap();
+    let mut pi = bridge(addr, "s1", false).await;
+    next_matching(&mut browser, |v| v["type"] == "session.register").await;
+
+    // A second register on the same socket neither replaces the session nor is announced.
+    send_json(&mut pi, json!({ "type": "register", "session": { "id": "s1", "remoteEnabled": true, "status": "stopped" } })).await;
+    assert_no_frame(&mut browser, 100, |v| v["type"] == "session.register").await;
+    assert_eq!(state.sessions.read().await["s1"].snapshot["remoteEnabled"], false);
+
+    // A register whose session id is not the socket's own is refused and the socket ends.
+    let mut foreign = ws_connect(addr, "/ws/bridge/s2", None, None).await.unwrap();
+    send_json(&mut foreign, json!({ "type": "register", "session": { "id": "someone-else", "remoteEnabled": true, "status": "idle" } })).await;
+    let closed = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match foreign.next().await {
+                None | Some(Ok(WsMessage::Close(_))) | Some(Err(_)) => break true,
+                Some(Ok(_)) => continue,
+            }
+        }
+    }).await.unwrap_or(false);
+    assert!(closed, "a foreign session id must end the bridge socket");
+    assert!(!state.sessions.read().await.contains_key("s2"));
+}
+
+#[tokio::test]
+async fn bridge_command_results_are_relayed_but_never_recorded_as_activity() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let addr = serve(local.clone()).await;
+    let mut browser = ws_connect(addr, "/ws/browser", Some(CONSOLE_ORIGIN), None).await.unwrap();
+    let mut pi = bridge(addr, "s1", true).await;
+
+    send_json(&mut pi, json!({ "type": "event", "event": "command.result", "payload": { "requestId": "r1", "status": "ok" } })).await;
+    let relayed = next_matching(&mut browser, |v| v["type"] == "bridge.event" && v["message"]["event"] == "command.result").await;
+    assert_eq!(relayed["message"]["payload"]["status"], "ok", "the result still reaches every browser");
+    send_json(&mut pi, json!({ "type": "event", "event": "quota.refresh.result", "payload": { "ok": true } })).await;
+    next_matching(&mut browser, |v| v["type"] == "bridge.event" && v["message"]["event"] == "quota.refresh.result").await;
+    send_json(&mut pi, json!({ "type": "event", "event": "tool.start", "payload": { "toolName": "bash" } })).await;
+    next_matching(&mut browser, |v| v["type"] == "bridge.event" && v["message"]["event"] == "tool.start").await;
+
+    let (status, body) = call(&local, get("/api/sessions/s1/activity", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let page: Value = serde_json::from_str(&body).unwrap();
+    let events: Vec<&str> = page["messages"].as_array().unwrap().iter()
+        .filter_map(|message| message["event"].as_str()).collect();
+    assert!(events.contains(&"tool.start"), "real activity is still recorded: {events:?}");
+    assert!(!events.contains(&"command.result"), "command results are display-only: {events:?}");
+    assert!(!events.contains(&"quota.refresh.result"), "quota results are display-only: {events:?}");
+}
+
+#[tokio::test]
+async fn command_receipt_is_correlated_private_and_only_reports_a_queue_handoff() {
+    let state = test_state();
+    let address = serve(local_router(state.clone())).await;
+    let mut browser = ws_connect(address, "/ws/browser", Some(CONSOLE_ORIGIN), None).await.unwrap();
+    let mut another_tab = ws_connect(address, "/ws/browser", Some(CONSOLE_ORIGIN), None).await.unwrap();
+    let mut pi = bridge(address, "s1", false).await;
+
+    send_json(&mut browser, json!({"sessionId":"s1","requestId":"submit-1","command":{"type":"compact"}})).await;
+    let command = next_matching(&mut pi, |v| v["type"] == "command").await;
+    assert_eq!(command, json!({"type":"command","requestId":"submit-1","command":{"type":"compact"}}));
+    let receipt = next_matching(&mut browser, |v| v["type"] == "command.receipt").await;
+    assert_eq!(receipt, json!({"type":"command.receipt","sessionId":"s1","requestId":"submit-1","status":"queued"}));
+
+    state.sessions.write().await.get_mut("s1").unwrap().snapshot["readOnly"] = json!(true);
+    send_json(&mut browser, json!({"sessionId":"s1","requestId":"submit-2","command":{"type":"prompt","text":"sensitive draft"}})).await;
+    let receipt = next_matching(&mut browser, |v| v["type"] == "command.receipt").await;
+    assert_eq!(receipt["status"], "rejected");
+    assert_eq!(receipt["requestId"], "submit-2");
+    assert!(!receipt.to_string().contains("sensitive draft"));
+    assert_no_frame(&mut pi, 100, |v| v["type"] == "command" && v["requestId"] == "submit-2").await;
+
+    send_json(&mut browser, json!({"sessionId":"missing","requestId":"submit-3","command":{"type":"quota_refresh"}})).await;
+    let receipt = next_matching(&mut browser, |v| v["type"] == "command.receipt").await;
+    assert_eq!(receipt["status"], "rejected");
+    assert_eq!(receipt["sessionId"], "missing");
+    assert_no_frame(&mut another_tab, 100, |v| v["type"] == "command.receipt").await;
+}
+
+#[tokio::test]
+async fn command_receipt_does_not_expose_an_unshared_session_to_a_paired_device() {
+    let state = test_state();
+    let (_, token) = pair(&state).await;
+    let local = serve(local_router(state.clone())).await;
+    let remote = serve(remote_router(state.clone())).await;
+    let protocols = format!("pi-companion, token.{token}");
+    let mut phone = ws_connect(remote, "/ws/browser", Some(DEVICE_ORIGIN), Some(&protocols)).await.unwrap();
+    let mut pi = bridge(local, "private", false).await;
+    let mut messages = Vec::new();
+    for session in ["private", "missing"] {
+        send_json(&mut phone, json!({"sessionId":session,"requestId":"try-prompt","command":{"type":"prompt","text":"private draft"}})).await;
+        let receipt = next_matching(&mut phone, |v| v["type"] == "command.receipt").await;
+        assert_eq!(receipt["status"], "rejected");
+        assert_eq!(receipt["sessionId"], session);
+        assert!(!receipt.to_string().contains("private draft"));
+        messages.push(receipt["message"].clone());
+    }
+    assert_eq!(messages[0], messages[1]);
+    assert_no_frame(&mut pi, 100, |v| v["type"] == "command").await;
+}
+
+#[tokio::test]
+async fn only_the_current_disconnected_epoch_can_expire_the_grace() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let address = serve(local.clone()).await;
+    let mut browser = ws_connect(address, "/ws/browser", Some(CONSOLE_ORIGIN), None).await.unwrap();
+    let mut first = bridge(address, "s1", false).await;
+    first.close(None).await.unwrap();
+    next_matching(&mut browser, |v| v["patch"]["status"] == "reconnecting").await;
+    let first_epoch = state.reconnect_epochs.lock().await["s1"].clone();
+    let mut second = bridge(address, "s1", false).await;
+    let (status, _) = call(&local, upload("/api/sessions/s1/files", Some(CONSOLE_ORIGIN), None, "latest.txt", "text/plain", b"second epoch")).await;
+    assert_eq!(status, StatusCode::OK);
+    second.close(None).await.unwrap();
+    next_matching(&mut browser, |v| v["patch"]["status"] == "reconnecting").await;
+    let second_epoch = state.reconnect_epochs.lock().await["s1"].clone();
+
+    finish_bridge_disconnect(&state, "s1", &first_epoch).await;
+    assert_eq!(state.sessions.read().await["s1"].snapshot["status"], "reconnecting");
+    let files = session_files(&state, "s1").await;
+    assert_eq!(files.len(), 1);
+    assert_eq!(fs::read(&files[0].path).await.unwrap(), b"second epoch");
+
+    finish_bridge_disconnect(&state, "s1", &second_epoch).await;
+    let stopped = next_matching(&mut browser, |v| v["patch"]["status"] == "stopped").await;
+    assert_eq!(stopped["sessionId"], "s1");
+    assert!(stopped["patch"]["disconnectedAt"].as_u64().is_some());
+    assert!(session_files(&state, "s1").await.is_empty());
+    assert!(!state.temp_root.join("s1").exists());
+    assert_eq!(delete_session(&state, "s1", false).await.unwrap(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn the_roster_offers_write_only_where_a_prompt_would_be_accepted() {
+    let host = test_state();
+    let guest = test_state();
+    add_live_session(&host, "live", true).await;
+    // A stopped session keeps its entry (and remoteEnabled) with no channel: the prompt route
+    // refuses it, and the roster used to advertise it writable anyway.
+    host.sessions.write().await.insert(
+        "halted".to_string(),
+        crate::Session {
+            snapshot: json!({ "id": "halted", "remoteEnabled": true, "status": "stopped" }),
+            command_tx: None,
+        },
+    );
+    {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        host.sessions.write().await.insert(
+            "automated".to_string(),
+            crate::Session {
+                snapshot: json!({ "id": "automated", "remoteEnabled": true, "status": "idle", "readOnly": true }),
+                command_tx: Some(tx),
+            },
+        );
+    }
+    register_peer_at_level(&host, &guest, "write", Some("http://127.0.0.1:1"));
+
+    let router = federation_router(host.clone());
+    let (status, body) = call(&router, signed_get(&guest, "/federation/sessions")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+    let levels: Vec<(String, String)> = answer["sessions"].as_array().expect("sessions").iter()
+        .map(|row| (row["id"].as_str().unwrap_or_default().to_string(), row["level"].as_str().unwrap_or_default().to_string()))
+        .collect();
+    assert_eq!(levels, vec![
+        ("automated".to_string(), "read".to_string()),
+        ("halted".to_string(), "read".to_string()),
+        ("live".to_string(), "write".to_string()),
+    ], "write only where a prompt would be accepted: {body}");
+
+    // And the prompt still refuses exactly the two the roster no longer calls writable.
+    let prompt = json!({ "text": "hello from the peer" }).to_string();
+    for name in ["automated", "halted"] {
+        let (status, reply) = call(&router, signed_post(&guest, &format!("/federation/sessions/{name}/prompt"), &prompt)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{name} must still be refused: {reply}");
+    }
+}
+
+#[tokio::test]
+async fn a_federated_prompt_over_32_kib_is_refused_naming_the_field() {
+    let host = test_state();
+    let guest = test_state();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    host.sessions.write().await.insert(
+        "open".to_string(),
+        crate::Session {
+            snapshot: json!({ "id": "open", "remoteEnabled": true, "status": "idle" }),
+            command_tx: Some(tx),
+        },
+    );
+    register_peer_at_level(&host, &guest, "write", Some("http://127.0.0.1:1"));
+    let router = federation_router(host.clone());
+
+    let exact = "x".repeat(32 * 1024);
+    let (status, reply) = call(&router, signed_post(&guest, "/federation/sessions/open/prompt", &json!({ "text": exact }).to_string())).await;
+    assert_eq!(status, StatusCode::OK, "the limit itself is accepted: {reply}");
+    assert!(rx.recv().await.is_some(), "the accepted prompt reaches the bridge");
+
+    let over = "x".repeat(32 * 1024 + 1);
+    let (status, reply) = call(&router, signed_post(&guest, "/federation/sessions/open/prompt", &json!({ "text": over }).to_string())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+    assert!(reply.contains("text"), "the refusal names the field: {reply}");
+    assert!(rx.try_recv().is_err(), "and the refused prompt never reaches the bridge");
+}
+
+#[tokio::test]
+async fn a_bridge_patch_carries_the_federated_ask_list_into_the_snapshot() {
+    let state = test_state();
+    let addr = serve(local_router(state.clone())).await;
+    let mut browser = ws_connect(addr, "/ws/browser", Some(CONSOLE_ORIGIN), None).await.unwrap();
+    let mut pi = bridge(addr, "s1", false).await;
+    // federatedAsks and its stale flag ride the generic session.update patch, without a field of
+    // their own in the wire protocol: this test makes that deliberate instead of accidental.
+    send_json(&mut pi, json!({ "type": "session.update", "session": { "federatedAsks": [], "federatedAsksStale": true } })).await;
+    let updated = next_matching(&mut browser, |v| v["type"] == "session.update" && v["patch"]["federatedAsksStale"] == true).await;
+    assert_eq!(updated["patch"]["federatedAsks"], json!([]));
+    let snapshot = state.sessions.read().await["s1"].snapshot.clone();
+    assert_eq!(snapshot["federatedAsks"], json!([]));
+    assert_eq!(snapshot["federatedAsksStale"], true);
 }
