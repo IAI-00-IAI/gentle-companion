@@ -711,6 +711,7 @@ test('the permission mode is read from gentle-shell and changed with a receipt',
   const sets: string[] = [];
   const adapter = {
     read: async () => (mode === 'yolo' ? 'ON' : 'OFF'),
+    toggle: async () => {},
     readSnapshot: async () => ({ yolo: mode === 'yolo' ? 'ON' : 'OFF', mode, defaultMode: 'normal' }),
     readMode: async () => mode,
     setMode: async (next: string) => { sets.push(next); mode = next; return true; },
