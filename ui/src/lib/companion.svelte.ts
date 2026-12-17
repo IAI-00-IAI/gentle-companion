@@ -2,6 +2,7 @@ import { MAX_ENTRIES, reduceBridgeMessage, replayActivity, type ActivityEntry } 
 import { mergeActivityById } from './activity-merge.ts';
 import { sortSessions } from './format.ts';
 import { retainUsageSnapshots, type UsageSnapshot } from './usage.ts';
+import { commandReceipt, type CommandReceipt } from './model-controls.ts';
 import { toasts } from './toast.svelte.ts';
 import { LiveConnection, type Connection, type LiveSocket } from './connection.ts';
 export type { Connection } from './connection.ts';
@@ -59,6 +60,16 @@ class Companion {
   activity = $state.raw<Record<string, ActivityEntry[]>>({});
   files = $state.raw<Record<string, TempFile[]>>({});
   diffs = $state.raw<Record<string, Diff>>({});
+  /**
+   * Answers to correlating commands (`command.result`), keyed by the `requestId` this console minted.
+   *
+   * Display only. The daemon relays them to every open companion and never records them as activity
+   * (`server/src/main.rs:6463`), because a receipt is a conversation between one console and one
+   * bridge — the value that actually took effect arrives in the session snapshot.
+   */
+  receipts = $state.raw<Record<string, CommandReceipt>>({});
+  /** Ids this console minted and is still waiting on, so a neighbour tab's answers are not stored here. */
+  private pendingReceipts = new Set<string>();
   private diffRequests = new Map<string, string>();
 
   private live = new LiveConnection({
@@ -713,6 +724,17 @@ class Companion {
 
   private handleBridge(sessionId: string, inner: any) {
     if (!sessionId || !inner) return;
+    // Before the activity reducer: a receipt is an answer to one console's command, not something
+    // that happened in the session, and it must not become a feed entry.
+    const correlated = commandReceipt(inner);
+    if (correlated) {
+      // The daemon relays every browser's results to every browser; an answer to another console's
+      // command is not state this tab may hold, and keeping it would grow this map forever.
+      if (this.pendingReceipts.delete(correlated.requestId)) {
+        this.receipts = { ...this.receipts, [correlated.requestId]: correlated.receipt };
+      }
+      return;
+    }
     if (inner.type === 'git.diff') {
       const expected = this.diffRequests.get(sessionId);
       if (expected && inner.requestId && inner.requestId !== expected) return;
@@ -761,11 +783,25 @@ class Companion {
     return this.live.send(JSON.stringify(payload));
   }
 
-  send(sessionId: string, command: Record<string, unknown>) {
+  send(sessionId: string, command: Record<string, unknown>, requestId?: string) {
     const session = this.session(sessionId);
     if ((session?.readOnly || session?.automationId) && command.type !== 'ask_answer' && command.type !== 'ask_cancel') return false;
     if (this.connection !== 'online') return false;
-    return this.live.send(JSON.stringify({ sessionId, command }));
+    // `requestId` travels beside `sessionId`, never inside `command`: the daemon reads it from the
+    // envelope and hands it to the bridge (`server/src/main.rs:6332`), which is what turns the answer
+    // into `command.result`. Nested inside `command` nobody reads it, and a refusal arrives as an
+    // uncorrelated notice instead of an answer to this console.
+    const envelope = requestId ? { sessionId, requestId, command } : { sessionId, command };
+    if (!this.live.send(JSON.stringify(envelope))) return false;
+    if (requestId) this.pendingReceipts.add(requestId);
+    return true;
+  }
+
+  /** Forget one receipt once its control read it, so the map cannot grow for the life of the tab. */
+  clearReceipt(requestId: string) {
+    if (!(requestId in this.receipts)) return;
+    const { [requestId]: _consumed, ...rest } = this.receipts;
+    this.receipts = rest;
   }
 
   prompt(sessionId: string, text: string, steer: boolean) {

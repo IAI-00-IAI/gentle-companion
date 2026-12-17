@@ -68,7 +68,15 @@ export type Session = {
   pid: number;
   status: SessionStatus;
   mainModel?: string | null;
+  mainModelProvider?: string | null;
+  /** Models this Pi session can switch to (≤500, see src/bridge.ts `availableModels`). */
+  availableModels?: { id: string; provider: string; name: string }[];
   effort?: string | null;
+  /**
+   * The mode gentle-shell's policy reports for this session. **Absent means unknown** (a host without
+   * gentle-shell, or a non-interactive one), never `normal`.
+   */
+  permissionMode?: 'normal' | 'auto' | 'yolo' | 'super-yolo';
   telemetry?: SessionTelemetry;
   remoteEnabled: boolean;
   commands?: { name: string; description?: string; source: 'extension' | 'prompt' | 'skill' }[];

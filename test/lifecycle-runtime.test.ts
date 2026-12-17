@@ -45,6 +45,7 @@ const bridge = dataModule(transpile('../src/bridge.ts')
   // relative specifiers cannot resolve from one. A new import in `bridge.ts` that is not listed breaks
   // whichever test happened to load it first -- silently, as eleven unrelated failures.
   .replace('from "./federated-pending.js"', `from ${JSON.stringify(new URL('../src/federated-pending.ts', import.meta.url).href)}`)
+  .replace('from "./permission-mode.js"', `from ${JSON.stringify(new URL('../src/permission-mode.ts', import.meta.url).href)}`)
   .replace('from "./title.js"', `from ${JSON.stringify(new URL('../src/title.ts', import.meta.url).href)}`));
 const extension = dataModule(transpile('../src/index.ts')
   .replace('from "typebox"', `from ${JSON.stringify(import.meta.resolve('typebox'))}`)
@@ -159,7 +160,7 @@ test('daemon-owned RPC automation can ask without activating a companion bridge'
   }
 });
 
-async function sharedLifecycleSession(options: { models?: Array<{ id: string; provider: string; name: string }> } = {}) {
+async function sharedLifecycleSession(options: { models?: Array<{ id: string; provider: string; name: string }>; permissionMode?: any } = {}) {
   const socketCount = state.sockets.length;
   const probeCount = state.probes;
   (globalThis as any).__companionLifecycleTest = state;
@@ -170,6 +171,7 @@ async function sharedLifecycleSession(options: { models?: Array<{ id: string; pr
   const modelChanges: any[] = [];
   const thinkingLevelChanges: string[] = [];
   const bus: Record<string, (value: unknown) => void> = {};
+  if (options.permissionMode) bus['gentle:yolo:host-ui'] = (request: any) => request.respond(options.permissionMode);
   let idle = true;
   let aborts = 0;
   const ctx: any = {
@@ -185,7 +187,10 @@ async function sharedLifecycleSession(options: { models?: Array<{ id: string; pr
     getSessionName: () => undefined, getCommands: () => [], appendEntry() {},
     setModel: async (model: any) => { modelChanges.push(model); ctx.model = model; return true; },
     setThinkingLevel: (level: string) => { thinkingLevelChanges.push(level); ctx.thinkingLevel = level; },
-    events: { on: (channel: string, handler: (value: unknown) => void) => { bus[channel] = handler; }, emit() {} },
+    events: {
+      on: (channel: string, handler: (value: unknown) => void) => { bus[channel] = handler; },
+      emit: (channel: string, value: unknown) => { (bus[channel] as ((value: unknown) => void) | undefined)?.(value); }
+    },
     on: (name: string, handler: any) => { events[name] = handler; },
     registerCommand: (name: string, command: any) => { commands[name] = command; },
     registerTool() {},
@@ -698,5 +703,64 @@ test('an unreadable federated pending report marks the kept list stale instead o
     // An empty but readable report is a fact: nothing waiting, and not stale.
     app.bus['gentle-intercom:pending']({ asks: [] });
     assert.deepEqual(app.socket.frames.at(-1).session, { federatedAsks: [], federatedAsksStale: false });
+  } finally { app.close(); }
+});
+
+test('the permission mode is read from gentle-shell and changed with a receipt', async () => {
+  let mode = 'normal';
+  const sets: string[] = [];
+  const adapter = {
+    read: async () => (mode === 'yolo' ? 'ON' : 'OFF'),
+    toggle: async () => {},
+    readSnapshot: async () => ({ yolo: mode === 'yolo' ? 'ON' : 'OFF', mode, defaultMode: 'normal' }),
+    readMode: async () => mode,
+    setMode: async (next: string) => { sets.push(next); mode = next; return true; },
+    observe: () => () => {},
+    dispose: () => {}
+  };
+  const app = await sharedLifecycleSession({ permissionMode: adapter });
+  try {
+    await nextTurn();
+    assert.equal(
+      app.socket.frames.findLast((frame: any) => frame.session?.permissionMode)?.session.permissionMode,
+      'normal',
+      'the snapshot carries the mode gentle-shell reported'
+    );
+
+    app.socket.emit('message', JSON.stringify({ type: 'command', requestId: 'permission-mode-1', command: { type: 'permission_mode', mode: 'yolo' } }));
+    await nextTurn();
+    assert.deepEqual(sets, ['yolo'], 'the adapter received the requested mode');
+    assert.equal(app.socket.frames.findLast((frame: any) => frame.event === 'command.result').payload.status, 'accepted');
+    assert.equal(
+      app.socket.frames.findLast((frame: any) => frame.session?.permissionMode)?.session.permissionMode,
+      'yolo'
+    );
+
+    // A name outside the enum never reaches gentle-shell.
+    app.socket.emit('message', JSON.stringify({ type: 'command', requestId: 'permission-mode-2', command: { type: 'permission_mode', mode: 'bogus' } }));
+    await nextTurn();
+    assert.deepEqual(sets, ['yolo']);
+    assert.equal(app.socket.frames.findLast((frame: any) => frame.event === 'command.result').payload.status, 'rejected');
+
+    // A busy session refuses before the adapter is asked.
+    app.setIdle(false);
+    app.socket.emit('message', JSON.stringify({ type: 'command', requestId: 'permission-mode-3', command: { type: 'permission_mode', mode: 'normal' } }));
+    await nextTurn();
+    assert.deepEqual(sets, ['yolo']);
+    app.setIdle(true);
+  } finally { app.close(); }
+});
+
+test('without a permission-mode adapter the snapshot never claims a mode', async () => {
+  const app = await sharedLifecycleSession();
+  try {
+    await nextTurn();
+    assert.equal(app.socket.frames.some((frame: any) => frame.session && 'permissionMode' in frame.session), false);
+    app.socket.emit('message', JSON.stringify({ type: 'command', requestId: 'permission-mode-9', command: { type: 'permission_mode', mode: 'yolo' } }));
+    // discovery waits 100 ms for an answer before deciding the host cannot be controlled
+    await new Promise(resolve => setTimeout(resolve, 150));
+    const receipt = app.socket.frames.findLast((frame: any) => frame.event === 'command.result');
+    assert.ok(receipt, 'a refusal still answers');
+    assert.equal(receipt.payload.status, 'rejected');
   } finally { app.close(); }
 });
