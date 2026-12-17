@@ -23,6 +23,7 @@ use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use sha2::{Digest, Sha256};
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -69,10 +70,13 @@ impl Identity {
             let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
                 .map_err(|_| "cannot generate an ed25519 key pair".to_string())?;
 
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            // Mode `0600` at creation on unix. Windows has no mode bits in `std`: the file
+            // inherits the data directory's ACL, which is the only protection there.
+            #[cfg(unix)]
+            options.mode(0o600);
+            let mut file = options
                 .open(&private_path)
                 .map_err(|error| format!("cannot create {}: {error}", private_path.display()))?;
             std::io::Write::write_all(&mut file, pkcs8.as_ref())
@@ -93,11 +97,11 @@ impl Identity {
         let want = identity.public_hex();
         let have = fs::read_to_string(&public_path).ok().map(|text| text.trim().to_string());
         if have.as_deref() != Some(want.as_str()) {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o644)
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            options.mode(0o644);
+            let mut file = options
                 .open(&public_path)
                 .map_err(|error| format!("cannot write {}: {error}", public_path.display()))?;
             std::io::Write::write_all(&mut file, format!("{want}\n").as_bytes())
@@ -109,6 +113,7 @@ impl Identity {
         // its registry - but it announces who this machine is, so it must not be writable
         // by anyone else: a group-writable advertisement can be replaced with someone
         // else's key. `0644` is readable by all callers and writable only by the owner.
+        #[cfg(unix)]
         fs::set_permissions(&public_path, std::fs::Permissions::from_mode(0o644))
             .map_err(|error| format!("cannot set permissions on {}: {error}", public_path.display()))?;
 
@@ -173,6 +178,7 @@ mod tests {
     }
 
     /// The private file is created unreadable to anyone else, from the moment it exists.
+    #[cfg(unix)]
     #[test]
     fn the_private_key_is_created_with_mode_0600() {
         use std::os::unix::fs::PermissionsExt;
@@ -189,6 +195,7 @@ mod tests {
     /// machine is, and a group-writable advertisement can be replaced by someone else's
     /// key. The test runs under the process umask, which is how the defect was found:
     /// with umask 0002 a plain `fs::write` produced `-rw-rw-r--`.
+    #[cfg(unix)]
     #[test]
     fn the_public_key_is_not_writable_by_anyone_but_its_owner() {
         use std::os::unix::fs::PermissionsExt;
@@ -204,6 +211,7 @@ mod tests {
 
     /// A public file left group-writable by an earlier version is tightened on the next
     /// load, not left as it was found.
+    #[cfg(unix)]
     #[test]
     fn an_existing_loose_public_file_is_tightened_on_load() {
         use std::os::unix::fs::PermissionsExt;
