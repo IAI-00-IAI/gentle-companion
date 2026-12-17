@@ -165,3 +165,32 @@ test('the three screens render those keys, so the catalog cannot lose them unnot
     assert.match(source, /t\('federation\.code\.hint'\)/, 'and the hint');
   }
 });
+
+// --- an authorization-code 401 must not unpair the device -----------------------------------
+//
+// CODY measured it: the daemon answers 401 BOTH when the device credential is refused (before the
+// handler: `Invalid device token.` / `Missing device credential.` / `Invalid authorization header.`)
+// and when a handler refuses for its own reason — a missing or spent authorization code is a 401
+// too. `companion.request` used to call `forget()` on any 401, so the first typo emptied the
+// token and marked the device revoked. Only the credential sentences may cost the pairing.
+
+test('an authorization-code 401 does not unpair the device; a credential 401 does', async () => {
+  const { ApiError, isCredentialRefusal } = await import('../src/lib/workspace-connection.ts');
+  const companion = readFileSync(new URL('../src/lib/companion.svelte.ts', import.meta.url), 'utf8');
+
+  // The two 401s of the authorization code: the handler refused after the token was accepted.
+  assert.equal(isCredentialRefusal(new ApiError(401, 'A federation authorization code is required for this operation. Create one on the computer and type it here.')), false);
+  assert.equal(isCredentialRefusal(new ApiError(401, 'That authorization code is not valid for this operation (invite), or has already been used. Create one on the computer.')), false);
+
+  // The three credential sentences the daemon sends before the handler runs.
+  assert.equal(isCredentialRefusal(new ApiError(401, 'Invalid device token.')), true);
+  assert.equal(isCredentialRefusal(new ApiError(401, 'Missing device credential.')), true);
+  assert.equal(isCredentialRefusal(new ApiError(401, 'Invalid authorization header.')), true);
+
+  // Not another status with the same text, and not a non-ApiError.
+  assert.equal(isCredentialRefusal(new ApiError(403, 'Invalid device token.')), false);
+  assert.equal(isCredentialRefusal(new Error('Invalid device token.')), false);
+
+  assert.match(companion, /if \(isCredentialRefusal\(error\) && this\.remote && this\.token === token && path !== '\/api\/pairing\/claim'\) this\.forget\(\);/);
+  assert.doesNotMatch(companion, /error\.status === 401 && this\.remote && this\.token === token/);
+});

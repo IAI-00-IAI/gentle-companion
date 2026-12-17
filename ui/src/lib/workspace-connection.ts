@@ -22,6 +22,27 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * The 401s that mean the device credential itself was refused, not a handler refusing an action.
+ *
+ * The daemon answers 401 in two situations that look identical in the status line: `authorize_device`
+ * and `bearer_token` refuse the token before the handler runs (these three sentences), and a
+ * handler may refuse for its own reason afterwards -- an authorization code typed wrong is a 401
+ * too. Only the first kind means the pairing is dead; treating the second as one unpairs the
+ * device on the first typo. The daemon sends these as plain text; `ApiError.message` is the body
+ * flattened, so the comparison is exact after the same normalisation.
+ */
+const CREDENTIAL_REFUSAL_TEXTS = [
+  'Invalid device token.',
+  'Missing device credential.',
+  'Invalid authorization header.',
+];
+
+export function isCredentialRefusal(error: unknown): boolean {
+  if (!(error instanceof ApiError) || error.status !== 401) return false;
+  return CREDENTIAL_REFUSAL_TEXTS.includes(String(error.message).replace(/\s+/g, ' ').trim());
+}
+
 export class WorkspaceConnectionError extends Error {
   /**
    * True when the failure was a transport error (fetch threw) rather than an HTTP status
