@@ -12,35 +12,34 @@ Gentle Companion no es deliberadamente otro runtime de agente. Gentle Shell es d
 
 La interfaz es una aplicación SvelteKit estática. No hay runtime de Node en producción ni shell de Tauri. Rust incorpora el frontend generado en el binario del daemon.
 
-![Visión general de Gentle Companion, tema oscuro](docs/dashboard.webp)
+![Visión general de Gentle Companion, tema oscuro](docs/dashboard.png)
 
 <p>
   <img src="docs/session-light.webp" alt="Detalle de sesión, tema claro" width="68%" />
   <img src="docs/mobile.webp" alt="Detalle de sesión en un teléfono" width="28%" />
 </p>
 
-Las capturas de pantalla usan sesiones de demostración, no datos de conversación privados, y se regeneran con `node tools/screenshots.mjs` (ver [Ejecución local desde el código fuente](#running-locally-from-source)). Ver el [menú de sesión](docs/session-menu.webp), las [filas de sesiones de escritorio](docs/session-list-desktop.webp) y la [lista de sesiones móviles](docs/session-list.webp), además de las [vistas previas de adjuntos](docs/attachments.webp), los [cambios agrupados por archivo](docs/changes.webp) y la [recuperación de conexión](docs/connection-error.webp). Explora la nueva [lista de automatizaciones](docs/automations.webp), el [resumen](docs/automation-detail.webp), el [historial de ejecución](docs/automation-history.webp), el [editor de trabajos](docs/automation-editor.webp) y los [resultados enriquecidos](docs/automation-result.webp).
+Las capturas de pantalla usan sesiones de demostración, no datos de conversación privados, y se regeneran con `node tools/screenshots.mjs` (ver [Ejecución local desde el código fuente](#ejecución-local-desde-el-código-fuente)). Ver el [menú de sesión](docs/session-menu.webp), las [filas de sesiones de escritorio](docs/session-list-desktop.webp) y la [lista de sesiones móviles](docs/session-list.webp), además de las [vistas previas de adjuntos](docs/attachments.webp), los [cambios agrupados por archivo](docs/changes.webp) y la [recuperación de conexión](docs/connection-error.webp). Explora la nueva [lista de automatizaciones](docs/automations.webp), el [resumen](docs/automation-detail.webp), el [historial de ejecución](docs/automation-history.webp), el [editor de trabajos](docs/automation-editor.webp) y los [resultados enriquecidos](docs/automation-result.webp).
 
 ## Instalación
 
 **Requisitos:** Node **22.19+** — el mismo mínimo que declara Gentle Shell 1.4.0 — y Rust estable sólo si
 compilas desde el código; el paquete npm trae el binario del daemon, así que instalar no necesita toolchain.
 
-**Dos paquetes, dos versiones, y ninguna es «la más nueva».** Companion va por la **0.9.0**. El canal entre
-agentes es **Gentle Intercom, 0.20.0**, distribuido desde [su propio
-repositorio](https://github.com/IAI-00-IAI/gentle-intercom) — **no desde npm**, y su README lleva la línea de
-instalación. Son releases separadas con vidas separadas: actualizar Companion no mueve el intercom, y el
-intercom no exige una versión concreta de Companion más allá de lo que declare su propio README.
+**Dos paquetes, dos versiones, y ninguna es «la más nueva».** Companion va por la **0.9.13**. El canal entre
+agentes es **Gentle Intercom, 0.20.6**, en npm como `gentle-intercom` y en [su propio
+repositorio](https://github.com/IAI-00-IAI/gentle-intercom); su README lleva la línea de instalación y el
+requisito para que las respuestas se correlacionen: **ambos extremos necesitan 0.20.3 o superior**. Son
+releases separadas con vidas separadas: actualizar Companion no mueve el intercom, y el intercom no exige
+una versión concreta de Companion más allá de lo que declare su propio README.
 
 **Licencia:** [AGPL-3.0](LICENSE). Si sirves un Companion modificado por red, la AGPL te pide ofrecer ese
 código modificado a quien lo usa. Ejecutarlo sin modificar, para ti o para tu equipo, no te pide nada.
 
     gentle-shell install npm:gentle-companion
 
-**Ese nombre todavía no está en el registro de npm.** La release existe y está etiquetada, pero publicarla está
-bloqueado del lado del registro, así que **mientras eso siga así, la línea `npm:` de arriba no instala nada** —
-y empezará a funcionar el día que el paquete se publique, sin cambiar la instrucción. **Mientras tanto, la
-línea de abajo instala el mismo 0.9.0 desde el repositorio**, que es donde está la etiqueta:
+**Los dos paquetes están en el registro de npm.** `npm:gentle-companion` resuelve a la **0.9.13**, y la
+línea de abajo instala esa misma 0.9.13 desde el repositorio, que es donde está la etiqueta:
 
     gentle-shell install git:github.com/IAI-00-IAI/gentle-companion
 
@@ -600,7 +599,7 @@ Clona el repositorio y luego:
 
 `npm run serve` construye la interfaz Svelte integrada y inicia el daemon Rust en primer plano. Imprime:
 
-      Gentle Companion v0.3.16
+      Gentle Companion v0.9.13
 
       Console          http://127.0.0.1:43721
       Paired devices   http://127.0.0.1:43722

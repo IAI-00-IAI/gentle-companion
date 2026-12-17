@@ -12,7 +12,7 @@ Gentle Companion is deliberately not another agent runtime. Gentle Shell owns ex
 
 The UI is a static SvelteKit application. There is no Node runtime in production and no Tauri shell. Rust embeds the generated frontend into the daemon binary.
 
-![Gentle Companion overview, dark theme](docs/dashboard.webp)
+![Gentle Companion overview, dark theme](docs/dashboard.png)
 
 <p>
   <img src="docs/session-light.webp" alt="Session detail, light theme" width="68%" />
@@ -26,11 +26,12 @@ Screenshots use demo sessions, not private conversation data, and are regenerate
 **Requirements:** Node **22.19+** — the same floor Gentle Shell 1.4.0 declares — and stable Rust only when
 you build from source; the npm package ships the daemon binary, so installing needs no toolchain.
 
-**Two packages, two versions, and neither is «the newer one».** Companion is **0.9.0**. The channel between
-agents is **Gentle Intercom, 0.20.0**, distributed from [its own
-repository](https://github.com/IAI-00-IAI/gentle-intercom) — **not from npm**, and its README carries the
-install line. Separate releases, separate lifecycles: upgrading Companion does not move the intercom, and the
-intercom does not require a particular Companion version beyond what its own README declares.
+**Two packages, two versions, and neither is «the newer one».** Companion is **0.9.13**. The channel between
+agents is **Gentle Intercom, 0.20.6**, on npm as `gentle-intercom` and in [its own
+repository](https://github.com/IAI-00-IAI/gentle-intercom); its README carries the install line and the
+requirement for correlated answers: **both ends need 0.20.3 or newer**. Separate releases, separate
+lifecycles: upgrading Companion does not move the intercom, and the intercom does not require a particular
+Companion version beyond what its own README declares.
 
 **Licence:** [AGPL-3.0](LICENSE). If you serve a modified Companion over a network, the AGPL asks you to
 offer that modified source to the people using it. Running it unmodified, for yourself or your team, asks
@@ -38,10 +39,8 @@ nothing of you.
 
     gentle-shell install npm:gentle-companion
 
-**That name is not on the npm registry yet.** The release exists and is tagged, but publishing it is blocked
-on the registry side, so **until it resolves the `npm:` line above installs nothing** — and it will start
-working the day the package is published, without a new instruction. **Meanwhile the line below installs the
-same 0.9.0 from the repository**, which is where the tag lives:
+**Both packages are on the npm registry.** `npm:gentle-companion` resolves to **0.9.13**, and the line below
+installs that same 0.9.13 from the repository, which is where the tag lives:
 
     gentle-shell install git:github.com/IAI-00-IAI/gentle-companion
 
@@ -600,7 +599,7 @@ Clone the repository, then:
 
 `npm run serve` builds the embedded Svelte UI and starts the Rust daemon in the foreground. It prints:
 
-      Gentle Companion v0.3.16
+      Gentle Companion v0.9.13
 
       Console          http://127.0.0.1:43721
       Paired devices   http://127.0.0.1:43722
