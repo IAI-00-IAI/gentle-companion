@@ -95,8 +95,10 @@ test('an absent permission mode draws nothing and is never assumed to be normal'
   // a neutral chip would claim this session runs without YOLO when nobody answered the question.
   assert.equal(permissionDisplay(undefined), null);
   assert.equal(permissionDisplay(null), null);
-  // Normal is the default look, so it needs no chip either.
-  assert.equal(permissionDisplay('normal'), null);
+  // Was: assert.equal(permissionDisplay('normal'), null). Ricardo (17 dic): with normal drawing
+  // nothing, a session reported normal had no control and no way to reach yolo from it. Reported
+  // normal now draws its own neutral chip; absent still draws nothing.
+  assert.equal(permissionDisplay('normal').icon, 'shield');
   assert.match(
     page,
     /\{#if session\.permissionMode\}/,

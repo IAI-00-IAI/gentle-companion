@@ -1300,12 +1300,11 @@ $effect(() => { $langStore; });
                   onclick={stopTurn}
                 ><Icon name="close" size={14} />{t('session.detail.stop')}</button>
               {/if}
-              <div class="composer-actions"><button type="button" class="btn btn-ghost btn-icon attach" aria-label={t(uploading ? 'session.detail.uploading.aria' : 'session.detail.attach.aria')} title={t('session.detail.attach.aria')} disabled={uploading > 0 || uploadBlocked} onclick={() => fileInput?.click()}><Icon name="attach" size={20} /></button></div>
+              <div class="composer-actions"><button type="button" class="btn btn-ghost btn-icon attach" aria-label={t(uploading ? 'session.detail.uploading.aria' : 'session.detail.attach.aria')} title={t('session.detail.attach.aria')} disabled={uploading > 0 || uploadBlocked} onclick={() => fileInput?.click()}><Icon name="attach" size={20} /></button><button class="btn btn-primary send" aria-label={t(mode === 'plan' ? 'session.detail.send.plan' : steer && session.status === 'active' ? 'session.detail.steer.button' : 'session.detail.send.message')} disabled={companion.connection !== 'online' || uploading > 0 || invalidAttachments || (mode === 'auto' && !prompt.trim() && !attachments.some((attachment) => attachment.status === 'ready'))}>
+              <Icon name="send" size={18} /><span>{t(mode === 'plan' ? !prompt.trim() && !attachments.length ? 'session.detail.plan.placeholder' : 'session.detail.send.plan' : steer && session.status === 'active' ? 'session.detail.steer.button' : 'session.detail.send.message')}</span>
+            </button></div>
             </div>
             {#if uploading || invalidAttachments}<p class="composer-notice" role="status">{uploading ? 'Wait for attachments to finish uploading before sending.' : 'Fix or remove invalid attachments before sending.'}</p>{/if}
-            <button class="btn btn-primary send" aria-label={t(mode === 'plan' ? 'session.detail.send.plan' : steer && session.status === 'active' ? 'session.detail.steer.button' : 'session.detail.send.message')} disabled={companion.connection !== 'online' || uploading > 0 || invalidAttachments || (mode === 'auto' && !prompt.trim() && !attachments.some((attachment) => attachment.status === 'ready'))}>
-              <Icon name="send" size={18} /><span>{t(mode === 'plan' ? !prompt.trim() && !attachments.length ? 'session.detail.plan.placeholder' : 'session.detail.send.plan' : steer && session.status === 'active' ? 'session.detail.steer.button' : 'session.detail.send.message')}</span>
-            </button>
           {/if}
         </form>
       {/if}
@@ -2394,7 +2393,7 @@ $effect(() => { $langStore; });
   .mode-switch button { display: flex; align-items: center; gap: calc(4px * var(--dens)); min-width: 44px; min-height: 44px; padding: 0 calc(10px * var(--dens)); font-size: 0.8rem; }
   .composer-actions { display: flex; align-items: center; gap: calc(8px * var(--dens)); margin-left: auto; }
   .attach { flex: none; width: 48px; min-width: 48px; min-height: 48px; padding: 0; border: 1px solid var(--border); border-radius: 14px; background: var(--surface-2); box-shadow: var(--clay-soft); }
-  .send { width: 100%; min-height: 48px; gap: calc(8px * var(--dens)); padding: 0 calc(16px * var(--dens)); border-radius: 14px; font-weight: 700; }
+  .send { width: auto; flex: none; min-height: 48px; gap: calc(8px * var(--dens)); padding: 0 calc(16px * var(--dens)); border-radius: 14px; font-weight: 700; }
   .selected-attachments { display: flex; gap: calc(8px * var(--dens)); min-width: 0; max-height: 144px; margin: 0; padding: calc(4px * var(--dens)) calc(2px * var(--dens)); overflow: auto; list-style: none; }
   .attachment-card { display: flex; align-items: flex-start; gap: calc(8px * var(--dens)); flex: 0 0 230px; min-width: 0; padding: calc(8px * var(--dens)); border: 1px solid var(--border); border-radius: 14px; background: var(--surface-2); box-shadow: var(--clay-soft); }
   .attachment-card.invalid { border-color: var(--danger); background: var(--danger-soft); }
