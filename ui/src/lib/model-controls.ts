@@ -69,7 +69,7 @@ export function permissionModeCommand(mode: PermissionMode) {
 
 export type CommandReceipt = { status: 'accepted' | 'rejected'; message?: string };
 
-export type PermissionDisplay = { icon: 'sparkle' | 'rocket' | 'flame'; labelKey: string; accent: boolean };
+export type PermissionDisplay = { icon: 'sparkle' | 'rocket' | 'flame' | 'shield'; labelKey: string; accent: boolean };
 
 /**
  * How a permission mode looks at a glance, or `null` when it must draw nothing.
