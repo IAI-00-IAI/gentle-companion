@@ -1,6 +1,6 @@
 {
   "name": "gentle-companion",
-  "version": "0.9.13",
+  "version": "0.9.14",
   "description": "Local-first remote control for Gentle Shell sessions: live activity feed, steering, git diff, file drop and phone pairing from a single Rust daemon.",
   "keywords": [
     "pi-package",
@@ -43,7 +43,9 @@
     "README_es-ES.md",
     "SECURITY.md",
     "LICENSE",
-    "LICENSE-MIT"
+    "LICENSE-MIT",
+    "docs/*.webp",
+    "docs/*.png"
   ],
   "engines": {
     "node": ">=22.19"

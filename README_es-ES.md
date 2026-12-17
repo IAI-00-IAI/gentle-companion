@@ -1,72 +1,45 @@
+<p>
+  <img src="docs/federation.webp" alt="Federación de Gentle Companion: dos daemons emparejados, cada uno con sus sesiones e intercambiando una compartida" width="1024">
+</p>
+
 # Gentle Companion
 
 Control remoto ligero, centrado en lo local, para sesiones de Gentle Shell.
 
 [Leer en inglés](README.md)
 
-**Nuevo en 0.9.0:** **federación entre servidores Companion.** Dos daemons se emparejan con una invitación, y cada lado decide qué puede hacer el otro — por peer y por sesión. Una sesión compartida con `write` aparece y se opera como una propia; con `read` se ve y nada más. Ver [Federación](#federación).
-
-**Nuevo en 0.8.0:** una barra lateral colapsable que se abre desde el título, una paleta plum/rose con un juego de iconos opacos, las previsualizaciones del bridge abiertas en el navegador con un clic, y un mensaje retenido mientras el agente responde — recuperable con Alt+Izquierda.
-
-**En 0.7.0:** HTTPS opcional, para que el cliente se pueda instalar como aplicación, y un host estático público donde servirlo. La superficie i18n completa y el panel de contabilidad.
-
-**En 0.6.0:** el **cliente tailcat** es ahora de primera clase — el propio daemon sirve la UI completa de Companion, un teléfono se empareja por QR (o un enlace copiable) y el cliente prefiere el camino directo por LAN, recurriendo al túnel tailcat (el cliente WASM de tailcat) cuando el daemon no es alcanzable así. El daemon también sirve su superficie de dispositivo en un espejo loopback mientras el túnel está activo, porque `tailcat serve` siempre reenvía a loopback. La página estática de [`bridge/`](bridge/README_es-ES.md) queda como arnés de pruebas manual. Ver [bridge/README_es-ES.md](bridge/README_es-ES.md).
-
-**En 0.4.3:** Companion pasó a ser un puente hacia el ordenador que ejecuta Gentle Shell. Los enlaces y el `code` en línea que escribe el agente pueden abrir **servidores localhost** (`http://localhost:3000`) en un marco aislado (sandbox) retransmitido por el daemon, y los **archivos** que menciona el agente (rutas, enlaces `file://`) pueden recuperarse, verse en vista previa o descargarse en el dispositivo. Cada apertura o recuperación pide antes; los archivos se limitan al directorio de trabajo de la sesión y a las carpetas temporales de Companion de esa sesión; los archivos que se parecen a credenciales se omiten (best-effort). Puedes desactivar todo el puente en **Configuración → Puente**. Ver [Puente de Companion](#puente-de-companion).
-
-**Nuevo en 0.3.16:** El endurecimiento de compatibilidad con Gentle Shell 1.4.0 mantiene las sesiones activas durante el inicio y los reintentos automáticos, coloca en cola de forma segura las peticiones remotas durante ejecuciones ocupadas y evita que las respuestas de automatización canceladas o truncadas se reporten como exitosas. La cobertura de pruebas de regresión ahora incluye diálogos retransmitidos superpuestos. Los controles de desarrollo usan Gentle Shell 1.4.0. Los detalles de automatización rediseñados distinguen las ejecuciones manuales de las programaciones activas/pausadas y explican el manejo de fallas. Los enlaces de agente y los informes compartidos ofrecen vistas previas con sandbox de opt-in sin un controlador del navegador del host ni un proxy de URL.
-
-**0.3.13:** Cambios se limita a las ediciones registradas en la sesión y a los archivos de subagente de Pi Jar aplicados, con controles compactos de revisión móvil. El menú de la sesión incluye trabajo de fondo con temporizadores transcurridos y una ventana emergente de Tareas con desplazamiento para Pi Jar y extensiones compatibles. Las páginas de error con estilo claymorfism ofrecen acciones seguras de recuperación y explican las descargas de páginas fallidas.
-
-**0.3.12:** Revisa Cambios un archivo a la vez con un selector de archivos y controles de anterior/siguiente; el inventario completo de archivos sigue siendo visible incluso cuando las vistas previas están limitadas. Las automatizaciones admiten la selección de zonas horarias IANA, los cambios de hora de verano y la próxima ejecución programada. Asocia dispositivos desde el terminal con `npm run --silent pair`. Configuración acumula los tokens observados semanalmente y el costo estimado a través de las sesiones retenidas, manteniendo las capturas de límites de la cuenta por separado.
-
-**0.3.11:** Cambios incluye la selección de worktree, los conteos de ramas y archivos, y vistas previas de archivos nuevos. Las capturas de uso por proveedor sobreviven a sesiones cerradas y archivadas y a reinicios del daemon, con etiquetas de cuota precisas. Las insignias de trabajo de fondo de Clay abren las listas de shell/subagente, y las fases de automatización abren diagramas de flujo con desplazamiento que muestran las rutas de falla y reintento.
-
-**0.3.10:** La salida del shell usa una sola sección plegada de salida completa sin una vista previa duplicada, con controles de expandir/plegar más grandes. Las sesiones muestran conteos compactos de los shells de fondo en ejecución reportados y los subagentes activos.
-
-**0.3.9:** Los títulos de sesión escritos por el modelo se guardan en el archivo de la sesión (clavados por un hash del prompt, no por el prompt en sí), por lo que reanudar o recargar una sesión muestra el mismo título sin volver a pedirle al modelo.
-
-**0.3.8:** El feed de la sesión es más fácil de escanear: las llamadas al shell muestran un resumen de una línea para humanos ("Revisar git status, Ejecutar pruebas +1 más") en lugar del script crudo, mientras que la salida permanece intacta. El razonamiento del agente se renderiza como Markdown con un estado animado en vivo y "Pensó durante Ns" una vez terminado. Las sesiones sin nombre reciben un título corto que resume el primer prompt, inferido por el propio modelo de la sesión mientras se comparte, con una caída local instantánea.
-
-Cuando una sesión se comparte, Companion obtiene el uso de las suscripciones de OpenAI Codex y Anthropic a través del resolutor OAuth existente de Gentle Shell, de forma independiente por proveedor, con caché de cinco minutos y retrocedimiento ante fallas. Las credenciales nunca se envían al navegador ni se guardan en el daemon. Las cuentas con clave de API y los proveedores no soportados no tienen búsqueda de suscripción integrada; las extensiones aún pueden publicar el contrato neutral de telemetría. Las fallas de límite de tasa, cuota y autenticación del proveedor se muestran en el feed de actividad con guías seguras de remediación en lugar de cargas crudas del proveedor.
-
-La búsqueda por nombre de archivo no distingue mayúsculas de minúsculas. Las nuevas subidas del navegador se marcan como **Tú**; las subidas locales del agente pueden declarar **Agente** enviando una petición POST a `/api/sessions/{session_id}/files?source=agent`. Esta consulta se honra solo en el punto de administración local; las subidas remotas siempre permanecen como subidas de usuario. Los archivos más antiguos sin origen se muestran como **Desconocido**. Las insignias de origen describen el origen de la subida, no la autoría del contenido del archivo.
-
-**Nuevo en 0.3.2:** tablas de automatizaciones y de historial de ejecución responsivas, insignias de estado con esquinas redondeadas, encabezados con iconos de clay que coinciden, y un área de trabajo de automatización de una sola columna con controles de ancho completo para móvil. **Editar automatización** hace desplazamiento hasta el editor en línea y lo enfoca. Arrastra para actualizar General, Sesiones, Automatizaciones o Configuración, con un gesto; los ajustes no guardados permanecen intactos. La guía de la política de cámara ahora explica la configuración del proxy HTTPS. Se conservan los resultados enriquecidos existentes, la edición de trabajos en etapa, los reintentos opcionales y las sesiones de automatización solo de respuestas. Ver [automatizaciones](docs/automations.md) / [es-ES](docs/automations_es-ES.md).
-
 Gentle Companion no es deliberadamente otro runtime de agente. Gentle Shell es dueño de la ejecución y del estado de la conversación. Un único daemon escrito en Rust se encarga de detectar sesiones, la asociación de dispositivos, el intercambio de archivos temporales, la difusión a navegadores (fan-out) y la interfaz web integrada.
 
 La interfaz es una aplicación SvelteKit estática. No hay runtime de Node en producción ni shell de Tauri. Rust incorpora el frontend generado en el binario del daemon.
 
-![Visión general de Gentle Companion, tema oscuro](docs/dashboard.webp)
+![Visión general de Gentle Companion, tema oscuro](docs/dashboard.png)
 
 <p>
   <img src="docs/session-light.webp" alt="Detalle de sesión, tema claro" width="68%" />
   <img src="docs/mobile.webp" alt="Detalle de sesión en un teléfono" width="28%" />
 </p>
 
-Las capturas de pantalla usan sesiones de demostración, no datos de conversación privados, y se regeneran con `node tools/screenshots.mjs` (ver [Ejecución local desde el código fuente](#running-locally-from-source)). Ver el [menú de sesión](docs/session-menu.webp), las [filas de sesiones de escritorio](docs/session-list-desktop.webp) y la [lista de sesiones móviles](docs/session-list.webp), además de las [vistas previas de adjuntos](docs/attachments.webp), los [cambios agrupados por archivo](docs/changes.webp) y la [recuperación de conexión](docs/connection-error.webp). Explora la nueva [lista de automatizaciones](docs/automations.webp), el [resumen](docs/automation-detail.webp), el [historial de ejecución](docs/automation-history.webp), el [editor de trabajos](docs/automation-editor.webp) y los [resultados enriquecidos](docs/automation-result.webp).
+Las capturas de pantalla usan sesiones de demostración, no datos de conversación privados, y se regeneran con `node tools/screenshots.mjs` (ver [Ejecución local desde el código fuente](#ejecución-local-desde-el-código-fuente)). Ver el [menú de sesión](docs/session-menu.webp), las [filas de sesiones de escritorio](docs/session-list-desktop.webp) y la [lista de sesiones móviles](docs/session-list.webp), además de las [vistas previas de adjuntos](docs/attachments.webp), los [cambios agrupados por archivo](docs/changes.webp) y la [recuperación de conexión](docs/connection-error.webp). Explora la nueva [lista de automatizaciones](docs/automations.webp), el [resumen](docs/automation-detail.webp), el [historial de ejecución](docs/automation-history.webp), el [editor de trabajos](docs/automation-editor.webp) y los [resultados enriquecidos](docs/automation-result.webp).
 
 ## Instalación
 
 **Requisitos:** Node **22.19+** — el mismo mínimo que declara Gentle Shell 1.4.0 — y Rust estable sólo si
 compilas desde el código; el paquete npm trae el binario del daemon, así que instalar no necesita toolchain.
 
-**Dos paquetes, dos versiones, y ninguna es «la más nueva».** Companion va por la **0.9.0**. El canal entre
-agentes es **Gentle Intercom, 0.20.0**, distribuido desde [su propio
-repositorio](https://github.com/IAI-00-IAI/gentle-intercom) — **no desde npm**, y su README lleva la línea de
-instalación. Son releases separadas con vidas separadas: actualizar Companion no mueve el intercom, y el
-intercom no exige una versión concreta de Companion más allá de lo que declare su propio README.
+**Dos paquetes, dos versiones, y ninguna es «la más nueva».** Companion va por la **0.9.13**. El canal entre
+agentes es **Gentle Intercom, 0.20.6**, en npm como `gentle-intercom` y en [su propio
+repositorio](https://github.com/IAI-00-IAI/gentle-intercom); su README lleva la línea de instalación y el
+requisito para que las respuestas se correlacionen: **ambos extremos necesitan 0.20.3 o superior**. Son
+releases separadas con vidas separadas: actualizar Companion no mueve el intercom, y el intercom no exige
+una versión concreta de Companion más allá de lo que declare su propio README.
 
 **Licencia:** [AGPL-3.0](LICENSE). Si sirves un Companion modificado por red, la AGPL te pide ofrecer ese
 código modificado a quien lo usa. Ejecutarlo sin modificar, para ti o para tu equipo, no te pide nada.
 
     gentle-shell install npm:gentle-companion
 
-**Ese nombre todavía no está en el registro de npm.** La release existe y está etiquetada, pero publicarla está
-bloqueado del lado del registro, así que **mientras eso siga así, la línea `npm:` de arriba no instala nada** —
-y empezará a funcionar el día que el paquete se publique, sin cambiar la instrucción. **Mientras tanto, la
-línea de abajo instala el mismo 0.9.0 desde el repositorio**, que es donde está la etiqueta:
+**Los dos paquetes están en el registro de npm.** `npm:gentle-companion` resuelve a la **0.9.13**, y la
+línea de abajo instala esa misma 0.9.13 desde el repositorio, que es donde está la etiqueta:
 
     gentle-shell install git:github.com/IAI-00-IAI/gentle-companion
 
@@ -281,8 +254,6 @@ Un teléfono se asocia una vez con el daemon. Las sesiones individuales de Gentl
 La pérdida de red y los reinicios del daemon se reconectan automáticamente con retrocedimiento acotado. Los latidos (heartbeats) detectan conexiones silenciosas, y volver al primer plano o restaurar el acceso a la red reintentan de inmediato. Las credenciales de asociación y los borradores no enviados sobreviven a los cortes; las capturas de sesión, las preguntas pendientes y las listas de subidas cargadas previamente se refrescan al reconectar. La actividad reciente se reproduce desde el registro acotado del daemon, pero las peticiones/respuestas nunca se reenvían automáticamente. Un **Desconectar** deliberado espera el reintento explícito del dispositivo; **Revocar** elimina el acceso y requiere la asociación otra vez.
 
 ## Federación
-
-![Dos daemons de Companion, cada uno con sus sesiones, emparejados e intercambiando una compartida](docs/federation.webp)
 
 Dos daemons de Companion pueden hablar entre ellos. Cada uno sigue siendo dueño de sus sesiones: la
 federación sirve para compartir algunas, no para fusionar las dos máquinas.
@@ -628,7 +599,7 @@ Clona el repositorio y luego:
 
 `npm run serve` construye la interfaz Svelte integrada y inicia el daemon Rust en primer plano. Imprime:
 
-      Gentle Companion v0.3.16
+      Gentle Companion v0.9.13
 
       Console          http://127.0.0.1:43721
       Paired devices   http://127.0.0.1:43722
@@ -714,6 +685,42 @@ El diseño sigue algunas reglas innegociables:
 2. Acota las colas de eventos del navegador por tanto el conteo de elementos como los bytes, descartando primero los deltas de baja prioridad.
 3. Agrega límites de conteo/cuota de subidas por sesión.
 4. Empaqueta binarios del daemon firmados/notarizados y la instalación del servicio para macOS/Linux/Windows.
+
+## Cambios
+
+**Nuevo en 0.9.13:** lo que ha traído la línea 0.9 desde la 0.9.0. Un turno en marcha se puede detener con Esc o desde el control junto al trío — un peer compartido con `write` también puede pararlo, y el registro dice quién lo hizo. El **trabajo en segundo plano** lee la instantánea de escritorio de Gentle Shell y conserva en pestañas lo detenido. La fila de una sesión **federada** muestra el semáforo del peer y cuándo otra máquina espera tu respuesta, el historial federado retrocede por páginas, y las respuestas llevan la sesión del emisor como dirección de vuelta. La consola remota puede teclear el **código de autorización** que pide el servidor, y solo un rechazo de credencial desempareja el dispositivo. La **densidad** es un modo compacto para toda la consola. Un socket de Pi perdido entra en una ventana de gracia para reconectar en vez de pararse; el daemon prefiere el binario release al de depuración; un prompt federado está limitado a 32 KiB y se nombra el campo cuando se rechaza; y la lista de preguntas pendientes marca la lista obsoleta como obsoleta. El código también compila en Windows.
+
+**En 0.9.6:** la cabecera de la sesión, junto al título, deja elegir el **modelo**, el **esfuerzo de pensamiento** y el **modo de permiso** — normal, auto, YOLO o super-YOLO.
+
+**En 0.9.0:** **federación entre servidores Companion.** Dos daemons se emparejan con una invitación, y cada lado decide qué puede hacer el otro — por peer y por sesión. Una sesión compartida con `write` aparece y se opera como una propia; con `read` se ve y nada más. Ver [Federación](#federación).
+
+**En 0.8.0:** una barra lateral colapsable que se abre desde el título, una paleta plum/rose con un juego de iconos opacos, las previsualizaciones del bridge abiertas en el navegador con un clic, y un mensaje retenido mientras el agente responde — recuperable con Alt+Izquierda.
+
+**En 0.7.0:** HTTPS opcional, para que el cliente se pueda instalar como aplicación, y un host estático público donde servirlo. La superficie i18n completa y el panel de contabilidad.
+
+**En 0.6.0:** el **cliente tailcat** es ahora de primera clase — el propio daemon sirve la UI completa de Companion, un teléfono se empareja por QR (o un enlace copiable) y el cliente prefiere el camino directo por LAN, recurriendo al túnel tailcat (el cliente WASM de tailcat) cuando el daemon no es alcanzable así. El daemon también sirve su superficie de dispositivo en un espejo loopback mientras el túnel está activo, porque `tailcat serve` siempre reenvía a loopback. La página estática de [`bridge/`](bridge/README_es-ES.md) queda como arnés de pruebas manual. Ver [bridge/README_es-ES.md](bridge/README_es-ES.md).
+
+**En 0.4.3:** Companion pasó a ser un puente hacia el ordenador que ejecuta Gentle Shell. Los enlaces y el `code` en línea que escribe el agente pueden abrir **servidores localhost** (`http://localhost:3000`) en un marco aislado (sandbox) retransmitido por el daemon, y los **archivos** que menciona el agente (rutas, enlaces `file://`) pueden recuperarse, verse en vista previa o descargarse en el dispositivo. Cada apertura o recuperación pide antes; los archivos se limitan al directorio de trabajo de la sesión y a las carpetas temporales de Companion de esa sesión; los archivos que se parecen a credenciales se omiten (best-effort). Puedes desactivar todo el puente en **Configuración → Puente**. Ver [Puente de Companion](#puente-de-companion).
+
+**0.3.16:** El endurecimiento de compatibilidad con Gentle Shell 1.4.0 mantiene las sesiones activas durante el inicio y los reintentos automáticos, coloca en cola de forma segura las peticiones remotas durante ejecuciones ocupadas y evita que las respuestas de automatización canceladas o truncadas se reporten como exitosas. La cobertura de pruebas de regresión ahora incluye diálogos retransmitidos superpuestos. Los controles de desarrollo usan Gentle Shell 1.4.0. Los detalles de automatización rediseñados distinguen las ejecuciones manuales de las programaciones activas/pausadas y explican el manejo de fallas. Los enlaces de agente y los informes compartidos ofrecen vistas previas con sandbox de opt-in sin un controlador del navegador del host ni un proxy de URL.
+
+**0.3.13:** Cambios se limita a las ediciones registradas en la sesión y a los archivos de subagente de Pi Jar aplicados, con controles compactos de revisión móvil. El menú de la sesión incluye trabajo de fondo con temporizadores transcurridos y una ventana emergente de Tareas con desplazamiento para Pi Jar y extensiones compatibles. Las páginas de error con estilo claymorfism ofrecen acciones seguras de recuperación y explican las descargas de páginas fallidas.
+
+**0.3.12:** Revisa Cambios un archivo a la vez con un selector de archivos y controles de anterior/siguiente; el inventario completo de archivos sigue siendo visible incluso cuando las vistas previas están limitadas. Las automatizaciones admiten la selección de zonas horarias IANA, los cambios de hora de verano y la próxima ejecución programada. Asocia dispositivos desde el terminal con `npm run --silent pair`. Configuración acumula los tokens observados semanalmente y el costo estimado a través de las sesiones retenidas, manteniendo las capturas de límites de la cuenta por separado.
+
+**0.3.11:** Cambios incluye la selección de worktree, los conteos de ramas y archivos, y vistas previas de archivos nuevos. Las capturas de uso por proveedor sobreviven a sesiones cerradas y archivadas y a reinicios del daemon, con etiquetas de cuota precisas. Las insignias de trabajo de fondo de Clay abren las listas de shell/subagente, y las fases de automatización abren diagramas de flujo con desplazamiento que muestran las rutas de falla y reintento.
+
+**0.3.10:** La salida del shell usa una sola sección plegada de salida completa sin una vista previa duplicada, con controles de expandir/plegar más grandes. Las sesiones muestran conteos compactos de los shells de fondo en ejecución reportados y los subagentes activos.
+
+**0.3.9:** Los títulos de sesión escritos por el modelo se guardan en el archivo de la sesión (clavados por un hash del prompt, no por el prompt en sí), por lo que reanudar o recargar una sesión muestra el mismo título sin volver a pedirle al modelo.
+
+**0.3.8:** El feed de la sesión es más fácil de escanear: las llamadas al shell muestran un resumen de una línea para humanos ("Revisar git status, Ejecutar pruebas +1 más") en lugar del script crudo, mientras que la salida permanece intacta. El razonamiento del agente se renderiza como Markdown con un estado animado en vivo y "Pensó durante Ns" una vez terminado. Las sesiones sin nombre reciben un título corto que resume el primer prompt, inferido por el propio modelo de la sesión mientras se comparte, con una caída local instantánea.
+
+Cuando una sesión se comparte, Companion obtiene el uso de las suscripciones de OpenAI Codex y Anthropic a través del resolutor OAuth existente de Gentle Shell, de forma independiente por proveedor, con caché de cinco minutos y retrocedimiento ante fallas. Las credenciales nunca se envían al navegador ni se guardan en el daemon. Las cuentas con clave de API y los proveedores no soportados no tienen búsqueda de suscripción integrada; las extensiones aún pueden publicar el contrato neutral de telemetría. Las fallas de límite de tasa, cuota y autenticación del proveedor se muestran en el feed de actividad con guías seguras de remediación en lugar de cargas crudas del proveedor.
+
+La búsqueda por nombre de archivo no distingue mayúsculas de minúsculas. Las nuevas subidas del navegador se marcan como **Tú**; las subidas locales del agente pueden declarar **Agente** enviando una petición POST a `/api/sessions/{session_id}/files?source=agent`. Esta consulta se honra solo en el punto de administración local; las subidas remotas siempre permanecen como subidas de usuario. Los archivos más antiguos sin origen se muestran como **Desconocido**. Las insignias de origen describen el origen de la subida, no la autoría del contenido del archivo.
+
+**0.3.2:** tablas de automatizaciones y de historial de ejecución responsivas, insignias de estado con esquinas redondeadas, encabezados con iconos de clay que coinciden, y un área de trabajo de automatización de una sola columna con controles de ancho completo para móvil. **Editar automatización** hace desplazamiento hasta el editor en línea y lo enfoca. Arrastra para actualizar General, Sesiones, Automatizaciones o Configuración, con un gesto; los ajustes no guardados permanecen intactos. La guía de la política de cámara ahora explica la configuración del proxy HTTPS. Se conservan los resultados enriquecidos existentes, la edición de trabajos en etapa, los reintentos opcionales y las sesiones de automatización solo de respuestas. Ver [automatizaciones](docs/automations.md) / [es-ES](docs/automations_es-ES.md).
 
 > Fork de [pi-companion](https://github.com/ygrip/pi-companion), adaptado para Gentle Shell. Este repositorio se encuentra en [IAI-00-IAI/gentle-companion](https://github.com/IAI-00-IAI/gentle-companion).
 
