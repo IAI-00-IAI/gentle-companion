@@ -556,6 +556,11 @@
       {/if}
       <p class="node-line">
         <code class="mono id-tail" title={sessionId}>{sessionId.slice(0, 8)}</code>
+        {#if hasOlder}
+          <button type="button" class="btn btn-ghost btn-sm" disabled={loadingOlder} onclick={() => void loadOlder()}>
+            {loadingOlder ? t('federation.sessions.asking') : t('sessions.federated.older')}
+          </button>
+        {/if}
       </p>
     </div>
     <button type="button" class="btn btn-ghost btn-sm" disabled={loading} onclick={() => void load()}>
@@ -590,9 +595,6 @@
       {t(emptyFeedReason(lastPage) === 'quiet' ? 'sessions.federated.empty.quiet' : 'sessions.federated.empty.unknown')}
     </p>
   {:else}
-    <!-- Said once, for the whole feed, and not per row: the projection carries no tool result, and
-         an empty row that looked like one would claim the tool returned nothing. -->
-    <p class="projection-note">{t('sessions.federated.projection')}</p>
     {#if marks.length}
       <!-- The rail, same idea as the own feed: where in the log your own messages are, not how
            many of them there are. -->
@@ -602,13 +604,7 @@
         {/each}
       </div>
     {/if}
-    {#if hasOlder}
-      <div class="older-row">
-        <button type="button" class="btn btn-ghost btn-sm" disabled={loadingOlder} onclick={() => void loadOlder()}>
-          {loadingOlder ? t('federation.sessions.asking') : t('sessions.federated.older')}
-        </button>
-      </div>
-    {/if}
+    <div class="feed-area">
     <div class="list-wrap" bind:this={listEl} onscroll={onFeedScroll}>
     <ol class="feed-lines">
       {#each lines as line (line.seq)}
@@ -639,6 +635,7 @@
     {#if !following}
       <button type="button" class="btn btn-sm jump" onclick={jumpToLatest}>{t('session.detail.jump')}</button>
     {/if}
+    </div>
   {/if}
 
   {#if canWrite}
@@ -797,12 +794,6 @@
     font-size: 0.75rem;
   }
 
-  .projection-note {
-    margin: 0;
-    font-size: 0.8125rem;
-    color: var(--text-2);
-  }
-
   .closed-note {
     flex: none;
     padding: calc(8px * var(--dens)) calc(10px * var(--dens));
@@ -824,9 +815,25 @@
     color: var(--text-2);
   }
 
-  .older-row {
+  .feed-area {
+    /* Holds the scroller and the floating jump button; the button is positioned against this box,
+       so it stays over the transcript instead of taking a row of its own. */
+    position: relative;
+    flex: 1;
+    min-height: 0;
     display: flex;
-    justify-content: center;
+    flex-direction: column;
+  }
+
+  .jump {
+    position: absolute;
+    left: 50%;
+    bottom: calc(10px * var(--dens));
+    transform: translateX(-50%);
+    width: max-content;
+    max-width: calc(100% - 2 * calc(10px * var(--dens)));
+    z-index: 2;
+    box-shadow: var(--clay-raised);
   }
 
   .list-wrap {
