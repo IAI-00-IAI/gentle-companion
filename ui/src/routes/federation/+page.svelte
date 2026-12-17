@@ -519,7 +519,7 @@
         ><Icon name="check" />{t('federation.authorize.action')}</button>
       {/if}
       <button
-        class="btn-bento primary settings-trigger"
+        class="btn-bento settings-trigger"
         type="button"
         aria-haspopup="dialog"
         onclick={() => (panelOpen = true)}

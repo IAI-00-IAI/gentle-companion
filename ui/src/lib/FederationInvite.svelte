@@ -307,26 +307,6 @@
       ><Icon name="close" /></button>
   </header>
 
-  <!-- Two halves, one at a time, and the switch stays visible: the document only exists to be
-       carried to another node, so a reader who does not find the second half here would have to
-       guess that it is somewhere else. -->
-  <div class="invite-switch" role="tablist" aria-label={t('federation.invite.switch.aria')}>
-    <button
-      type="button"
-      role="tab"
-      class="btn btn-ghost"
-      aria-selected={mode === 'issue'}
-      onclick={() => (mode = 'issue')}>{t('federation.invite.tab.issue')}</button
-    >
-    <button
-      type="button"
-      role="tab"
-      class="btn btn-ghost"
-      aria-selected={mode === 'accept'}
-      onclick={() => (mode = 'accept')}>{t('federation.invite.tab.accept')}</button
-    >
-  </div>
-
   {#if mode === 'issue'}
     <div class="sheet-body scroll">
       <p class="intro">{t('federation.invite.issue.intro')}</p>
@@ -347,6 +327,11 @@
         <div class="row">
           <button type="button" class="btn btn-primary" disabled={issuing} onclick={() => void issue()}>
             {issuing ? t('federation.invite.issue.pending') : t('federation.invite.issue.action')}
+          </button>
+          <!-- Ricardo: the accept half sits beside the create button, full label and same look;
+               the tab strip above cost a row and hid the second half behind a word. -->
+          <button type="button" class="btn btn-primary" onclick={() => (mode = 'accept')}>
+            {t('federation.invite.tab.accept')}
           </button>
         </div>
       {:else}
@@ -516,18 +501,6 @@
 <style>
   /* Only what this sheet adds. Everything else -- `.sheet`, `.sheet-head`, `.field`, `.blocked`,
      `.btn` -- comes from app.css, so this dialog cannot drift from the other two. */
-  .invite-switch {
-    display: flex;
-    gap: 0.5rem;
-    padding: 0 1rem;
-    border-bottom: 1px solid var(--border-1);
-  }
-
-  .invite-switch [aria-selected='true'] {
-    color: var(--accent-ink);
-    box-shadow: inset 0 -2px 0 var(--accent-ink);
-  }
-
   .facts {
     display: grid;
     gap: 0.75rem;
