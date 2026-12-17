@@ -19,6 +19,7 @@ const source = runeModule('../ui/src/lib/companion.svelte.ts', '\nexport { Compa
   .replaceAll("'./activity-merge.ts'", JSON.stringify(new URL('../ui/src/lib/activity-merge.ts', import.meta.url).href))
   .replaceAll("'./format.ts'", JSON.stringify(new URL('../ui/src/lib/format.ts', import.meta.url).href))
   .replaceAll("'./usage.ts'", JSON.stringify(new URL('../ui/src/lib/usage.ts', import.meta.url).href))
+  .replaceAll("'./model-controls.ts'", JSON.stringify(new URL('../ui/src/lib/model-controls.ts', import.meta.url).href))
   .replaceAll("'./workspace-connection.ts'", JSON.stringify(new URL('../ui/src/lib/workspace-connection.ts', import.meta.url).href))
   .replaceAll("'./tailcat-tunnel.ts'", JSON.stringify(new URL('../ui/src/lib/tailcat-tunnel.ts', import.meta.url).href))
   .replaceAll("'./tailcat-transport.ts'", JSON.stringify(new URL('../ui/src/lib/tailcat-transport.ts', import.meta.url).href))
@@ -114,6 +115,26 @@ test('actual connection store preserves pairing/drafts safety and handles recove
     diffReply(second, 'current response');
     assert.equal(store.diffs.workspace.text, 'current response');
     assert.equal(store.diffs.workspace.loading, false);
+    // A control command carries its correlation id beside `sessionId` (the daemon reads it there and
+    // hands it to the bridge), and the answer is a receipt for this console, never a feed entry.
+    assert.equal(store.send('workspace', { type: 'permission_mode', mode: 'yolo' }, 'request-one'), true);
+    assert.deepEqual(JSON.parse(replacement.frames.at(-1)!), {
+      sessionId: 'workspace',
+      requestId: 'request-one',
+      command: { type: 'permission_mode', mode: 'yolo' }
+    });
+    const receipt = (requestId: string, status: string, message?: string) => replacement.onmessage?.({ data: JSON.stringify({
+      type: 'bridge.event', sessionId: 'workspace',
+      message: { type: 'event', event: 'command.result', payload: { requestId, status, message } }
+    }) });
+    receipt('another-console', 'accepted');
+    assert.equal(store.receipts['another-console'], undefined, 'another console\'s answer is not this tab\'s state');
+    const rejection = 'Wait until Pi is idle and has no queued messages to change the permission mode.';
+    receipt('request-one', 'rejected', rejection);
+    assert.deepEqual(store.receipts['request-one'], { status: 'rejected', message: rejection });
+    assert.equal(store.activity.workspace, undefined, 'a receipt is an answer, not activity');
+    store.clearReceipt('request-one');
+    assert.deepEqual(store.receipts, {}, 'a consumed receipt does not stay for the life of the tab');
     replacement.onmessage?.({ data: JSON.stringify({ type: 'session.update', sessionId: 'archived', patch: { remoteEnabled: false } }) });
     assert.equal(store.usageSnapshots.length, 0, 'revocation removes cached reports even if the session is no longer live');
 

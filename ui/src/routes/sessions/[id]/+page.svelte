@@ -25,6 +25,11 @@
   import type { TempFile } from '#lib/types.ts';
   import { attachmentPrompt, canPreviewAttachment, validateAttachment } from '#lib/attachments.ts';
   import { filterChangedFiles, splitChangedFiles, diffLineClass as lineClass } from '#lib/diff.ts';
+  import {
+    PERMISSION_LABELS, PERMISSION_MODES, THINKING_LEVELS, groupModelsByProvider, modelIdentifier,
+    modelSelectCommand, newRequestId, permissionDisplay, permissionModeCommand, receiptOutcome,
+    thinkingLevelCommand, type PermissionMode, type ThinkingLevel
+  } from '#lib/model-controls.ts';
 
   /** A tool entry's body is its arguments, then "\n→ " and the result once it finishes. */
   function toolParts(entry: ActivityEntry) {
@@ -170,6 +175,92 @@
   const filteredFiles = $derived(files.filter(file => file.name.toLocaleLowerCase().includes(fileFilter.trim().toLocaleLowerCase())));
   const diff = $derived(companion.diffs[id]);
 
+  /**
+   * Model, thinking effort and permission mode: the three things this console can change on a live
+   * session. Each one sends a command with its own correlation id and waits for `command.result`;
+   * the value that took effect is never guessed here — it comes back in the session snapshot.
+   */
+  const models = $derived(session?.availableModels ?? []);
+  const modelGroups = $derived(groupModelsByProvider(models));
+  /**
+   * The snapshot's model as a picker value, or `''` when the list cannot name it. The command takes
+   * `provider/id`; when the provider is unknown an unambiguous id is the daemon's own fallback.
+   */
+  const sessionModelValue = $derived.by(() => {
+    const current = session?.mainModel;
+    if (!current) return '';
+    const provider = session?.mainModelProvider;
+    if (provider && models.some(model => model.provider === provider && model.id === current)) return provider + '/' + current;
+    if (models.some(model => model.id === current)) return modelIdentifier(models.filter(model => model.id === current)[0]);
+    return '';
+  });
+  const sessionEffortValue = $derived(session?.effort ?? '');
+  /** What the pickers show. Mirrors the snapshot, and reverts to it when the session refuses. */
+  let pickedModel = $state('');
+  let pickedEffort = $state('');
+  /** The one command in flight, by correlation id: the bridge refuses a change while it is working. */
+  let pendingCommand = $state('');
+  let commandError = $state('');
+  let permissionMenu = $state<HTMLDetailsElement | null>(null);
+  const controlsBlocked = $derived(Boolean(pendingCommand) || readOnly || ended || companion.connection !== 'online');
+  $effect(() => { pickedModel = sessionModelValue; });
+  $effect(() => { pickedEffort = sessionEffortValue; });
+
+  /**
+   * Send one control command. `requestId` is minted per send and travels in the envelope, where the
+   * daemon hands it to the bridge; a shorter or repeated id would get no receipt at all.
+   */
+  function sendControlCommand(command: Record<string, unknown>): boolean {
+    commandError = '';
+    if (pendingCommand) return false;
+    const requestId = newRequestId();
+    if (!companion.send(id, command, requestId)) {
+      commandError = t('session.detail.controls.offline');
+      return false;
+    }
+    pendingCommand = requestId;
+    return true;
+  }
+
+  function chooseModel(value: string) {
+    pickedModel = value;
+    const model = models.find(candidate => modelIdentifier(candidate) === value);
+    if (!model) return;
+    sendControlCommand(modelSelectCommand(model));
+  }
+
+  function chooseEffort(level: string) {
+    pickedEffort = level;
+    sendControlCommand(thinkingLevelCommand(level as ThinkingLevel));
+  }
+
+  function choosePermission(mode: PermissionMode) {
+    permissionMenu?.removeAttribute('open');
+    sendControlCommand(permissionModeCommand(mode));
+  }
+
+  /**
+   * The receipt for the command in flight: accepted closes the menu and leaves no error (the
+   * snapshot refresh states the new value); rejected keeps the control open and shows the daemon's
+   * message verbatim, because that text names the actual reason.
+   */
+  $effect(() => {
+    const requestId = pendingCommand;
+    if (!requestId) return;
+    const receipt = companion.receipts[requestId];
+    if (!receipt) return;
+    companion.clearReceipt(requestId);
+    const outcome = receiptOutcome(receipt);
+    pendingCommand = '';
+    if (outcome.done) {
+      permissionMenu?.removeAttribute('open');
+      return;
+    }
+    commandError = outcome.error || t('session.detail.controls.rejected');
+    pickedModel = sessionModelValue;
+    pickedEffort = sessionEffortValue;
+  });
+
   let tab = $state<Tab>('activity');
   let prompt = $state('');
   let slashIndex = $state(0);
@@ -289,6 +380,9 @@
     draftGeneration += 1;
     diffFilter = '';
     staged = false;
+    pendingCommand = '';
+    commandError = '';
+    permissionMenu?.removeAttribute('open');
     backgroundDialog?.close();
     taskDialog?.close();
     infoOpen = false;
@@ -506,14 +600,23 @@
   }
 
   function menuKey(event: KeyboardEvent) {
-    if (event.key !== 'Escape' || !menuEl?.open) return;
+    if (event.key !== 'Escape') return;
+    if (permissionMenu?.open) {
+      event.preventDefault();
+      permissionMenu.open = false;
+      permissionMenu.querySelector<HTMLElement>('summary')?.focus();
+      return;
+    }
+    if (!menuEl?.open) return;
     event.preventDefault();
     menuEl.open = false;
     menuEl.querySelector('summary')?.focus();
   }
 
   function closeMenuOutside(event: PointerEvent) {
-    if (menuEl?.open && !menuEl.contains(event.target as Node | null)) menuEl.open = false;
+    const target = event.target as Node | null;
+    if (menuEl?.open && !menuEl.contains(target)) menuEl.open = false;
+    if (permissionMenu?.open && !permissionMenu.contains(target)) permissionMenu.open = false;
   }
 
   // Reflow an existing draft on rotation or when returning from an accessory panel.
@@ -785,8 +888,47 @@ $effect(() => { $langStore; });
     <div class="info chips" id="session-info" hidden={!infoOpen}>
       <span class="chip"><span class="dot {session.status}" aria-hidden="true"></span><span>{t('session.detail.status')} {statusLabel(session.status)}</span></span>
       <span class="chip mono" title={session.cwd}><Icon name="folder" size={13} /><span>{prettyPath(session.cwd)}</span></span>
-      {#if session.mainModel}<span class="chip"><Icon name="sparkle" size={13} /><span>{session.mainModel}</span></span>{/if}
-      {#if session.effort}<span class="chip"><Icon name="brain" size={13} /><span>{session.effort}</span></span>{/if}
+      {#if modelGroups.length}
+        <span class="chip" title={t('session.detail.model.aria')}>
+          <Icon name="sparkle" size={13} />
+          <select class="chip-select" aria-label={t('session.detail.model.aria')} bind:value={pickedModel} disabled={controlsBlocked} onchange={(event) => chooseModel(event.currentTarget.value)}>
+            {#if !sessionModelValue}<option value="">{t('session.detail.model.pick')}</option>{/if}
+            {#each modelGroups as group (group.provider)}
+              <optgroup label={group.provider}>
+                {#each group.models as model (modelIdentifier(model))}<option value={modelIdentifier(model)}>{model.name}</option>{/each}
+              </optgroup>
+            {/each}
+          </select>
+        </span>
+      {:else if session.mainModel}
+        <span class="chip"><Icon name="sparkle" size={13} /><span>{session.mainModel}</span></span>
+      {/if}
+      {#if session.effort}
+        <span class="chip" title={t('session.detail.effort.aria')}>
+          <Icon name="brain" size={13} />
+          <select class="chip-select" aria-label={t('session.detail.effort.aria')} bind:value={pickedEffort} disabled={controlsBlocked} onchange={(event) => chooseEffort(event.currentTarget.value)}>
+            {#each THINKING_LEVELS as level (level)}<option value={level}>{t('session.detail.effort.' + level)}</option>{/each}
+          </select>
+        </span>
+      {/if}
+      {#if session.permissionMode}
+        {@const permission = permissionDisplay(session.permissionMode)}
+        {#if permission}
+          <details class="chip-menu" bind:this={permissionMenu}>
+            <summary class="chip" class:on={permission.accent} title={t('session.detail.permission.aria', { mode: t(permission.labelKey) })}>
+              <Icon name={permission.icon} size={13} /><span>{t(permission.labelKey)}</span>
+            </summary>
+            <div class="chip-menu-body" role="group" aria-label={t('session.detail.permission')}>
+              {#each PERMISSION_MODES as mode (mode)}
+                <button type="button" aria-pressed={mode === session.permissionMode} aria-label={t('session.detail.permission.set', { mode: t(PERMISSION_LABELS[mode]) })} disabled={controlsBlocked} onclick={() => choosePermission(mode)}>
+                  <span>{t(PERMISSION_LABELS[mode])}</span>
+                  {#if mode === session.permissionMode}<Icon name="check" size={14} />{/if}
+                </button>
+              {/each}
+            </div>
+          </details>
+        {/if}
+      {/if}
       <span class="chip" title={session.telemetry?.context?.source ? `Reported by ${session.telemetry.context.source}${ended ? ' · last session snapshot' : ''}` : 'Context usage is unavailable until Pi or an extension reports it.'}>
         <Icon name="activity" size={13} /><span>{t('session.detail.context')}{ended ? t('session.detail.lastreport') : ''}: {contextUsage(session.telemetry?.context)}</span>
       </span>
@@ -799,6 +941,7 @@ $effect(() => { $langStore; });
         </span>
       {/if}
       <span class="chip"><span>{t('session.detail.started')} {relativeTime(session.connectedAt)}</span></span>
+      {#if commandError}<p class="control-error" role="alert">{commandError}</p>{/if}
     </div>
 
     <dialog class="background-popup" bind:this={backgroundDialog} aria-labelledby="background-title" onclose={() => { backgroundOpen = false; selectedBackgroundKey = null; focusSessionMenu(); }}>
@@ -1269,6 +1412,21 @@ $effect(() => { $langStore; });
   .title .session-dot { flex: none; width: 10px; height: 10px; box-shadow: 0 0 0 4px var(--surface-2), var(--clay-soft); }
   .info { border: 1px solid var(--border); border-radius: 16px; background: var(--surface); box-shadow: var(--clay-pressed); }
   .info:not([hidden]) { padding: 10px; }
+  /* A picker that is still a chip: the native control keeps keyboard and screen-reader behaviour,
+     and the chip keeps the panel's density. */
+  .chip-select { min-width: 0; max-width: 22ch; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; font-weight: inherit; cursor: pointer; }
+  .chip-select:disabled { color: var(--text-3); cursor: not-allowed; }
+  .chip-menu { position: relative; }
+  .chip-menu > summary { list-style: none; cursor: pointer; }
+  .chip-menu > summary::-webkit-details-marker { display: none; }
+  .chip-menu[open] > summary { border-color: var(--accent-line); }
+  .chip-menu-body { position: absolute; z-index: 30; top: calc(100% + 6px); left: 0; width: min(230px, calc(100vw - 28px)); display: grid; gap: 4px; padding: 6px; border: 1px solid var(--border-strong); border-radius: 14px; background: var(--surface); box-shadow: var(--clay-raised); }
+  .chip-menu-body button { display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 0 10px; border: 1px solid transparent; border-radius: 10px; color: var(--text); background: transparent; font: inherit; font-size: 0.85rem; cursor: pointer; }
+  .chip-menu-body button span { flex: 1; text-align: left; }
+  .chip-menu-body button:hover { background: var(--surface-2); }
+  .chip-menu-body button[aria-pressed='true'] { border-color: var(--accent-line); background: var(--accent-soft); color: var(--accent-text); }
+  .chip-menu-body button:disabled { color: var(--text-3); cursor: not-allowed; }
+  .control-error { flex-basis: 100%; margin: 2px; color: var(--danger); font-size: 0.78rem; overflow-wrap: anywhere; }
 
   .title span {
     overflow: hidden;
