@@ -47,6 +47,15 @@
   let address = $state('');
   /** Empty means "use the daemon's default": the field is omitted, not sent empty (S29). */
   let level = $state('');
+  /**
+   * The authorization code that authorizes THIS write from a paired device.
+   *
+   * The daemon asks for one on the federation writes made from a remote console and never on the
+   * operator's own machine, so the field is rendered only where `companion.remote` (see the markup
+   * below). Empty is a legitimate submit: the daemon's 401 says what is missing and where to create
+   * it, and that sentence is shown verbatim -- a client-side refusal would say it worse.
+   */
+  let code = $state('');
 
   let submitting = $state(false);
   /** The daemon's sentence, exactly as it arrived. Never reworded (spec S26). */
@@ -164,6 +173,7 @@
     endpoint = '';
     address = '';
     level = '';
+    code = '';
     error = '';
     invalidField = null;
     status = 0;
@@ -192,6 +202,12 @@
       // refused by name, so the field is omitted instead: absence is what asks for the
       // default (spec S29).
       if (level !== '') body.level = level;
+
+      // The code belongs to the remote surface: it authorizes this one write from a paired device,
+      // and the local console -- the operator's own machine -- is never asked for one. An empty box
+      // sends nothing, so the daemon answers 401 with the sentence that says a code is required and
+      // where to create it; nothing here refuses the submit first.
+      if (companion.remote && code.trim() !== '') body.code = code.trim();
 
       const peer = await companion.request<Peer>('/api/federation/peers', {
         method: 'POST',
@@ -381,6 +397,28 @@
            cannot be read the hint says so rather than naming a level nobody chose (S21). -->
       <p class="hint" id="federation-peer-level-hint">{levelHint}</p>
     </div>
+
+    <!-- Rendered on the remote console only: the daemon asks a paired device for a code on this
+         write and never asks the operator's own machine. Mono, because the code is read from a
+         screen on the other computer and typed here. Not `required`: an empty box submits, and
+         the daemon's own 401 -- «a code is required… create one on the computer and type it
+         here» -- is the refusal shown, verbatim like every other one on this form. -->
+    {#if companion.remote}
+      <div class="field">
+        <label for="federation-peer-code">{t('federation.code.label')}</label>
+        <input
+          id="federation-peer-code"
+          class="input mono"
+          type="text"
+          bind:value={code}
+          autocomplete="off"
+          autocapitalize="none"
+          spellcheck="false"
+          aria-describedby="federation-peer-code-hint"
+        />
+        <p class="hint" id="federation-peer-code-hint">{t('federation.code.hint')}</p>
+      </div>
+    {/if}
   </form>
 
   <footer class="sheet-foot">
