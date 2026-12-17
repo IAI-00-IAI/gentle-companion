@@ -1,38 +1,12 @@
+<p>
+  <img src="docs/federation.webp" alt="Gentle Companion federation: two daemons paired, each with its own sessions and exchanging a shared one" width="1024">
+</p>
+
 # Gentle Companion
 
 Lightweight, local-first remote control for Gentle Shell sessions.
 
 [Leer en español](README_es-ES.md)
-
-**New in 0.9.0:** **federation between Companion servers.** Two daemons pair with an invitation, and each side decides what the other may do — per peer, and per session. A session shared at `write` appears and is operated like one of your own; at `read` it is visible and nothing else. See [Federation](#federation).
-
-**New in 0.8.0:** a collapsible sidebar toggled by the title, a plum/rose palette with an opaque icon set, bridge previews opened in one click in the browser, and a message held while the agent answers — recalled with Alt+Left.
-
-**In 0.7.0:** optional HTTPS, so the client can be installed as an app, and a public static host to serve it. A complete i18n surface, and the accounting dashboard.
-
-**In 0.6.0:** the **tailcat client** is now first-class — the daemon serves the full Companion UI itself, a phone pairs by QR (or a copyable link) and the client prefers the direct LAN path, falling back to the tailcat tunnel (tailcat's WASM client) when the daemon is not reachable that way. The daemon also serves its device surface on a loopback mirror while the tunnel is enabled, because `tailcat serve` always forwards to loopback. The static page in [`bridge/`](bridge/README.md) remains as a manual test harness. See [bridge/README.md](bridge/README.md).
-
-**In 0.4.3:** the companion became a bridge to the computer running Gentle Shell. Links and inline `code` the agent writes can open **localhost servers** (`http://localhost:3000`) in a sandboxed frame relayed by the daemon, and **files** the agent mentions (paths, `file://` links) can be fetched, previewed or downloaded on the device. Every open or fetch asks first; files are limited to the session's working directory and its Companion temp folders; files that look like credentials are skipped (best effort). Turn the whole bridge off in **Settings → Bridge**. See [Companion bridge](#companion-bridge).
-
-**0.3.16:** Gentle Shell 1.4.0 compatibility hardening keeps sessions active through startup and automatic retries, safely queues remote prompts during busy runs, and prevents cancelled or truncated automation responses from being reported as successful. Regression coverage now includes overlapping relayed dialogs. Development checks use Gentle Shell 1.4.0. Revamped automation details distinguish manual runs from active/paused schedules and explain failure handling. Agent links and shared reports offer opt-in sandboxed previews without a host-browser controller or URL proxy.
-
-**0.3.13:** Changes is scoped to session-recorded edits and applied Pi Jar subagent files, with compact mobile review controls. The session menu contains background work with elapsed timers and a scrollable Tasks popup for Pi Jar and compatible extensions. Claymorphism error pages provide safe recovery actions and explain failed page downloads.
-
-**0.3.12:** Browse Changes one file at a time with a file picker and previous/next controls; the complete file inventory remains visible even when previews are limited. Automations support IANA timezone selection, daylight-saving changes, and the next scheduled run. Pair devices from the terminal with `npm run --silent pair`. Settings accumulates weekly observed tokens and estimated cost across retained sessions while keeping account-limit snapshots separate.
-
-**0.3.11:** Changes includes worktree selection, branch and file counts, and new-file previews. Provider usage snapshots survive closed and archived sessions and daemon restarts, with accurate quota labels. Clay background-work badges open shell/subagent lists, and automation phases open scrollable flowcharts with failure and retry paths.
-
-**0.3.10:** Shell output uses one collapsed full-output section without a duplicate preview, with larger expand/collapse controls. Sessions show compact counts of reported running background shells and active subagents.
-
-**0.3.9:** Model-written session titles are saved in the session file (keyed by a hash of the prompt, not the prompt itself), so resuming or reloading a session shows the same title without asking the model again.
-
-**0.3.8:** The session feed is easier to scan: shell calls show a one-line, human summary ("Check git status, Run tests +1 more") instead of the raw script, while output stays intact. Agent thinking renders as Markdown with a live animated state and "Thought for Ns" once done. Unnamed sessions get a short title that summarises the first prompt, inferred by the session's own model while shared, with an instant local fallback.
-
-When a session is shared, Companion fetches OpenAI Codex and Anthropic subscription usage via Gentle Shell's existing OAuth resolver, independently per provider with five-minute caching and failure backoff. Credentials are never sent to the browser or stored by the daemon. API-key accounts and unsupported providers have no built-in subscription lookup; extensions can still publish the neutral telemetry contract. Provider rate-limit, quota and authentication failures are shown in the activity feed with safe remediation guidance rather than raw provider payloads.
-
-Filename search is case-insensitive. New browser uploads are marked **You**; local agent uploads can declare **Agent** by posting to `/api/sessions/{session_id}/files?source=agent`. This query is honored only on the local admin endpoint; remote uploads always remain user uploads. Older files without provenance show **Unknown**. Source badges describe upload provenance, not file-content authorship.
-
-**New in 0.3.2:** responsive automation and run-history tables, rounded status chips, matching clay-icon headers, and a single-column automation workspace with full-width mobile controls. **Edit automation** scrolls to and focuses the inline editor. Pull to refresh Overview, Sessions, Automations, or Settings—with a gesture; unsaved settings stay intact. Camera-policy guidance now explains HTTPS proxy configuration. Existing rich results, staged job editing, optional retries, and answers-only automation sessions are retained. See [automations](docs/automations.md) / [es-ES](docs/automations_es-ES.md).
 
 Gentle Companion is deliberately not another agent runtime. Gentle Shell owns execution and conversation state. A single Rust daemon owns session discovery, pairing, temporary file exchange, browser fan-out, and the embedded web UI.
 
@@ -714,6 +688,40 @@ The design follows a few non-negotiable rules:
 2. Bound browser event queues by both item count and bytes, dropping low-priority deltas first.
 3. Add upload count/quota limits per session.
 4. Package signed/notarized daemon binaries and service installation for macOS/Linux/Windows.
+
+## Changes
+
+**New in 0.9.13:** the 0.9 line since 0.9.0. A session's **model, thinking level and permission mode** can be chosen from its page, and a running turn can be stopped with Esc or from the control beside the trio — a peer shared at `write` can stop it too, and the log names who did. **Background work** reads Gentle Shell's desktop snapshot and keeps stopped items in tabs. The **federated** session row shows the peer's traffic light and when another machine waits on your answer, the federated feed pages back, and replies carry the sender's session as a return address. The remote console can type the **authorization code** the server asks for, and only a refused credential unpairs a device. **Density** is a compact mode for the whole console. Lost Pi sockets enter a reconnect grace window instead of stopping, the daemon prefers the release binary over a debug build, a federated prompt is capped at 32 KiB and its field is named when refused, and the pending-ask list marks a stale list as stale. The crate also builds on Windows.
+
+**In 0.9.0:** **federation between Companion servers.** Two daemons pair with an invitation, and each side decides what the other may do — per peer, and per session. A session shared at `write` appears and is operated like one of your own; at `read` it is visible and nothing else. See [Federation](#federation).
+
+**In 0.8.0:** a collapsible sidebar toggled by the title, a plum/rose palette with an opaque icon set, bridge previews opened in one click in the browser, and a message held while the agent answers — recalled with Alt+Left.
+
+**In 0.7.0:** optional HTTPS, so the client can be installed as an app, and a public static host to serve it. A complete i18n surface, and the accounting dashboard.
+
+**In 0.6.0:** the **tailcat client** is now first-class — the daemon serves the full Companion UI itself, a phone pairs by QR (or a copyable link) and the client prefers the direct LAN path, falling back to the tailcat tunnel (tailcat's WASM client) when the daemon is not reachable that way. The daemon also serves its device surface on a loopback mirror while the tunnel is enabled, because `tailcat serve` always forwards to loopback. The static page in [`bridge/`](bridge/README.md) remains as a manual test harness. See [bridge/README.md](bridge/README.md).
+
+**In 0.4.3:** the companion became a bridge to the computer running Gentle Shell. Links and inline `code` the agent writes can open **localhost servers** (`http://localhost:3000`) in a sandboxed frame relayed by the daemon, and **files** the agent mentions (paths, `file://` links) can be fetched, previewed or downloaded on the device. Every open or fetch asks first; files are limited to the session's working directory and its Companion temp folders; files that look like credentials are skipped (best effort). Turn the whole bridge off in **Settings → Bridge**. See [Companion bridge](#companion-bridge).
+
+**0.3.16:** Gentle Shell 1.4.0 compatibility hardening keeps sessions active through startup and automatic retries, safely queues remote prompts during busy runs, and prevents cancelled or truncated automation responses from being reported as successful. Regression coverage now includes overlapping relayed dialogs. Development checks use Gentle Shell 1.4.0. Revamped automation details distinguish manual runs from active/paused schedules and explain failure handling. Agent links and shared reports offer opt-in sandboxed previews without a host-browser controller or URL proxy.
+
+**0.3.13:** Changes is scoped to session-recorded edits and applied Pi Jar subagent files, with compact mobile review controls. The session menu contains background work with elapsed timers and a scrollable Tasks popup for Pi Jar and compatible extensions. Claymorphism error pages provide safe recovery actions and explain failed page downloads.
+
+**0.3.12:** Browse Changes one file at a time with a file picker and previous/next controls; the complete file inventory remains visible even when previews are limited. Automations support IANA timezone selection, daylight-saving changes, and the next scheduled run. Pair devices from the terminal with `npm run --silent pair`. Settings accumulates weekly observed tokens and estimated cost across retained sessions while keeping account-limit snapshots separate.
+
+**0.3.11:** Changes includes worktree selection, branch and file counts, and new-file previews. Provider usage snapshots survive closed and archived sessions and daemon restarts, with accurate quota labels. Clay background-work badges open shell/subagent lists, and automation phases open scrollable flowcharts with failure and retry paths.
+
+**0.3.10:** Shell output uses one collapsed full-output section without a duplicate preview, with larger expand/collapse controls. Sessions show compact counts of reported running background shells and active subagents.
+
+**0.3.9:** Model-written session titles are saved in the session file (keyed by a hash of the prompt, not the prompt itself), so resuming or reloading a session shows the same title without asking the model again.
+
+**0.3.8:** The session feed is easier to scan: shell calls show a one-line, human summary ("Check git status, Run tests +1 more") instead of the raw script, while output stays intact. Agent thinking renders as Markdown with a live animated state and "Thought for Ns" once done. Unnamed sessions get a short title that summarises the first prompt, inferred by the session's own model while shared, with an instant local fallback.
+
+When a session is shared, Companion fetches OpenAI Codex and Anthropic subscription usage via Gentle Shell's existing OAuth resolver, independently per provider with five-minute caching and failure backoff. Credentials are never sent to the browser or stored by the daemon. API-key accounts and unsupported providers have no built-in subscription lookup; extensions can still publish the neutral telemetry contract. Provider rate-limit, quota and authentication failures are shown in the activity feed with safe remediation guidance rather than raw provider payloads.
+
+Filename search is case-insensitive. New browser uploads are marked **You**; local agent uploads can declare **Agent** by posting to `/api/sessions/{session_id}/files?source=agent`. This query is honored only on the local admin endpoint; remote uploads always remain user uploads. Older files without provenance show **Unknown**. Source badges describe upload provenance, not file-content authorship.
+
+**0.3.2:** responsive automation and run-history tables, rounded status chips, matching clay-icon headers, and a single-column automation workspace with full-width mobile controls. **Edit automation** scrolls to and focuses the inline editor. Pull to refresh Overview, Sessions, Automations, or Settings—with a gesture; unsaved settings stay intact. Camera-policy guidance now explains HTTPS proxy configuration. Existing rich results, staged job editing, optional retries, and answers-only automation sessions are retained. See [automations](docs/automations.md) / [es-ES](docs/automations_es-ES.md).
 
 > Fork of [pi-companion](https://github.com/ygrip/pi-companion), adapted for Gentle Shell. This repository lives at [IAI-00-IAI/gentle-companion](https://github.com/IAI-00-IAI/gentle-companion).
 
