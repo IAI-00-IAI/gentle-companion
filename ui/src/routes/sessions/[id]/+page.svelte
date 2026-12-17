@@ -1284,7 +1284,7 @@ $effect(() => { $langStore; });
                 <label class="toggle" title="Send into the turn Pi is working on instead of queueing a new prompt">
                   <input type="checkbox" bind:checked={steer} />
                   <span class="track" aria-hidden="true"></span>
-                  Steer
+                  {t('session.detail.steer')}
                 </label>
               {/if}
               {#if canStop}

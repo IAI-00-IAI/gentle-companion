@@ -84,6 +84,16 @@
   // confirmation names the peer by label instead of asking about "this row" (spec S28).
   let confirming = $state<Record<string, boolean>>({});
 
+  /**
+   * Where the operator types the code that authorizes a removal, per row.
+   *
+   * Keyed by fingerprint like every other per-row state on this page, because two confirmations can
+   * be open at once and a single box would carry one row's code into the other's request. It is
+   * only ever read on the remote console: the daemon asks a paired device for a code on this write
+   * and never asks the operator's own machine.
+   */
+  let removalCodes = $state<Record<string, string>>({});
+
   // The backend's refusal for one row, keyed the same way. Kept apart from the page-level
   // `error` above on purpose: a refused request says nothing about the list, which is
   // still loaded and still useful. `action` says which request was refused, because the
@@ -145,6 +155,7 @@
       measuring = {};
       removing = {};
       confirming = {};
+      removalCodes = {};
       refusals = {};
       accepting = {};
     } catch (cause) {
@@ -302,11 +313,14 @@
   /** Ask before deleting anything: the confirmation names the peer (spec S28). */
   function askRemoval(peer: Peer) {
     confirming[peer.fingerprint] = true;
+    // A code typed for a previous question is not an answer to this one.
+    delete removalCodes[peer.fingerprint];
   }
 
   /** Dismiss the confirmation. Nothing was sent, so nothing about the peer changed. */
   function cancelRemoval(fingerprint: string) {
     delete confirming[fingerprint];
+    delete removalCodes[fingerprint];
   }
 
   /**
@@ -322,10 +336,19 @@
     if (isRemoving(fingerprint)) return;
     removing[fingerprint] = true;
     delete refusals[fingerprint];
+    // The code authorizes this one removal from a paired device, so it travels only where the
+    // daemon asks for it, in the JSON body it already reads. Empty sends nothing: the daemon
+    // answers 401 with the sentence that says a code is required and where to create it.
+    const code = (removalCodes[fingerprint] ?? '').trim();
+    const init: RequestInit = { method: 'DELETE' };
+    if (companion.remote && code !== '') {
+      init.headers = { 'content-type': 'application/json' };
+      init.body = JSON.stringify({ code });
+    }
     try {
       await companion.request<void>(
         '/api/federation/peers/' + encodeURIComponent(fingerprint),
-        { method: 'DELETE' }
+        init
       );
       peers = peers.filter((current) => current.fingerprint !== fingerprint);
     } catch (cause) {
@@ -336,9 +359,11 @@
       };
     } finally {
       // The confirmation goes when the answer arrives, whichever answer it is: it asked a
-      // question that has now been answered, and after a 204 the row it named is gone.
+      // question that has now been answered, and after a 204 the row it named is gone. The code
+      // goes with it -- a spent one must not be offered to the next row.
       delete removing[fingerprint];
       delete confirming[fingerprint];
+      delete removalCodes[fingerprint];
     }
   }
 
@@ -482,16 +507,19 @@
         aria-haspopup="dialog"
         onclick={() => (inviteOpen = true)}
       ><Icon name="link" />{t('federation.invite.action')}</button>
-      <!-- Always offered, and that is the point: the code is issued HERE, on the admin console,
-           and typed on the other device. It is the remote client that has to enter one. -->
+      <!-- Offered only where the code is ISSUED. On a paired device the daemon does not register
+           `/api/federation/authorize` at all, so the button would open a dialog whose only answer
+           is a 404 -- and it would read as "issue the code here" on the machine that cannot. -->
+      {#if !companion.remote}
+        <button
+          class="btn-bento authorize-code"
+          type="button"
+          aria-haspopup="dialog"
+          onclick={() => (authorizeOpen = true)}
+        ><Icon name="check" />{t('federation.authorize.action')}</button>
+      {/if}
       <button
-        class="btn-bento authorize-code"
-        type="button"
-        aria-haspopup="dialog"
-        onclick={() => (authorizeOpen = true)}
-      ><Icon name="check" />{t('federation.authorize.action')}</button>
-      <button
-        class="btn-bento primary settings-trigger"
+        class="btn-bento settings-trigger"
         type="button"
         aria-haspopup="dialog"
         onclick={() => (panelOpen = true)}
@@ -515,8 +543,12 @@
        is appended to the list exactly like one added by hand. -->
   <FederationInvite bind:open={inviteOpen} onaccepted={addPeer} />
 
-  <!-- The code that authorizes one remote write, issued here for the other device to type. -->
-  <FederationAuthorize bind:open={authorizeOpen} />
+  <!-- The code that authorizes one remote write, issued here for the other device to type. Not
+       mounted on the remote console: the route behind it is not registered there, so the dialog
+       could only ever show a 404, and the remote side enters a code -- it does not issue one. -->
+  {#if !companion.remote}
+    <FederationAuthorize bind:open={authorizeOpen} />
+  {/if}
 
   <!-- The rotation confirmation. One dialog for the whole page, not one per row: it names ONE
        peer, and two of them on screen would be two identities to compare by eye. Native
@@ -884,6 +916,27 @@
                   aria-label={t('federation.remove.confirm.aria', { label: peer.label })}
                 >
                   <span class="confirm-word">{t('federation.remove.confirm', { label: peer.label })}</span>
+                  <!-- Remote only: the daemon asks a paired device for a code on this write and
+                       never asks the operator's own machine, so the box is not rendered there.
+                       Empty is a legitimate press of the destructive button -- the daemon's 401
+                       says a code is required and where to create it, and that sentence is shown
+                       verbatim in the refusal below the row. -->
+                  {#if companion.remote}
+                    <label class="confirm-code" for="federation-remove-code-{peer.fingerprint}">
+                      <span>{t('federation.code.label')}</span>
+                      <input
+                        id="federation-remove-code-{peer.fingerprint}"
+                        class="input mono"
+                        type="text"
+                        bind:value={removalCodes[peer.fingerprint]}
+                        autocomplete="off"
+                        autocapitalize="none"
+                        spellcheck="false"
+                        aria-describedby="federation-remove-code-hint-{peer.fingerprint}"
+                      />
+                      <span class="hint" id="federation-remove-code-hint-{peer.fingerprint}">{t('federation.code.hint')}</span>
+                    </label>
+                  {/if}
                   <button
                     class="btn btn-danger solid remove-confirm"
                     disabled={removalPending}
@@ -1359,6 +1412,20 @@
     font-size: 0.82rem;
     font-weight: 600;
     overflow-wrap: anywhere;
+  }
+
+  /* The code box takes its own line inside the confirmation: the question names the peer, and the
+     code is the second thing the reader needs before the destructive button. */
+  .confirm-code {
+    flex-basis: 100%;
+    display: grid;
+    gap: calc(4px * var(--dens));
+    font-size: 0.82rem;
+  }
+
+  .confirm-code .hint {
+    color: var(--text-2);
+    font-size: 0.76rem;
   }
 
   /* The header's two controls are one group, so they stay together instead of being spread
