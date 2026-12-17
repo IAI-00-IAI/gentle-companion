@@ -257,8 +257,6 @@ Network loss and daemon restarts reconnect automatically with bounded backoff. H
 
 ## Federation
 
-![Two Companion daemons, each with its own sessions, paired and exchanging a shared one](docs/federation.webp)
-
 Two Companion daemons can talk to each other. Each stays the owner of its own sessions; federation is
 a way to share some of them, not a way to merge the two machines.
 

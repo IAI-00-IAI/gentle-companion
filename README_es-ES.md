@@ -256,8 +256,6 @@ La pérdida de red y los reinicios del daemon se reconectan automáticamente con
 
 ## Federación
 
-![Dos daemons de Companion, cada uno con sus sesiones, emparejados e intercambiando una compartida](docs/federation.webp)
-
 Dos daemons de Companion pueden hablar entre ellos. Cada uno sigue siendo dueño de sus sesiones: la
 federación sirve para compartir algunas, no para fusionar las dos máquinas.
 
