@@ -32,18 +32,15 @@ test('the initial load asks for one page, not the whole log', () => {
 	);
 });
 
-test('older activity is requested by file offset, not by an entry id', () => {
-	// The cursor used to be `ActivityEntry.id`, and that was the cliff. `id` is a client counter
-	// starting at 1 in every process (ui/src/lib/activity.ts:15), not the daemon's `seq`: it tracks
-	// `seq` only while one refill produces entries in the order the server numbered them, and a
-	// second load or a `replayActivity` that restarts the counter breaks the coincidence. A page
-	// asked for at that number then reads a region of the history nobody is looking at.
-	//
-	// `before_offset` is a byte in the transcript, which Pi only appends to: the byte where a page
-	// begins keeps meaning that page. This is the assertion that used to pin `entry.id`.
-	assert.match(store, /params\.unshift\('before_offset=' \+ cursor\)/, 'paging back must send before_offset');
-	assert.match(store, /'limit=' \+ Companion\.ACTIVITY_PAGE/, 'before_offset must pair with limit');
-	assert.doesNotMatch(store, /'\/activity\?before=' \+ oldest/, 'a seq cursor must no longer be sent');
+test('older activity is walked by store seq first and by file offset after, never by an entry id', () => {
+	// The cursor used to be `ActivityEntry.id` (a client counter, not the daemon's seq). Then it
+	// was changed to jump straight to the byte cursor the first page offered (the archive
+	// frontier) — which skipped every entry the store held between that page and the frontier
+	// (Ricardo, 17 dic: ~2,5 h of feed missing). The rule now lives in activity-cursor.ts and
+	// walks the store by seq while the page carries `first_seq`, handing over to the byte offset
+	// only when the archive answers. Was: assert.match(store, /params\.unshift\('before_offset=' \+ cursor\)/).
+	assert.match(store, /activityCursorParam\(\{/, 'the cursor choice lives in activity-cursor.ts');
+	assert.match(store, /'limit=' \+ Companion\.ACTIVITY_PAGE/, 'every older page still pairs with limit');
 	assert.doesNotMatch(
 		store,
 		/\/activity\?since=/,
@@ -56,52 +53,31 @@ test('older activity is requested by file offset, not by an entry id', () => {
 	);
 });
 
-test('the cursor is the daemon\'s next_before_offset, carried per session', () => {
-	// Carried, not derived: the daemon answers with the byte where the page it just sent begins,
-	// which is exact by construction. The client stores it and sends it back as the next cursor.
-	assert.match(store, /activityCursor = new Map<string, number>\(\)/, 'one cursor per session');
-	assert.match(store, /this\.activityCursor\.set\(sessionId, next\)/, 'an offset page must update the cursor');
-	assert.match(store, /this\.activityCursor\.set\(sessionId, cursor\)/, 'the first page must keep its cursor');
-	assert.match(store, /if \(typeof cursor === 'number'\) params\.unshift\('before_offset=' \+ cursor\)/, 'no cursor yet means the parameter is omitted, and the daemon answers its default page');
-	// `first_seq` exists only on store pages; comparing it against 0 would check it on pages that
-	// carry no such field. The continuation rides on the offset instead.
-	assert.doesNotMatch(store, /\.first_seq\b/, 'first_seq is absent on archive pages, never a value to compare');
+test('the cursor is carried per session, by store seq while the page came from the store', () => {
+	// Was: this pinned `next_before_offset` as the only cursor and forbade reading `first_seq`.
+	// Both changed on 17 dic: `first_seq` is exactly the marker that says the page came from the
+	// store (the archive has no seq), and the walk must use seq before the frontier byte.
+	assert.match(store, /activityCursor = new Map<string, number>\(\)/, 'one byte cursor per session');
+	assert.match(store, /activitySeqCursor = new Map<string, number>\(\)/, 'one seq cursor per session');
+	assert.match(store, /adoptActivityCursor\(\{ byte: this\.activityCursor\.get\(sessionId\) \?\? null \}, log\)/, 'the first page adopts through the shared rule');
+	assert.match(store, /adoptActivityCursor\(\{ byte: this\.activityCursor\.get\(sessionId\) \?\? null \}, page\)/, 'an older page adopts through the same rule');
 });
 
 test('the cursor stops at the start of the file, and a zero offset claims nothing more', () => {
 	// `next_before_offset: 0` means the walk reached the start of the transcript. Reporting more
-	// after it would ask for a page that cannot be produced - the payload the daemon guarantees
-	// never arrives on purpose.
-	assert.match(
-		store,
-		/this\.activityOlder\.set\(sessionId, page\.hasMore === true && next > 0\)/,
-		'a zero offset must not leave the walk claiming more history'
-	);
+	// after it would ask for a page that cannot be produced. The rule moved into
+	// activity-cursor.ts: byte 0 is not a cursor (`next > 0`), and the caller stores what the rule
+	// returns. Was: assert.match(store, /this\.activityOlder\.set\(sessionId, page\.hasMore === true && next > 0\)/).
+	assert.match(store, /this\.activityOlder\.set\(sessionId, adopted\.older\)/, 'the page stores the rule\'s answer');
 	assert.match(store, /hasOlderActivity\(/, 'the chain still asks the store whether anything is left');
 });
 
 test('a page with no byte cursor falls back to the seq it reports, instead of stopping', () => {
 	// This assertion used to require the opposite: `typeof next !== 'number'` stopped the chain.
-	// That was the defect. A session that was already live when the daemon started never had its
-	// transcript read into the store, so no archive frontier exists and `next_before_offset` is
-	// null while `hasMore` is honestly true. Measured on a live session: `?limit=50` answered 50
-	// messages with `hasMore: true`, no cursor, `oldestSeq: 10236`, and `before=10236` then served
-	// the next 50 with no overlap. Reporting "nothing older" there was wrong.
-	assert.match(
-		store,
-		/else if \(typeof seqCursor === 'number'\) params\.unshift\('before=' \+ seqCursor\)/,
-		'the walk must send before=<seq> when there is no byte cursor'
-	);
-	assert.match(
-		store,
-		/const oldest = page\.oldestSeq;/,
-		'the seq continuation comes from the page itself, never guessed'
-	);
-	assert.match(
-		store,
-		/if \(typeof oldest !== 'number' \|\| oldest <= 1\)/,
-		'seq 1 is the start: asking before=1 answers nothing and would loop'
-	);
+	// The rule now lives in activity-cursor.ts and the tests in ui/tests/activity-seq-cursor.test.ts
+	// exercise it directly; here we only pin the two calls that reach it.
+	assert.match(store, /activityCursorParam\(\{/, 'the request cursor comes from the shared rule');
+	assert.match(store, /adoptActivityCursor\(\{ byte: this\.activityCursor\.get\(sessionId\) \?\? null \}, page\)/, 'the next cursor too');
 });
 
 test('the older-page gesture is a backfill chain, not a single fetch', () => {

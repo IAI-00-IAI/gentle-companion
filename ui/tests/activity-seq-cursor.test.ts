@@ -20,66 +20,64 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-/**
- * Mirrors the cursor rule in `companion.svelte.ts`.
- *
- * Duplicated here because the store class needs the browser's socket to instantiate; the rule is
- * three branches and this file exists to state them. If they drift, the e2e in
- * verify/feed-paging.sh is the check: it drives the real daemon.
- */
-function nextRequest(state: { byte: number | null; seq: number | null }): string {
-  if (state.byte !== null) return `before_offset=${state.byte}`;
-  if (state.seq !== null) return `before=${state.seq}`;
-  return '';
-}
+import { activityCursorParam as nextRequest, adoptActivityCursor as adopt } from '../src/lib/activity-cursor.ts';
 
-/** What the client should adopt after a page, given the page's own fields. */
-function adopt(
-  page: { hasMore?: boolean; next_before_offset?: number | null; oldestSeq?: number | null },
-  held: { byte: number | null }
-): { byte: number | null; seq: number | null; older: boolean } {
-  const next = page.next_before_offset;
-  if (typeof next === 'number') {
-    return { byte: next, seq: null, older: page.hasMore === true && next > 0 };
-  }
-  const oldest = page.oldestSeq;
-  if (typeof oldest !== 'number' || oldest <= 1) {
-    return { byte: null, seq: null, older: false };
-  }
-  return { byte: null, seq: oldest, older: page.hasMore === true && oldest > 1 };
-}
+// 17 dic: the rule moved to ui/src/lib/activity-cursor.ts and no longer mirrors a copy: the tests
+// import the module the store uses. What changed in the rule: a page that carries `first_seq` came
+// from the daemon's store and is walked by `seq` first; the byte cursor the store page also hands
+// back (the archive frontier) is only used once the store is exhausted or the archive itself
+// answers (a page without `first_seq`). Jumping to the frontier on the first page skipped every
+// entry the store held between the newest page and the frontier.
 
-test('the bug: a page with hasMore and no byte cursor still yields a usable cursor', () => {
-  // Exactly the answer measured on the live session.
-  const page = { hasMore: true, next_before_offset: null, oldestSeq: 192 };
-  const cursor = adopt(page, { byte: null });
+test('the bug: a store page with hasMore and no byte cursor still yields a usable seq cursor', () => {
+  // Exactly the answer measured on the live session (store page: it carries first_seq).
+  const page = { hasMore: true, next_before_offset: null, oldestSeq: 192, first_seq: 192 };
+  const cursor = adopt({ byte: null }, page);
   assert.equal(cursor.older, true, 'more exists and the reader must be able to reach it');
   assert.equal(cursor.seq, 192, 'the seq the page reported is the continuation');
   assert.equal(nextRequest(cursor), 'before=192', 'and it is sent as before=');
 });
 
-test('a byte cursor still wins when the archive answered', () => {
-  const cursor = adopt({ hasMore: true, next_before_offset: 4096 }, { byte: null });
+test('a store page with a frontier is walked by seq first, not by the byte offset', () => {
+  // The fix for the gap: the same page carries first_seq (store) and next_before_offset (frontier).
+  // The next request must stay in the store; the byte cursor is kept for when the store ends.
+  const page = { hasMore: true, next_before_offset: 4096, oldestSeq: 400, first_seq: 400 };
+  const cursor = adopt({ byte: null }, page);
+  assert.equal(cursor.seq, 400, 'the store comes first');
+  assert.equal(cursor.byte, 4096, 'the frontier is remembered for later');
+  assert.equal(nextRequest(cursor), 'before=400');
+  assert.equal(cursor.older, true);
+});
+
+test('an archive page (no first_seq) is walked by its byte cursor', () => {
+  const cursor = adopt({ byte: null }, { hasMore: true, next_before_offset: 4096 });
   assert.equal(cursor.byte, 4096);
-  assert.equal(cursor.seq, null, 'no two cursors at once');
+  assert.equal(cursor.seq, null);
   assert.equal(nextRequest(cursor), 'before_offset=4096');
 });
 
-test('reaching seq 1 ends the walk instead of looping on it', () => {
+test('when the store reaches seq 1 the frontier still lets the walk go on', () => {
+  const cursor = adopt({ byte: 4096 }, { hasMore: false, next_before_offset: 4096, oldestSeq: 1, first_seq: 1 });
+  assert.equal(cursor.seq, null);
+  assert.equal(cursor.older, true, 'the archive behind the frontier is still there');
+  assert.equal(nextRequest(cursor), 'before_offset=4096');
+});
+
+test('a store page with no frontier and seq 1 ends the walk', () => {
   // `before=1` would answer nothing, and asking again is a request that cannot produce data.
-  const cursor = adopt({ hasMore: false, next_before_offset: null, oldestSeq: 1 }, { byte: null });
+  const cursor = adopt({ byte: null }, { hasMore: false, next_before_offset: null, oldestSeq: 1, first_seq: 1 });
   assert.equal(cursor.older, false);
   assert.equal(cursor.seq, null);
 });
 
 test('a page that produced nothing and reports no cursor stops', () => {
-  const cursor = adopt({ hasMore: true, next_before_offset: null, oldestSeq: null }, { byte: null });
+  const cursor = adopt({ byte: null }, { hasMore: true, next_before_offset: null, oldestSeq: null });
   assert.equal(cursor.older, false, 'no cursor and no seq is not something to keep asking for');
 });
 
 test('an empty page claiming more does not become an infinite walk', () => {
   // The daemon reserves this combination for a real fault. A client must not spin on it.
-  assert.equal(adopt({ hasMore: true }, { byte: null }).older, false);
+  assert.equal(adopt({ byte: null }, { hasMore: true }).older, false);
 });
 
 test('the first page of a session with no cursors asks for the tail, not for offset 0', () => {
