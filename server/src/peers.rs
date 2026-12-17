@@ -308,12 +308,19 @@ fn write_peer_file(path: &Path, contents: &[u8]) -> Result<(), AddError> {
 }
 
 fn write_private_peer_file(path: &Path, contents: &[u8]) -> Result<(), AddError> {
-    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    use std::io::Write;
 
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    // Owner-only (0600) from creation on unix. Windows has no mode bits in `std`: the file
+    // inherits the directory's ACL, and this daemon does not tighten it here -- federation is
+    // still usable there, with the ACL the data directory already has.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
         .open(path)
         .map_err(|error| AddError::Write { message: format!("cannot write {}: {error}", path.display()) })?;
     file.write_all(contents)
