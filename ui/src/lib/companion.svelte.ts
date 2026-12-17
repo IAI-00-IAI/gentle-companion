@@ -6,7 +6,7 @@ import { commandReceipt, type CommandReceipt } from './model-controls.ts';
 import { toasts } from './toast.svelte.ts';
 import { LiveConnection, type Connection, type LiveSocket } from './connection.ts';
 export type { Connection } from './connection.ts';
-import { ApiError, WorkspaceConnectionError, unreachableMessage, workspaceRequest, type RequestTransport } from './workspace-connection.ts';
+import { ApiError, WorkspaceConnectionError, isCredentialRefusal, unreachableMessage, workspaceRequest, type RequestTransport } from './workspace-connection.ts';
 export { ApiError } from './workspace-connection.ts';
 import { readTunnelConfig, DEFAULT_TUNNEL_PORT, TUNNEL_ADDR_KEY, TUNNEL_PORT_KEY, type TunnelConfig } from './tailcat-tunnel.ts';
 import { createTunnelSocket, createTunnelTransport } from './tailcat-transport.ts';
@@ -368,7 +368,7 @@ class Companion {
       return await workspaceRequest<T>(path, { ...init, headers }, timeoutMs, responseType, this.effectiveTransport());
     } catch (error) {
       diag('req', `${path} FAILED: ${error instanceof Error ? error.message : String(error)}`);
-      if (error instanceof ApiError && error.status === 401 && this.remote && this.token === token && path !== '/api/pairing/claim') this.forget();
+      if (isCredentialRefusal(error) && this.remote && this.token === token && path !== '/api/pairing/claim') this.forget();
       else if (error instanceof WorkspaceConnectionError) this.unavailable(error.message);
       else if (error instanceof ApiError && error.status === 403 && path === '/api/sessions') {
         this.unavailable('The workspace denied this connection (HTTP 403). Open the current device URL and check the daemon’s allowed origins and device permissions.');
