@@ -222,8 +222,8 @@ $effect(() => { $langStore; });
   .pair {
     display: grid;
     grid-template-columns: auto minmax(0, 1fr);
-    gap: 28px;
-    padding: 24px;
+    gap: calc(28px * var(--dens));
+    padding: calc(24px * var(--dens));
     border-color: var(--accent-line);
   }
 
@@ -231,7 +231,7 @@ $effect(() => { $langStore; });
     position: relative;
     width: 220px;
     height: 220px;
-    padding: 10px;
+    padding: calc(10px * var(--dens));
     border-radius: var(--radius);
     background: #fff;
     box-shadow: 0 0 0 1px var(--border);
@@ -259,15 +259,15 @@ $effect(() => { $langStore; });
   .pair-copy {
     display: grid;
     align-content: start;
-    gap: 10px;
+    gap: calc(10px * var(--dens));
     min-width: 0;
   }
 
   .pair-copy ol {
     margin: 0;
-    padding-left: 20px;
+    padding-left: calc(20px * var(--dens));
     display: grid;
-    gap: 4px;
+    gap: calc(4px * var(--dens));
     color: var(--text-2);
   }
 
@@ -275,8 +275,8 @@ $effect(() => { $langStore; });
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 16px;
-    padding: 12px 14px;
+    gap: calc(16px * var(--dens));
+    padding: calc(12px * var(--dens)) calc(14px * var(--dens));
     border: 1px solid var(--accent-line);
     border-radius: var(--radius-sm);
     background: var(--accent-soft);
@@ -284,7 +284,7 @@ $effect(() => { $langStore; });
 
   .code-block > div {
     display: grid;
-    gap: 4px;
+    gap: calc(4px * var(--dens));
     min-width: 0;
   }
 
@@ -298,9 +298,9 @@ $effect(() => { $langStore; });
   .link-row {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: calc(8px * var(--dens));
     min-width: 0;
-    padding: 6px 6px 6px 12px;
+    padding: calc(6px * var(--dens)) calc(6px * var(--dens)) calc(6px * var(--dens)) calc(12px * var(--dens));
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
     background: var(--bg-sunken);
@@ -322,7 +322,7 @@ $effect(() => { $langStore; });
 
   .actions {
     display: flex;
-    gap: 8px;
+    gap: calc(8px * var(--dens));
   }
 
   .list-card {
@@ -338,8 +338,8 @@ $effect(() => { $langStore; });
   .devices li {
     display: flex;
     align-items: center;
-    gap: 14px;
-    padding: 14px 20px;
+    gap: calc(14px * var(--dens));
+    padding: calc(14px * var(--dens)) calc(20px * var(--dens));
     border-top: 1px solid var(--border);
   }
 
@@ -365,7 +365,7 @@ $effect(() => { $langStore; });
 
   .device-main {
     display: grid;
-    gap: 2px;
+    gap: calc(2px * var(--dens));
     flex: 1;
     min-width: 0;
   }
@@ -373,7 +373,7 @@ $effect(() => { $langStore; });
   .device-title {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: calc(10px * var(--dens));
     flex-wrap: wrap;
   }
 
@@ -383,7 +383,7 @@ $effect(() => { $langStore; });
 
   .device-actions {
     display: flex;
-    gap: 8px;
+    gap: calc(8px * var(--dens));
     flex: none;
   }
 
@@ -393,7 +393,7 @@ $effect(() => { $langStore; });
 
   .dialog {
     width: min(420px, calc(100vw - 32px));
-    padding: 22px;
+    padding: calc(22px * var(--dens));
     border: 1px solid var(--border-strong);
     border-radius: var(--radius-lg);
     background: var(--surface);
@@ -408,22 +408,22 @@ $effect(() => { $langStore; });
 
   .dialog form {
     display: grid;
-    gap: 10px;
+    gap: calc(10px * var(--dens));
   }
 
   .dialog-actions {
     display: flex;
     justify-content: flex-end;
-    gap: 8px;
-    margin-top: 8px;
+    gap: calc(8px * var(--dens));
+    margin-top: calc(8px * var(--dens));
   }
 
   @media (max-width: 760px) {
     .pair {
       grid-template-columns: minmax(0, 1fr);
       justify-items: center;
-      padding: 18px;
-      gap: 18px;
+      padding: calc(18px * var(--dens));
+      gap: calc(18px * var(--dens));
     }
 
     .qr {
@@ -433,7 +433,7 @@ $effect(() => { $langStore; });
 
     .devices li {
       flex-wrap: wrap;
-      padding: 14px 16px;
+      padding: calc(14px * var(--dens)) calc(16px * var(--dens));
     }
 
     .code-block {
@@ -448,7 +448,7 @@ $effect(() => { $langStore; });
 
     .device-actions {
       width: 100%;
-      padding-left: 52px;
+      padding-left: calc(52px * var(--dens));
     }
 
     .device-actions .btn {

@@ -492,7 +492,7 @@
     flex: 1;
     min-width: 0;
     display: grid;
-    gap: 4px;
+    gap: calc(4px * var(--dens));
   }
 
   .head-copy h2:focus-visible {
@@ -502,8 +502,8 @@
 
   .block {
     display: grid;
-    gap: 10px;
-    padding: 16px;
+    gap: calc(10px * var(--dens));
+    padding: calc(16px * var(--dens));
     border: 1px solid var(--border);
     border-radius: var(--radius);
     background: var(--surface-2);
@@ -518,8 +518,8 @@
      this daemon" but is not the same decision, so it is separated without pretending to be
      its own card. */
   .sub {
-    margin: 4px 0 0;
-    padding-top: 12px;
+    margin: calc(4px * var(--dens)) 0 0;
+    padding-top: calc(12px * var(--dens));
     border-top: 1px solid var(--border);
     font-size: 0.88rem;
   }
@@ -527,13 +527,13 @@
   .value {
     display: flex;
     align-items: flex-start;
-    gap: 10px;
+    gap: calc(10px * var(--dens));
     min-width: 0;
   }
 
   .value-copy {
     display: grid;
-    gap: 3px;
+    gap: calc(3px * var(--dens));
     min-width: 0;
     flex: 1;
   }
@@ -571,13 +571,13 @@
 
   .pairs {
     display: grid;
-    gap: 8px;
+    gap: calc(8px * var(--dens));
     margin: 0;
   }
 
   .pairs div {
     display: grid;
-    gap: 2px;
+    gap: calc(2px * var(--dens));
   }
 
   .pairs dt {
@@ -594,7 +594,7 @@
   .switch-field {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: calc(10px * var(--dens));
     min-height: 44px;
     cursor: pointer;
     font-weight: 600;
@@ -618,9 +618,9 @@
   .restart {
     display: flex;
     align-items: flex-start;
-    gap: 6px;
+    gap: calc(6px * var(--dens));
     margin: 0;
-    padding-left: 10px;
+    padding-left: calc(10px * var(--dens));
     border-left: 2px solid var(--accent-line);
     color: var(--text);
     font-size: 0.8rem;
@@ -635,9 +635,9 @@
      console saying what it could not get, never what it assumed. */
   .blocked {
     display: grid;
-    gap: 6px;
+    gap: calc(6px * var(--dens));
     justify-items: start;
-    padding: 12px;
+    padding: calc(12px * var(--dens));
     border: 1px solid var(--border-strong);
     border-radius: var(--radius-sm);
     background: var(--surface);
@@ -651,7 +651,7 @@
 
   .backend {
     display: block;
-    padding: 6px 8px;
+    padding: calc(6px * var(--dens)) calc(8px * var(--dens));
     border-radius: var(--radius-sm);
     background: var(--code-bg);
     color: var(--text-2);

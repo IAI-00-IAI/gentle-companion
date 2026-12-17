@@ -33,6 +33,19 @@ federado.
 - **S9** — Queda fuera de este plan lo que ya tiene trabajo abierto: contraste 1.73:1 y las seis
   de `axe` (`odd/tasks/accessibility.md`). Se enlaza, no se duplica.
 - **S10** — El orden es por valor/esfuerzo con el porqué escrito; lo que se descarta se justifica.
+- **S11** — Densidad proporcional en todos los modos de renderizado: un factor `--dens` sobre los
+  espaciados de la consola (`padding`, `margin`, `gap` en px en `ui/src/**`), aplicado con
+  `calc(Npx * var(--dens))`; compacto por defecto (`0.82`) y conmutable a cómodo (`1`).
+- **S12** — Fuera del factor: `min-width` y las áreas táctiles de 44px (`@media (pointer: coarse)`),
+  `%`, `auto`, `0`, `border-radius`, `height`, `width`, `font-size` de texto general y cualquier valor
+  dentro de `calc()`/`var()`/`clamp()`. **Enmienda (16 dic, Ricardo: «¿no le cambias los tamaños a
+  los botones…?»):** los controles SÍ entran: `min-height` de `.btn`/`.btn-sm`/`.btn-bento`/`.chip`/
+  `.segmented button`/`.input`/`.textarea` con `--dens`, y su `font-size` con un segundo factor más
+  suave `--dens-fs: 0.92` (0.82 dejaría 0.9rem en 11px); `.btn-icon` es cuadrado con la misma escala.
+- **S13** — El ajuste se persiste en `localStorage` (`pi-companion-density`) y el script de primer
+  pintado de `ui/src/app.html` lo aplica antes de pintar, igual que el tema; el control vive en
+  Ajustes, con claves i18n en `en` y `es`.
+- **S14** — `npm run check` y `npm run test:extension` en verde; `verify/feed-keys.sh` sigue pasando.
 
 ## Valoración
 
@@ -108,8 +121,10 @@ texto plano.
 - T4 — S4 — `?surface=gpui` y quién dibuja el chrome (acuerdo con gentle-shell-gpui). **Abierta:**
   Ricardo propone dos superficies (una sola y otra en gpui) o una vía de integración; decide
   después de ver opciones. [pendiente de decisión]
-- T5 — S4 — Densidad compact/comfortable. **Decidido: sí.** Ricardo: «se desaprovecha mucho el
-  espacio, especialmente en vista mobile, por lo que hay que optimizarla». [decidido, sin ejecutar]
+- T5 — S4,S11–S14 — Densidad proporcional en todos los modos de renderizado, rama `feat/density-compact`.
+  **Decidido: sí.** Ricardo: «se desaprovecha mucho el espacio, especialmente en vista mobile, por
+  lo que hay que optimizarla» y «no solo para mobile, para todos los modos de renderizado
+  (proporcional)». [en curso]
 - T6 — S4 — **Alias `--gc-*`** decidido (Ricardo: «como dices un alias sería suficiente, útil si va
   integrado en gpui»); limpiar los ~39 hex de componentes más adelante. [decidido, sin ejecutar]
 - T7 — S1,S7 — Medir el coste de virtualizar. **Hecho para el feed de texto**: 7,0 nodos/entrada
@@ -160,3 +175,18 @@ texto plano.
   entrada), 2.786 nodos en la página, y 0 frames perdidos (>25 ms) tanto en reposo como
   desplazando, a 16,3/16,6 ms de media. Con el cap de 300 entradas, virtualizar no tiene objetivo
   en el feed de texto; queda saber cuánto pesa una entrada de herramienta con código resaltado.
+
+- L10 — T5 implementado en `feat/density-compact` (commit `b821015`, rama publicada en `dev` y
+  `forgejo`; `main` sin tocar): 945 declaraciones de espaciado en 43 ficheros pasan a
+  `calc(Npx * var(--dens))`, `--dens` 0.82 por defecto y 1 en cómodo, control en Ajustes con
+  `pi-companion-density` y script de primer pintado en `app.html`. Medido en navegador: padding
+  12px → 9,84px y margin 8px → 6,56px en compacto a 375 y a 1280. Checks: `npm run check` 0/0,
+  `test:extension` 816/816, `ui:build`, `verify/feed-keys.sh`. Queda la prueba en pantalla de
+  Ricardo antes de mergear a `main`.
+
+- L11 — Segunda vuelta de densidad (commit siguiente): Ricardo no veía diferencia porque el primer
+  pase sólo movía `padding`/`margin`/`gap`. Ahora los controles también encogen: `--dens-fs` 0.92,
+  `.btn` min-height 36→29,5px y font-size 13,5→12,42px en compacto (cómodo idéntico al de antes),
+  `.btn-sm` 24,6px/11,3px, `.chip` 23,0px/11,0px, `.btn-icon` 36→29,5px cuadrado. El bloque
+  `@media (pointer: coarse)` sigue en 44/38px (objetivo táctil no es densidad). Checks: check 0/0,
+  test:extension 816/816, ui:build; medido en CDP a 375x812 con 300 entradas renderizadas.

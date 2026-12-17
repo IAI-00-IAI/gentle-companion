@@ -35,5 +35,5 @@ $effect(() => { $langStore; });
 
 <style>
   .bento { grid-template-columns: minmax(0, 1fr); }
-  .tile { display: grid; align-content: start; gap: 12px; }
+  .tile { display: grid; align-content: start; gap: calc(12px * var(--dens)); }
 </style>

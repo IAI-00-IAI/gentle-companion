@@ -319,26 +319,26 @@ $effect(() => { $langStore; });
   .pair {
     width: min(460px, 100%);
     display: grid;
-    gap: 12px;
-    padding: 28px;
+    gap: calc(12px * var(--dens));
+    padding: calc(28px * var(--dens));
   }
 
-  .pair img { border-radius: 15px; margin-bottom: 6px; }
-  form { display: grid; gap: 14px; margin-top: 6px; }
-  .field { display: grid; gap: 6px; }
+  .pair img { border-radius: 15px; margin-bottom: calc(6px * var(--dens)); }
+  form { display: grid; gap: calc(14px * var(--dens)); margin-top: calc(6px * var(--dens)); }
+  .field { display: grid; gap: calc(6px * var(--dens)); }
   .field label { font-weight: 600; }
   .pair-code { font: 700 1.2rem/1 var(--mono); letter-spacing: 0.16em; }
-  .scanner { display: grid; justify-items: center; gap: 10px; padding: 16px; border: 1px solid var(--border); border-radius: var(--clay-radius); background: var(--surface-2); }
-  .camera-permission { width: 100%; display: grid; gap: 10px; justify-items: start; }
-  .camera-permission p { margin: 2px 0 0; }
-  .camera-actions { display: flex; gap: 8px; flex-wrap: wrap; width: 100%; }
+  .scanner { display: grid; justify-items: center; gap: calc(10px * var(--dens)); padding: calc(16px * var(--dens)); border: 1px solid var(--border); border-radius: var(--clay-radius); background: var(--surface-2); }
+  .camera-permission { width: 100%; display: grid; gap: calc(10px * var(--dens)); justify-items: start; }
+  .camera-permission p { margin: calc(2px * var(--dens)) 0 0; }
+  .camera-actions { display: flex; gap: calc(8px * var(--dens)); flex-wrap: wrap; width: 100%; }
   .camera-actions .btn { min-height: 44px; }
   video { width: min(100%, 320px); max-height: 280px; border-radius: 14px; object-fit: cover; }
   .scan-canvas { display: none; }
-  .divider { display: flex; align-items: center; gap: 12px; color: var(--text-3); font-size: 0.82rem; }
+  .divider { display: flex; align-items: center; gap: calc(12px * var(--dens)); color: var(--text-3); font-size: 0.82rem; }
   .divider::before, .divider::after { content: ''; height: 1px; flex: 1; background: var(--border); }
   .error { color: var(--danger); font-size: 0.85rem; }
-  .small { display: flex; gap: 6px; font-size: 0.8rem; }
+  .small { display: flex; gap: calc(6px * var(--dens)); font-size: 0.8rem; }
 
-  @media (max-width: 480px) { .pair { padding: 22px; } }
+  @media (max-width: 480px) { .pair { padding: calc(22px * var(--dens)); } }
 </style>

@@ -87,13 +87,13 @@ $effect(() => { $langStore; });
 
 <style>
   .about-sheet { padding: 0; }
-  .head-copy { display: grid; gap: 4px; flex: 1; min-width: 0; }
-  .status-row { display: flex; align-items: center; gap: 10px; padding: 14px; border-radius: var(--radius); background: var(--bg-sunken); }
+  .head-copy { display: grid; gap: calc(4px * var(--dens)); flex: 1; min-width: 0; }
+  .status-row { display: flex; align-items: center; gap: calc(10px * var(--dens)); padding: calc(14px * var(--dens)); border-radius: var(--radius); background: var(--bg-sunken); }
   .status-row .badge { margin-left: auto; }
-  .details { display: grid; gap: 10px; margin: 18px 0 0; }
-  .detail { display: grid; gap: 5px; }
+  .details { display: grid; gap: calc(10px * var(--dens)); margin: calc(18px * var(--dens)) 0 0; }
+  .detail { display: grid; gap: calc(5px * var(--dens)); }
   dt { color: var(--text-2); font-size: 0.82rem; font-weight: 650; }
-  dd { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; margin: 0; }
+  dd { display: flex; align-items: center; justify-content: space-between; gap: calc(8px * var(--dens)); min-width: 0; margin: 0; }
   dd code { overflow-wrap: anywhere; color: var(--text); }
   dd button { flex: none; }
   .error { color: var(--danger); }

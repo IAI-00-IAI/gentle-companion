@@ -144,12 +144,39 @@
   --sidebar-collapsed: 68px;
   --tabbar: 64px;
   --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+  /* Density factor for the console's spacing (padding, margin, gap). Ricardo:
+     "se desaprovecha mucho el espacio, especialmente en vista mobile". Every
+     spacing declaration ships as calc(Npx * var(--dens)), so one attribute on
+     <html> rescales the whole UI and no rule knows which mode is active.
+     Compact is the default; comfortable is 1, i.e. the numbers as authored.
+     Touch targets are NOT part of this: min-width and the 44px touch sizes keep
+     their px. */
+  --dens: 0.82;
+  /* Second, milder factor, for the text of controls only (button, chip, segmented
+     and input labels). Ricardo: "¿no le cambias los tamaños a los botones para que
+     en la versión compacta sean más pequeños y/o alineados cuando sea posible?".
+     It cannot ride on --dens: 0.82 over 0.9rem lands at 11px, which is under the
+     12px floor a label needs to stay readable. 0.92 only trims ~1px, exactly the
+     nudge between "barely visible" and "too small". Body, headings, prose, feed
+     entries and code blocks keep their authored size. */
+  --dens-fs: 0.92;
   font-family: var(--font);
   font-size: 15px;
   line-height: 1.5;
   color: var(--text);
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
+}
+
+/* Written by lib/theme.svelte.ts and by the pre-paint script in app.html. */
+html[data-density='comfortable'] {
+  --dens: 1;
+  --dens-fs: 1;
+}
+
+html[data-density='compact'] {
+  --dens: 0.82;
+  --dens-fs: 0.92;
 }
 
 *,
@@ -272,7 +299,7 @@ pre,
   color: var(--accent);
   font-size: 1.1em;
   line-height: 1;
-  margin-left: 6px;
+  margin-left: calc(6px * var(--dens));
   font-family: var(--font);
 }
 
@@ -281,7 +308,7 @@ pre,
   width: 1px;
   height: 1px;
   padding: 0;
-  margin: -1px;
+  margin: calc(-1px * var(--dens));
   overflow: hidden;
   clip: rect(0, 0, 0, 0);
   white-space: nowrap;
@@ -329,14 +356,14 @@ pre,
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 8px;
-  min-height: 36px;
-  padding: 0 14px;
+  gap: calc(8px * var(--dens));
+  min-height: calc(36px * var(--dens));
+  padding: 0 calc(14px * var(--dens));
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-sm);
   background: var(--surface);
   color: var(--text);
-  font-size: 0.9rem;
+  font-size: calc(0.9rem * var(--dens-fs));
   font-weight: 550;
   text-decoration: none;
   white-space: nowrap;
@@ -400,13 +427,14 @@ pre,
 }
 
 .btn-sm {
-  min-height: 30px;
-  padding: 0 10px;
-  font-size: 0.82rem;
+  min-height: calc(30px * var(--dens));
+  padding: 0 calc(10px * var(--dens));
+  font-size: calc(0.82rem * var(--dens-fs));
 }
 
+/* Square: the width follows the same factor as .btn's min-height, so it stays square. */
 .btn-icon {
-  width: 36px;
+  width: calc(36px * var(--dens));
   padding: 0;
 }
 
@@ -415,14 +443,14 @@ pre,
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 10px;
-  min-height: 52px;
-  padding: 0 18px;
+  gap: calc(10px * var(--dens));
+  min-height: calc(52px * var(--dens));
+  padding: 0 calc(18px * var(--dens));
   border: 1px solid var(--border);
   border-radius: var(--radius-bento);
   background: var(--surface-2);
   color: var(--text);
-  font-size: 0.9rem;
+  font-size: calc(0.9rem * var(--dens-fs));
   font-weight: 600;
   text-align: left;
   text-decoration: none;
@@ -470,8 +498,8 @@ pre,
 .input,
 .textarea {
   width: 100%;
-  min-height: 40px;
-  padding: 9px 12px;
+  min-height: calc(40px * var(--dens));
+  padding: calc(9px * var(--dens)) calc(12px * var(--dens));
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-sm);
   background: var(--bg-sunken);
@@ -504,7 +532,7 @@ pre,
 
 .field {
   display: grid;
-  gap: 6px;
+  gap: calc(6px * var(--dens));
 }
 
 .field label,
@@ -525,8 +553,8 @@ pre,
 
 .segmented {
   display: inline-flex;
-  padding: 3px;
-  gap: 2px;
+  padding: calc(3px * var(--dens));
+  gap: calc(2px * var(--dens));
   border: 1px solid var(--border);
   border-radius: 10px;
   background: var(--bg-sunken);
@@ -535,14 +563,14 @@ pre,
 .segmented button {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  min-height: 30px;
-  padding: 0 12px;
+  gap: calc(6px * var(--dens));
+  min-height: calc(30px * var(--dens));
+  padding: 0 calc(12px * var(--dens));
   border: 0;
   border-radius: 7px;
   background: transparent;
   color: var(--text-2);
-  font-size: 0.85rem;
+  font-size: calc(0.85rem * var(--dens-fs));
   font-weight: 550;
   white-space: nowrap;
 }
@@ -569,15 +597,15 @@ pre,
 }
 
 .card-pad {
-  padding: 20px;
+  padding: calc(20px * var(--dens));
 }
 
 .card-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 16px 20px;
+  gap: calc(12px * var(--dens));
+  padding: calc(16px * var(--dens)) calc(20px * var(--dens));
   border-bottom: 1px solid var(--border);
 }
 
@@ -585,15 +613,15 @@ pre,
 .bento {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
-  gap: 14px;
+  gap: calc(14px * var(--dens));
 }
 
 .tile {
   display: grid;
   align-content: start;
-  gap: 10px;
+  gap: calc(10px * var(--dens));
   min-width: 0;
-  padding: 18px;
+  padding: calc(18px * var(--dens));
   border: 1px solid var(--border);
   border-radius: var(--radius-bento);
   background: var(--surface);
@@ -624,22 +652,22 @@ pre,
 .chips {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: calc(6px * var(--dens));
 }
 
 .chip {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: calc(6px * var(--dens));
   min-width: 0;
   max-width: 100%;
-  min-height: 28px;
-  padding: 0 11px;
+  min-height: calc(28px * var(--dens));
+  padding: 0 calc(11px * var(--dens));
   border: 1px solid var(--border);
   border-radius: 999px;
   background: var(--surface-2);
   color: var(--text-2);
-  font-size: 0.8rem;
+  font-size: calc(0.8rem * var(--dens-fs));
   font-weight: 550;
   white-space: nowrap;
 }
@@ -670,13 +698,13 @@ button.chip:hover {
 
 .chip.mono {
   font-family: var(--mono);
-  font-size: 0.76rem;
+  font-size: calc(0.76rem * var(--dens-fs));
 }
 
 .badge.count {
   min-width: 20px;
   height: 20px;
-  padding: 0 6px;
+  padding: 0 calc(6px * var(--dens));
   justify-content: center;
   border: 0;
   background: var(--accent);
@@ -725,7 +753,7 @@ button.chip:hover {
   flex: none;
   width: 40px;
   height: 4px;
-  margin: 10px auto 2px;
+  margin: calc(10px * var(--dens)) auto calc(2px * var(--dens));
   border-radius: 999px;
   background: var(--border-strong);
 }
@@ -734,8 +762,8 @@ button.chip:hover {
   flex: none;
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 8px 20px 12px;
+  gap: calc(10px * var(--dens));
+  padding: calc(8px * var(--dens)) calc(20px * var(--dens)) calc(12px * var(--dens));
 }
 
 .sheet-body {
@@ -743,8 +771,8 @@ button.chip:hover {
   min-height: 0;
   display: grid;
   align-content: start;
-  gap: 16px;
-  padding: 4px 20px 16px;
+  gap: calc(16px * var(--dens));
+  padding: calc(4px * var(--dens)) calc(20px * var(--dens)) calc(16px * var(--dens));
 }
 
 .sheet-foot {
@@ -752,7 +780,7 @@ button.chip:hover {
   display: grid;
   grid-auto-flow: column;
   grid-auto-columns: 1fr;
-  gap: 10px;
+  gap: calc(10px * var(--dens));
   padding: 12px 20px calc(14px + env(safe-area-inset-bottom));
   border-top: 1px solid var(--border);
   background: var(--surface-2);
@@ -780,9 +808,9 @@ button.chip:hover {
 .badge {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: calc(6px * var(--dens));
   height: 24px;
-  padding: 0 9px;
+  padding: 0 calc(9px * var(--dens));
   border: 1px solid var(--border);
   border-radius: 999px;
   background: var(--surface-2);
@@ -870,9 +898,9 @@ button.chip:hover {
 .page {
   width: min(1180px, 100%);
   margin: 0 auto;
-  padding: 28px 32px 48px;
+  padding: calc(28px * var(--dens)) calc(32px * var(--dens)) calc(48px * var(--dens));
   display: grid;
-  gap: 24px;
+  gap: calc(24px * var(--dens));
   align-content: start;
 }
 
@@ -895,12 +923,12 @@ button.chip:hover {
   display: flex;
   align-items: flex-end;
   justify-content: space-between;
-  gap: 16px;
+  gap: calc(16px * var(--dens));
   flex-wrap: wrap;
 }
 
 .page-head p {
-  margin-top: 6px;
+  margin-top: calc(6px * var(--dens));
   color: var(--text-2);
   max-width: 62ch;
 }
@@ -908,8 +936,8 @@ button.chip:hover {
 .empty {
   display: grid;
   justify-items: center;
-  gap: 10px;
-  padding: 48px 24px;
+  gap: calc(10px * var(--dens));
+  padding: calc(48px * var(--dens)) calc(24px * var(--dens));
   text-align: center;
   color: var(--text-2);
 }
@@ -935,7 +963,7 @@ button.chip:hover {
 kbd {
   font-family: var(--mono);
   font-size: 0.78em;
-  padding: 1px 6px;
+  padding: calc(1px * var(--dens)) calc(6px * var(--dens));
   border: 1px solid var(--border-strong);
   border-bottom-width: 2px;
   border-radius: 5px;
@@ -948,8 +976,8 @@ kbd {
   }
 
   .page {
-    padding: 20px 16px 32px;
-    gap: 18px;
+    padding: calc(20px * var(--dens)) calc(16px * var(--dens)) calc(32px * var(--dens));
+    gap: calc(18px * var(--dens));
   }
 }
 

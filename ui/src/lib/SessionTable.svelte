@@ -60,27 +60,27 @@ $effect(() => { $langStore; });
 <style>
   .session-table { min-width: 0; overflow: hidden; border-radius: 20px; background: var(--surface); }
   table { width: 100%; table-layout: fixed; border-collapse: collapse; text-align: left; }
-  th { padding: 14px 16px; background: var(--surface-2); color: var(--text-2); font-size: 0.74rem; font-weight: 650; letter-spacing: 0.03em; }
+  th { padding: calc(14px * var(--dens)) calc(16px * var(--dens)); background: var(--surface-2); color: var(--text-2); font-size: 0.74rem; font-weight: 650; letter-spacing: 0.03em; }
   th:nth-child(1) { width: 29%; }
   th:nth-child(2) { width: 27%; }
   th:nth-child(3) { width: 18%; }
   th:nth-child(4) { width: 14%; }
   th:nth-child(5) { width: 12%; }
-  td { padding: 14px 16px; border-top: 1px solid var(--border); vertical-align: middle; min-width: 0; overflow-wrap: anywhere; }
+  td { padding: calc(14px * var(--dens)) calc(16px * var(--dens)); border-top: 1px solid var(--border); vertical-align: middle; min-width: 0; overflow-wrap: anywhere; }
   /* The title link stretches over the row, so the whole row opens the session. */
   tbody tr { position: relative; cursor: pointer; transition: background-color 150ms var(--ease); }
   tbody tr:has(.session-title:focus-visible) { outline: 2px solid var(--accent); outline-offset: -2px; }
   .session-title::after { content: ''; position: absolute; inset: 0; z-index: 1; }
   tbody tr:hover .session-title { color: var(--accent-text); }
   tbody tr:hover { background: var(--surface-2); }
-  .session-title { outline: none; display: block; padding: 4px 0; min-height: 32px; color: var(--text); font-weight: 650; line-height: 1.4; text-decoration: none; }
+  .session-title { outline: none; display: block; padding: calc(4px * var(--dens)) 0; min-height: 32px; color: var(--text); font-weight: 650; line-height: 1.4; text-decoration: none; }
   .session-title:hover { color: var(--accent-text); }
-  .short-title, .effort { display: block; margin-top: 4px; color: var(--text-2); font-size: 0.76rem; line-height: 1.45; }
-  .workspace { display: flex; align-items: flex-start; gap: 8px; color: var(--text-2); }
-  .workspace :global(svg) { flex: none; margin-top: 3px; }
+  .short-title, .effort { display: block; margin-top: calc(4px * var(--dens)); color: var(--text-2); font-size: 0.76rem; line-height: 1.45; }
+  .workspace { display: flex; align-items: flex-start; gap: calc(8px * var(--dens)); color: var(--text-2); }
+  .workspace :global(svg) { flex: none; margin-top: calc(3px * var(--dens)); }
   .workspace code { min-width: 0; font-size: 0.76rem; line-height: 1.55; overflow-wrap: anywhere; }
   .model { font-size: 0.82rem; line-height: 1.5; }
-  .question-count { display: inline-flex; align-items: center; gap: 6px; margin-top: 5px; color: var(--accent-text); font-size: 0.76rem; }
+  .question-count { display: inline-flex; align-items: center; gap: calc(6px * var(--dens)); margin-top: calc(5px * var(--dens)); color: var(--accent-text); font-size: 0.76rem; }
   .question-count :global(svg) { flex: none; }
   .badge { max-width: 100%; }
   .action-cell { text-align: right; }
@@ -89,38 +89,38 @@ $effect(() => { $langStore; });
   @media (max-width: 1100px) {
     .session-table { border: 0; background: none; box-shadow: none; overflow: visible; }
     table, tbody { display: block; }
-    thead { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-    tbody { display: grid; gap: 12px; }
-    tr { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px 16px; padding: 16px; border: 1px solid var(--border); border-radius: 20px; background: var(--surface); box-shadow: var(--clay-raised); }
+    thead { position: absolute; width: 1px; height: 1px; padding: 0; margin: calc(-1px * var(--dens)); overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+    tbody { display: grid; gap: calc(12px * var(--dens)); }
+    tr { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: calc(12px * var(--dens)) calc(16px * var(--dens)); padding: calc(16px * var(--dens)); border: 1px solid var(--border); border-radius: 20px; background: var(--surface); box-shadow: var(--clay-raised); }
     td { display: block; padding: 0; border: 0; }
-    td[data-label]::before { content: attr(data-label); display: block; margin-bottom: 5px; color: var(--text-3); font-size: 0.7rem; font-weight: 650; letter-spacing: 0.03em; }
+    td[data-label]::before { content: attr(data-label); display: block; margin-bottom: calc(5px * var(--dens)); color: var(--text-3); font-size: 0.7rem; font-weight: 650; letter-spacing: 0.03em; }
     .session-cell { grid-column: 1; grid-row: 1; }
     .session-cell::before { display: none !important; }
     /* Status pinned top-right next to the title. */
     .state-cell { grid-column: 2; grid-row: 1; justify-self: end; }
     .state-cell::before { display: none !important; }
     .model-cell { grid-column: 1 / -1; }
-    .session-title { min-height: 44px; display: flex; align-items: center; padding: 2px 0; font-size: 1rem; }
+    .session-title { min-height: 44px; display: flex; align-items: center; padding: calc(2px * var(--dens)) 0; font-size: 1rem; }
     .workspace-cell { grid-column: 1 / -1; }
-    .state-cell { align-self: start; padding-top: 8px; }
+    .state-cell { align-self: start; padding-top: calc(8px * var(--dens)); }
     .action-cell { display: none; }
   }
 
   .mobile-session-cards { display: none; }
   @media (max-width: 1100px) {
     .session-table { display: none; }
-    .mobile-session-cards { display: grid; gap: 12px; min-width: 0; }
-    .mobile-session-card { display: grid; gap: 14px; min-width: 0; padding: 18px; border: 1px solid var(--border); border-radius: 20px; background: var(--surface); color: var(--text); text-decoration: none; box-shadow: var(--clay-raised); }
+    .mobile-session-cards { display: grid; gap: calc(12px * var(--dens)); min-width: 0; }
+    .mobile-session-card { display: grid; gap: calc(14px * var(--dens)); min-width: 0; padding: calc(18px * var(--dens)); border: 1px solid var(--border); border-radius: 20px; background: var(--surface); color: var(--text); text-decoration: none; box-shadow: var(--clay-raised); }
     .mobile-session-card:hover { background: var(--surface-2); border-color: var(--accent-line); }
     .mobile-session-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
-    .mobile-session-head { display: flex; justify-content: space-between; align-items: start; flex-wrap: wrap; gap: 10px; }
-    .mobile-session-name { display: grid; gap: 5px; flex: 1; min-width: 120px; }
+    .mobile-session-head { display: flex; justify-content: space-between; align-items: start; flex-wrap: wrap; gap: calc(10px * var(--dens)); }
+    .mobile-session-name { display: grid; gap: calc(5px * var(--dens)); flex: 1; min-width: 120px; }
     .mobile-session-name strong { font-size: .98rem; line-height: 1.4; overflow-wrap: anywhere; }
     .mobile-session-head > .badge { flex: none; }
-    .mobile-session-path { display: flex; align-items: start; gap: 8px; color: var(--text-2); font-size: .77rem; min-width: 0; }
+    .mobile-session-path { display: flex; align-items: start; gap: calc(8px * var(--dens)); color: var(--text-2); font-size: .77rem; min-width: 0; }
     .mobile-session-path :global(svg) { flex: none; color: var(--accent-text); }
     .mobile-session-path code { white-space: normal; overflow-wrap: anywhere; }
-    .mobile-session-bottom { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-top: 12px; border-top: 1px solid var(--border); color: var(--text-2); font-size: .78rem; }
+    .mobile-session-bottom { display: flex; align-items: center; justify-content: space-between; gap: calc(10px * var(--dens)); padding-top: calc(12px * var(--dens)); border-top: 1px solid var(--border); color: var(--text-2); font-size: .78rem; }
     .mobile-session-model { min-width: 0; overflow-wrap: anywhere; }
     .mobile-session-arrow { flex: none; display: grid; place-items: center; width: 32px; height: 32px; border-radius: 50%; background: var(--surface-2); }
   }

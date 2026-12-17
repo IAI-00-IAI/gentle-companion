@@ -219,24 +219,24 @@
 <style>
   .operations {
     display: grid;
-    gap: 8px;
-    margin: 0 0 16px;
+    gap: calc(8px * var(--dens));
+    margin: 0 0 calc(16px * var(--dens));
     padding: 0;
     border: 0;
     min-width: 0;
   }
 
   .operations legend {
-    padding: 0 0 8px;
+    padding: 0 0 calc(8px * var(--dens));
     font-size: 0.8125rem;
     color: var(--text-2);
   }
 
   .option {
     display: flex;
-    gap: 10px;
+    gap: calc(10px * var(--dens));
     align-items: flex-start;
-    padding: 10px;
+    padding: calc(10px * var(--dens));
     border: 1px solid var(--border-1);
     border-radius: 10px;
     cursor: pointer;
@@ -249,7 +249,7 @@
 
   .option-text {
     display: grid;
-    gap: 2px;
+    gap: calc(2px * var(--dens));
   }
 
   .option-text .muted {
@@ -259,10 +259,10 @@
 
   .code-block {
     display: grid;
-    gap: 6px;
+    gap: calc(6px * var(--dens));
     justify-items: start;
-    margin: 0 0 16px;
-    padding: 14px;
+    margin: 0 0 calc(16px * var(--dens));
+    padding: calc(14px * var(--dens));
     border: 1px solid var(--border-1);
     border-radius: 12px;
     background: var(--surface);
@@ -296,9 +296,9 @@
 
   .rules {
     display: grid;
-    gap: 6px;
-    margin: 0 0 16px;
-    padding-left: 18px;
+    gap: calc(6px * var(--dens));
+    margin: 0 0 calc(16px * var(--dens));
+    padding-left: calc(18px * var(--dens));
     color: var(--text-2);
     font-size: 0.875rem;
   }

@@ -84,19 +84,19 @@ $effect(() => { $langStore; });
 {/if}
 
 <style>
-  .connection-notice { flex: none; display: flex; flex-direction: column; padding: 0 16px; border-bottom: 1px solid var(--border); background: var(--accent-soft); }
-  .notice-head { display: flex; align-items: center; gap: 10px; width: 100%; padding: 10px 0; background: none; border: none; font: inherit; color: inherit; text-align: left; cursor: pointer; min-height: 44px; }
+  .connection-notice { flex: none; display: flex; flex-direction: column; padding: 0 calc(16px * var(--dens)); border-bottom: 1px solid var(--border); background: var(--accent-soft); }
+  .notice-head { display: flex; align-items: center; gap: calc(10px * var(--dens)); width: 100%; padding: calc(10px * var(--dens)) 0; background: none; border: none; font: inherit; color: inherit; text-align: left; cursor: pointer; min-height: 44px; }
   .notice-head :global(svg) { flex: none; color: var(--accent-text); }
   .notice-head strong { flex: 1; font-size: 0.85rem; }
   .chev { flex: none; opacity: 0.7; }
-  .connection-notice:not(.collapsed) { padding-bottom: 12px; }
+  .connection-notice:not(.collapsed) { padding-bottom: calc(12px * var(--dens)); }
   .copy { min-width: 0; font-size: 0.85rem; }
-  .copy p { margin: 0 0 3px; overflow-wrap: anywhere; }
-  .muted { margin-top: 4px; font-size: 0.8rem; }
-  .copy button { min-height: 44px; margin-right: 8px; margin-top: 6px; }
-  details { margin-top: 6px; }
-  summary { cursor: pointer; width: fit-content; min-height: 32px; padding: 5px 0; font-weight: 600; }
-  ul { margin: 6px 0; padding-left: 20px; }
-  li { margin-bottom: 4px; }
-  @media (max-width: 420px) { .connection-notice { padding: 0 10px; } .connection-notice:not(.collapsed) { padding-bottom: 10px; } }
+  .copy p { margin: 0 0 calc(3px * var(--dens)); overflow-wrap: anywhere; }
+  .muted { margin-top: calc(4px * var(--dens)); font-size: 0.8rem; }
+  .copy button { min-height: 44px; margin-right: calc(8px * var(--dens)); margin-top: calc(6px * var(--dens)); }
+  details { margin-top: calc(6px * var(--dens)); }
+  summary { cursor: pointer; width: fit-content; min-height: 32px; padding: calc(5px * var(--dens)) 0; font-weight: 600; }
+  ul { margin: calc(6px * var(--dens)) 0; padding-left: calc(20px * var(--dens)); }
+  li { margin-bottom: calc(4px * var(--dens)); }
+  @media (max-width: 420px) { .connection-notice { padding: 0 calc(10px * var(--dens)); } .connection-notice:not(.collapsed) { padding-bottom: calc(10px * var(--dens)); } }
 </style>
