@@ -69,7 +69,7 @@ export function permissionModeCommand(mode: PermissionMode) {
 
 export type CommandReceipt = { status: 'accepted' | 'rejected'; message?: string };
 
-export type PermissionDisplay = { icon: 'sparkle' | 'rocket' | 'flame'; labelKey: string; accent: boolean };
+export type PermissionDisplay = { icon: 'sparkle' | 'rocket' | 'flame' | 'shield'; labelKey: string; accent: boolean };
 
 /**
  * How a permission mode looks at a glance, or `null` when it must draw nothing.
@@ -79,6 +79,10 @@ export type PermissionDisplay = { icon: 'sparkle' | 'rocket' | 'flame'; labelKey
  */
 export function permissionDisplay(mode: PermissionMode | null | undefined): PermissionDisplay | null {
   switch (mode) {
+    case 'normal':
+      // Reported normal gets its own neutral chip: without one, a session on normal had no
+      // control at all and there was no way to reach yolo from it. Absent stays null.
+      return { icon: 'shield', labelKey: PERMISSION_LABELS.normal, accent: false };
     case 'auto':
       return { icon: 'sparkle', labelKey: PERMISSION_LABELS.auto, accent: false };
     case 'yolo':
