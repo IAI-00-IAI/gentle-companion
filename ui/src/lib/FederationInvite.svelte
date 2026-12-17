@@ -94,6 +94,15 @@
   let acceptEndpoint = $state('');
 
   /**
+   * The authorization code that authorizes this acceptance from a paired device.
+   *
+   * The daemon asks for one on the federation writes made from a remote console, so the box is
+   * rendered only where `companion.remote` (see the markup below). Empty is a legitimate submit:
+   * the daemon's 401 names the remedy, and that sentence is shown as it arrived.
+   */
+  let acceptCode = $state('');
+
+  /**
    * Why this console refuses to send an empty address, when the invitation carried none (S31).
    *
    * Kept apart from `localRefusal` so it can be marked on the field it is about: a sentence three
@@ -197,6 +206,10 @@
       const payload: Record<string, unknown> = { invitation: parsed.invite };
       if (label !== '') payload.label = label;
       if (endpoint !== '') payload.endpoint = endpoint;
+      // Same rule as the enrolment form: this one write from a paired device needs a code issued on
+      // the computer, and the local console is never asked for one. Empty sends nothing, so the
+      // daemon's own 401 is the sentence the reader sees.
+      if (companion.remote && acceptCode.trim() !== '') payload.code = acceptCode.trim();
       const peer = await companion.request<Peer>('/api/federation/invite', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -257,6 +270,7 @@
     invitationText = '';
     acceptLabel = '';
     acceptEndpoint = '';
+    acceptCode = '';
     endpointRefusal = '';
     refusal = null;
     localRefusal = '';
@@ -468,6 +482,26 @@
           <span class="field-refusal" role="alert">{endpointRefusal}</span>
         {/if}
       </label>
+
+      <!-- Remote only, same reason as the enrolment form: the daemon asks a paired device for a
+           code on this write, and the local console runs on the operator's own machine. An empty
+           box submits; the daemon's 401 says what is missing and where to create it. -->
+      {#if companion.remote}
+        <label class="field" for="federation-invite-code">
+          <span>{t('federation.code.label')}</span>
+          <input
+            id="federation-invite-code"
+            type="text"
+            class="mono"
+            bind:value={acceptCode}
+            autocomplete="off"
+            autocapitalize="none"
+            spellcheck="false"
+            aria-describedby="federation-invite-code-hint"
+          />
+          <span class="hint" id="federation-invite-code-hint">{t('federation.code.hint')}</span>
+        </label>
+      {/if}
 
       <div class="row">
         <button type="submit" class="btn btn-primary" disabled={accepting}>

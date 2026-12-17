@@ -516,6 +516,11 @@ const messages: Record<Locale, MessageSet> = {
     'federation.notRegistry.body': 'The daemon answered, but with a page instead of a peer list. That usually means this route is not open to this device yet, and it is not the same as a registry with no peers.',
     'federation.notRegistry.denied': 'The daemon refused this device. It looked at the request and said no, which is different from an empty registry: nothing was read.',
     'federation.error.body': 'The console asked the daemon for the federation peers and the request failed.',
+    // The code a paired device needs for one federation write (invite, accept, remove). It belongs
+    // to the remote surface: the machine that issues it never shows these, and the machine that
+    // shows them never issues one.
+    'federation.code.label': 'Authorization code',
+    'federation.code.hint': 'Issued on the computer, in its Federation screen, for this one action. It expires, and it is spent once it is used.',
     'federation.retry': 'Try again',
     'federation.panel.open': 'Federation settings',
     'federation.panel.eyebrow': 'Federation settings',
@@ -1938,6 +1943,10 @@ const messages: Record<Locale, MessageSet> = {
     'federation.notRegistry.body': 'El daemon respondió, pero con una página en vez de una lista de peers. Normalmente significa que esta ruta todavía no está abierta a este dispositivo, y no es lo mismo que un registro sin peers.',
     'federation.notRegistry.denied': 'El daemon rechazó a este dispositivo. Miró la petición y dijo que no, que es distinto de un registro vacío: no se leyó nada.',
     'federation.error.body': 'La consola pidió los peers de federación al daemon y la petición falló.',
+    // El código que un dispositivo emparejado necesita para una escritura de federación. Se emite
+    // en el nodo administrador y se teclea en el otro: por eso aquí se habla del nodo, no del peer.
+    'federation.code.label': 'Código de autorización',
+    'federation.code.hint': 'Se emite en el nodo administrador, en su pantalla de Federación, para esta acción y ninguna otra. Caduca, y se gasta en cuanto se usa.',
     'federation.retry': 'Reintentar',
     'federation.panel.open': 'Ajustes de federación',
     'federation.panel.eyebrow': 'Ajustes de federación',
