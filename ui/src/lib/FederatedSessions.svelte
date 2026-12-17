@@ -447,8 +447,12 @@
             {:else if row.sessions !== null && row.sessions.length > 0}
               <ul class="session-grants">
                 {#each row.sessions as session (session.id)}
+                  {@const grantName = candidates.find((c) => c.id === session.id)?.name ?? null}
                   <li>
-                    <span class="mono session-name">{shortId(session.id)}</span>
+                    <span class="session-name">
+                      <span>{grantName ?? shortId(session.id)}</span>
+                      {#if grantName}<span class="subtle mono id-tail">{shortId(session.id)}</span>{/if}
+                    </span>
                     <span class="badge level" class:write={session.level === 'write'}>{t(sessionLevelKey(session.level), { peer: nameOf(row.fingerprint) })}</span>
                   </li>
                 {/each}
