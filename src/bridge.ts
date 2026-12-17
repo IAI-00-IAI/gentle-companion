@@ -377,7 +377,7 @@ export class CompanionBridge implements AskChannel {
     this.closed = true;
     this.permissionModeStop?.();
     this.permissionModeStop = undefined;
-    this.permissionModeAdapter?.dispose?.();
+    this.permissionModeAdapter?.dispose();
     this.permissionModeAdapter = undefined;
     this.restoreDialogs?.();
     this.restoreDialogs = undefined;
@@ -603,9 +603,9 @@ export class CompanionBridge implements AskChannel {
     const ctx = this.ctx;
     this.permissionModeProbe = discoverPermissionMode(this.pi, ctx).then(adapter => {
       this.permissionModeProbe = undefined;
-      if (!adapter || this.closed) { adapter?.dispose?.(); return; }
+      if (!adapter || this.closed) { adapter?.dispose(); return; }
       this.permissionModeAdapter = adapter;
-      this.permissionModeStop = adapter.observe?.(() => void this.publishPermissionMode());
+      this.permissionModeStop = adapter.observe(() => void this.publishPermissionMode());
       void this.publishPermissionMode();
     });
   }
