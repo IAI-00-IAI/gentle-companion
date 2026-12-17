@@ -1,5 +1,6 @@
 import { MAX_ENTRIES, reduceBridgeMessage, replayActivity, type ActivityEntry } from './activity.ts';
 import { mergeActivityById } from './activity-merge.ts';
+import { activityCursorParam, adoptActivityCursor } from './activity-cursor.ts';
 import { sortSessions } from './format.ts';
 import { retainUsageSnapshots, type UsageSnapshot } from './usage.ts';
 import { commandReceipt, type CommandReceipt } from './model-controls.ts';
@@ -411,21 +412,14 @@ class Companion {
       // session began here, so it must not clear the "older available" flag - nor the
       // cursor, which would claim the walk had reached the start of the file.
       if (fresh.length > 0) {
-        this.activityOlder.set(sessionId, log.hasMore === true);
-        // Keep the cursor this first page returns. It is where the archive begins, so it is the
-        // highest offset the walk started from; a refetch answers with the newest page again,
-        // and adopting its (higher) cursor after the reader has already paged back would make
-        // the next gesture re-read pages that are on screen. Hence: the lower one wins.
-        const cursor = log.next_before_offset;
-        if (typeof cursor === 'number') {
-          const held = this.activityCursor.get(sessionId);
-          if (held === undefined || cursor < held) this.activityCursor.set(sessionId, cursor);
-        } else {
-          // No byte cursor: this session's store was never backed by a transcript read, so the
-          // only usable continuation is the seq the page itself reports.
-          const oldest = log.oldestSeq;
-          if (typeof oldest === 'number' && oldest > 1) this.activitySeqCursor.set(sessionId, oldest);
-        }
+        // The cursor rule lives in activity-cursor.ts: the store is walked by `seq` first (the
+        // page carries `first_seq`), and only an archive answer (no `first_seq`) hands over the
+        // byte cursor. See the module header for the gap this closes.
+        const adopted = adoptActivityCursor({ byte: this.activityCursor.get(sessionId) ?? null }, log);
+        if (adopted.byte !== null) this.activityCursor.set(sessionId, adopted.byte);
+        if (adopted.seq !== null) this.activitySeqCursor.set(sessionId, adopted.seq);
+        else this.activitySeqCursor.delete(sessionId);
+        this.activityOlder.set(sessionId, adopted.older);
       }
       // Never take away what is already rendered: a refetch adds. See activity-merge.ts.
       // A refetch brings newer entries at the bottom: if the window is full, the oldest are the
@@ -468,11 +462,12 @@ class Companion {
       // counter, which `merge_delta` can renumber, and it stops at the frontier of the store.
       // With no cursor stored yet the parameter is omitted, and the daemon answers its default
       // page - the tail - which is what the first gesture after an open gets.
-      const cursor = this.activityCursor.get(sessionId);
-      const seqCursor = this.activitySeqCursor.get(sessionId);
+      const cursorParam = activityCursorParam({
+        byte: this.activityCursor.get(sessionId) ?? null,
+        seq: this.activitySeqCursor.get(sessionId) ?? null,
+      });
       const params = ['limit=' + Companion.ACTIVITY_PAGE];
-      if (typeof cursor === 'number') params.unshift('before_offset=' + cursor);
-      else if (typeof seqCursor === 'number') params.unshift('before=' + seqCursor);
+      if (cursorParam !== '') params.unshift(cursorParam);
       const page = await this.request<{
         seq: number; messages: unknown[]; hasMore?: boolean; next_before_offset?: number; oldestSeq?: number;
       }>('/api/sessions/' + encodeURIComponent(sessionId) + '/activity?' + params.join('&'));
@@ -488,22 +483,6 @@ class Companion {
       // `hasMore` says. The daemon already refuses to claim more from offset 0; stating it here too
       // costs one comparison and keeps a daemon that ever disagreed from asking for a page that
       // cannot exist.
-      const next = page.next_before_offset;
-      if (typeof next !== 'number') {
-        // No byte cursor. The store can still answer by seq, and that is the only continuation a
-        // session without an archive frontier has.
-        const oldest = page.oldestSeq;
-        if (typeof oldest !== 'number' || oldest <= 1) {
-          // Genuinely at the start of what this source holds.
-          this.activityOlder.set(sessionId, false);
-          this.activitySeqCursor.delete(sessionId);
-          return false;
-        }
-        this.activitySeqCursor.set(sessionId, oldest);
-        this.activity = { ...this.activity, [sessionId]: mergeActivityById(older, current, MAX_ENTRIES, 'newest') };
-        this.activityOlder.set(sessionId, page.hasMore === true && oldest > 1);
-        return true;
-      }
       // Prepend, and let the merge do it: it keeps what is already rendered and only adds what is
       // not (activity-merge.ts). A page that overlaps what we hold costs nothing here; a page
       // that replaced the feed would lose the reader's place.
@@ -512,9 +491,12 @@ class Companion {
       // would throw away the page just fetched before it could be read, and the walk would go
       // nowhere while claiming to work.
       this.activity = { ...this.activity, [sessionId]: mergeActivityById(older, current, MAX_ENTRIES, 'newest') };
-      this.activityCursor.set(sessionId, next);
-      this.activityOlder.set(sessionId, page.hasMore === true && next > 0);
-      return true;
+      const adopted = adoptActivityCursor({ byte: this.activityCursor.get(sessionId) ?? null }, page);
+      if (adopted.byte !== null) this.activityCursor.set(sessionId, adopted.byte);
+      if (adopted.seq !== null) this.activitySeqCursor.set(sessionId, adopted.seq);
+      else this.activitySeqCursor.delete(sessionId);
+      this.activityOlder.set(sessionId, adopted.older);
+      return adopted.older;
     } finally {
       this.activityLoadingOlder.delete(sessionId);
     }

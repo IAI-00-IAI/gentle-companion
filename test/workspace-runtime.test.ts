@@ -17,6 +17,7 @@ const source = runeModule('../ui/src/lib/companion.svelte.ts', '\nexport { Compa
   .replaceAll("'./connection.ts'", JSON.stringify(new URL('../ui/src/lib/connection.ts', import.meta.url).href))
   .replaceAll("'./activity.ts'", JSON.stringify(new URL('../ui/src/lib/activity.ts', import.meta.url).href))
   .replaceAll("'./activity-merge.ts'", JSON.stringify(new URL('../ui/src/lib/activity-merge.ts', import.meta.url).href))
+  .replaceAll("'./activity-cursor.ts'", JSON.stringify(new URL('../ui/src/lib/activity-cursor.ts', import.meta.url).href))
   .replaceAll("'./format.ts'", JSON.stringify(new URL('../ui/src/lib/format.ts', import.meta.url).href))
   .replaceAll("'./usage.ts'", JSON.stringify(new URL('../ui/src/lib/usage.ts', import.meta.url).href))
   .replaceAll("'./model-controls.ts'", JSON.stringify(new URL('../ui/src/lib/model-controls.ts', import.meta.url).href))
