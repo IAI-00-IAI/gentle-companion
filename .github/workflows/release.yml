@@ -126,8 +126,8 @@ jobs:
       - run: npm ci
       - name: Publish npm package with trusted publishing
         run: npm publish --access public --provenance
-      env:
-        NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
   release:
     needs: [validate, rust]
