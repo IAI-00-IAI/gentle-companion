@@ -412,7 +412,7 @@
     left: 12px;
     top: -60px;
     z-index: 100;
-    padding: 10px 14px;
+    padding: calc(10px * var(--dens)) calc(14px * var(--dens));
     border-radius: 10px;
     background: var(--accent);
     color: var(--accent-ink);
@@ -439,8 +439,8 @@
   .sidebar {
     display: flex;
     flex-direction: column;
-    gap: 24px;
-    padding: 20px 14px 16px;
+    gap: calc(24px * var(--dens));
+    padding: calc(20px * var(--dens)) calc(14px * var(--dens)) calc(16px * var(--dens));
     border-right: 1px solid var(--border);
     background: var(--bg-sunken);
   }
@@ -451,10 +451,10 @@
   .brand {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: calc(10px * var(--dens));
     width: 100%;
     min-width: 0;
-    padding: 4px 8px;
+    padding: calc(4px * var(--dens)) calc(8px * var(--dens));
     border: 0;
     border-radius: 10px;
     background: none;
@@ -501,15 +501,15 @@
 
   .nav {
     display: grid;
-    gap: 2px;
+    gap: calc(2px * var(--dens));
   }
 
   .nav a {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: calc(10px * var(--dens));
     min-height: 38px;
-    padding: 0 10px;
+    padding: 0 calc(10px * var(--dens));
     border-radius: 9px;
     color: var(--text-2);
     font-weight: 550;
@@ -530,7 +530,7 @@
     margin-left: auto;
     min-width: 20px;
     height: 20px;
-    padding: 0 6px;
+    padding: 0 calc(6px * var(--dens));
     display: grid;
     place-items: center;
     border-radius: 999px;
@@ -544,8 +544,8 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    gap: 7px;
-    padding: 0 4px;
+    gap: calc(7px * var(--dens));
+    padding: 0 calc(4px * var(--dens));
     color: var(--text-3);
     font-size: 0.78rem;
   }
@@ -559,11 +559,11 @@
     color: var(--accent-text);
     text-decoration: underline;
   }
-  .cycle-controls { display: flex; gap: 6px; justify-content: center; }
+  .cycle-controls { display: flex; gap: calc(6px * var(--dens)); justify-content: center; }
 
   .cycle {
     display: grid; place-items: center; min-height: 36px; min-width: 36px;
-    padding: 0 8px; border-radius: 10px; cursor: pointer;
+    padding: 0 calc(8px * var(--dens)); border-radius: 10px; cursor: pointer;
     background: var(--surface-2); border: 1px solid var(--border);
     color: var(--text-2); font: inherit;
     transition: color 150ms var(--ease), border-color 150ms var(--ease), background-color 150ms var(--ease);
@@ -578,14 +578,14 @@
   .sidebar-foot {
     margin-top: auto;
     display: grid;
-    gap: 12px;
+    gap: calc(12px * var(--dens));
   }
 
   .status {
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding: 0 8px;
+    gap: calc(8px * var(--dens));
+    padding: 0 calc(8px * var(--dens));
     font-size: 0.82rem;
     color: var(--text-2);
   }
@@ -622,7 +622,7 @@
     font-size: .76rem;
     font-weight: 600;
     text-align: center;
-    padding: 8px 6px;
+    padding: calc(8px * var(--dens)) calc(6px * var(--dens));
     cursor: pointer;
   }
 
@@ -687,13 +687,13 @@
   .banner {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: calc(10px * var(--dens));
     box-sizing: border-box;
     /* Same box as `.page`, less the page's own 32px inline padding. */
     width: min(1180px, 100%);
     max-width: calc(min(1180px, 100%) - 64px);
-    margin: 12px auto 0;
-    padding: 10px 14px;
+    margin: calc(12px * var(--dens)) auto 0;
+    padding: calc(10px * var(--dens)) calc(14px * var(--dens));
     border: 1px solid var(--accent-line);
     border-radius: var(--radius);
     background: var(--accent-soft);
@@ -726,15 +726,15 @@
     bottom: 16px;
     z-index: 90;
     display: grid;
-    gap: 8px;
+    gap: calc(8px * var(--dens));
     width: min(380px, calc(100vw - 32px));
   }
 
   .toast {
     display: flex;
     align-items: center;
-    gap: 10px;
-    padding: 8px 8px 8px 14px;
+    gap: calc(10px * var(--dens));
+    padding: calc(8px * var(--dens)) calc(8px * var(--dens)) calc(8px * var(--dens)) calc(14px * var(--dens));
     border: 1px solid var(--border-strong);
     border-radius: var(--radius);
     background: var(--surface);
@@ -779,7 +779,7 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
+      gap: calc(8px * var(--dens));
       padding: calc(4px + env(safe-area-inset-top)) max(8px, env(safe-area-inset-right)) 4px
         max(8px, env(safe-area-inset-left));
       border-bottom: 1px solid var(--border);
@@ -793,7 +793,7 @@
     .topbar-actions {
       display: flex;
       align-items: center;
-      gap: 4px;
+      gap: calc(4px * var(--dens));
     }
 
     .status.compact {
@@ -814,11 +814,11 @@
       display: flex;
       align-items: center;
       justify-content: center;
-      gap: 4px;
+      gap: calc(4px * var(--dens));
       min-width: 0;
       min-height: 44px;
       margin: 0;
-      padding: 2px 4px;
+      padding: calc(2px * var(--dens)) calc(4px * var(--dens));
       border-radius: 12px;
       color: var(--text-3);
       font-size: 0.68rem;
@@ -872,13 +872,13 @@
     .topbar .brand strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   }
   .sidebar {
-    margin: 10px 0 10px 10px;
+    margin: calc(10px * var(--dens)) 0 calc(10px * var(--dens)) calc(10px * var(--dens));
     border: 1px solid var(--border);
     border-radius: var(--clay-radius);
     background: var(--clay-surface);
     box-shadow: var(--clay-raised);
   }
-  .nav { gap: 6px; }
+  .nav { gap: calc(6px * var(--dens)); }
   .nav a {
     min-height: 44px;
     border-radius: var(--clay-radius);
@@ -905,7 +905,7 @@
   @media (max-width: 900px) {
     .topbar {
       flex: none;
-      margin: 6px 8px 4px;
+      margin: calc(6px * var(--dens)) calc(8px * var(--dens)) calc(4px * var(--dens));
       padding: calc(4px + env(safe-area-inset-top)) max(8px, env(safe-area-inset-right)) 4px max(8px, env(safe-area-inset-left));
       border: 1px solid var(--border);
       border-radius: 20px;
@@ -913,22 +913,22 @@
     }
     .topbar .brand { min-height: 44px; }
     .topbar .brand strong { font-size: 0.9rem; }
-    .topbar-actions { gap: 8px; }
+    .topbar-actions { gap: calc(8px * var(--dens)); }
     .topbar-actions > .btn-icon { border: 1px solid var(--border); border-radius: 14px; background: var(--surface-2); box-shadow: var(--clay-soft); }
     .tabbar {
       flex: none;
       margin: 4px 8px calc(6px + env(safe-area-inset-bottom));
-      padding: 4px;
+      padding: calc(4px * var(--dens));
       border: 1px solid var(--border);
       border-radius: 20px;
       box-shadow: var(--clay-raised);
-      gap: 6px;
+      gap: calc(6px * var(--dens));
     }
     .tabbar a { border-radius: 16px; background: var(--surface-2); box-shadow: var(--clay-soft); }
     .tabbar a.active { border-radius: 16px; color: var(--accent-text); background: var(--accent-soft); box-shadow: var(--clay-pressed); }
     .tabbar a:active { transform: scale(0.97); box-shadow: var(--clay-pressed); }
     .tab-icon, .tabbar a.active .tab-icon { background: transparent; }
-    .status-trigger.compact { width: auto; min-height: 44px; padding: 0 10px; border-radius: 16px; background: var(--surface-2); box-shadow: var(--clay-soft); }
+    .status-trigger.compact { width: auto; min-height: 44px; padding: 0 calc(10px * var(--dens)); border-radius: 16px; background: var(--surface-2); box-shadow: var(--clay-soft); }
   }
   :global(:focus-visible) { outline: 3px solid var(--accent); outline-offset: 3px; }
   /* Collapsed sidebar: the column narrows and only text labels hide, so the life
@@ -937,7 +937,7 @@
    * the tabbar owns navigation. */
   @media (min-width: 901px) {
     .shell.sidebar-collapsed { grid-template-columns: var(--sidebar-collapsed) minmax(0, 1fr); }
-    .shell.sidebar-collapsed .brand { flex-direction: column; gap: 8px; padding: 4px 0; }
+    .shell.sidebar-collapsed .brand { flex-direction: column; gap: calc(8px * var(--dens)); padding: calc(4px * var(--dens)) 0; }
     .shell.sidebar-collapsed .brand-text,
     .shell.sidebar-collapsed .nav-label,
     .shell.sidebar-collapsed .status-label,
@@ -952,7 +952,7 @@
       margin: 0;
       min-width: 16px;
       height: 16px;
-      padding: 0 4px;
+      padding: 0 calc(4px * var(--dens));
       font-size: 0.66rem;
     }
   }
@@ -972,7 +972,7 @@
   /* The title block is the collapse trigger: a pointer-only affordance, so it must
    * never show as a button. The logo and mark stay as the sidebar home link. */
   @media (min-width: 901px) {
-    .shell.sidebar-collapsed .sidebar { padding-left: 8px; padding-right: 8px; }
+    .shell.sidebar-collapsed .sidebar { padding-left: calc(8px * var(--dens)); padding-right: calc(8px * var(--dens)); }
     /* The trigger's only child hides when collapsed. Without a size of its own
      * the button collapses to zero width and the sidebar cannot be reopened:
      * the control would hide itself. Give it a real hit target. */
@@ -982,12 +982,12 @@
      * widths. The order in the markup was also life-first; it now matches. */
     .shell.sidebar-collapsed .sidebar-foot {
       align-items: center;
-      gap: 8px;
+      gap: calc(8px * var(--dens));
     }
     .shell.sidebar-collapsed .cycle-controls {
       flex-direction: column;
       align-items: center;
-      gap: 8px;
+      gap: calc(8px * var(--dens));
     }
     .shell.sidebar-collapsed .cycle {
       width: 42px; min-width: 42px; height: 42px; min-height: 42px;
@@ -1009,7 +1009,7 @@
     /* Keep the pip-ish round frame the image shows for the status specifically. */
     .shell.sidebar-collapsed .status-trigger { border-radius: 999px; }
     .shell.sidebar-collapsed .brand {
-      padding: 4px; min-width: 40px; min-height: 40px;
+      padding: calc(4px * var(--dens)); min-width: 40px; min-height: 40px;
       display: grid; place-items: center;
     }
     .shell.sidebar-collapsed .brand::after {

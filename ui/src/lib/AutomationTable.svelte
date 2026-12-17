@@ -40,15 +40,15 @@ $effect(() => { $langStore; });
   .routine-cards { display: none; }
   @media (max-width: 1100px) {
     .routine-table { display: none; }
-    .routine-cards { display: grid; gap: 12px; min-width: 0; }
-    .routine-card { display: grid; gap: 14px; min-width: 0; padding: 18px; border: 1px solid var(--border); border-radius: 20px; background: var(--surface); color: var(--text); text-decoration: none; box-shadow: var(--clay-raised); }
+    .routine-cards { display: grid; gap: calc(12px * var(--dens)); min-width: 0; }
+    .routine-card { display: grid; gap: calc(14px * var(--dens)); min-width: 0; padding: calc(18px * var(--dens)); border: 1px solid var(--border); border-radius: 20px; background: var(--surface); color: var(--text); text-decoration: none; box-shadow: var(--clay-raised); }
     .routine-card:hover { background: var(--surface-2); border-color: var(--accent-line); }
     .routine-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
-    .routine-card-head { display: flex; align-items: start; justify-content: space-between; flex-wrap: wrap; gap: 10px; min-width: 0; }
+    .routine-card-head { display: flex; align-items: start; justify-content: space-between; flex-wrap: wrap; gap: calc(10px * var(--dens)); min-width: 0; }
     .routine-card-head strong { flex: 1; min-width: 140px; font-size: .95rem; line-height: 1.45; overflow-wrap: anywhere; }
-    .routine-card-schedule { display: flex; align-items: start; gap: 9px; color: var(--text-2); font-size: .8rem; overflow-wrap: anywhere; }
+    .routine-card-schedule { display: flex; align-items: start; gap: calc(9px * var(--dens)); color: var(--text-2); font-size: .8rem; overflow-wrap: anywhere; }
     .routine-card-schedule :global(svg) { flex: none; color: var(--accent-text); }
-    .routine-card-bottom { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-top: 12px; border-top: 1px solid var(--border); color: var(--text-2); font-size: .74rem; }
+    .routine-card-bottom { display: flex; align-items: center; justify-content: space-between; gap: calc(12px * var(--dens)); padding-top: calc(12px * var(--dens)); border-top: 1px solid var(--border); color: var(--text-2); font-size: .74rem; }
     .routine-card-arrow { display: grid; place-items: center; min-width: 32px; height: 32px; border-radius: 50%; background: var(--surface-2); }
   }
 </style>

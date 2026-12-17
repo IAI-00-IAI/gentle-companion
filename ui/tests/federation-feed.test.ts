@@ -421,10 +421,12 @@ test('the whole session keeps a dashed edge, quiet enough not to compete with th
   assert.match(feed, /\.federated-feed \{[\s\S]*?border: 1px dashed var\(--border-strong\)/);
 });
 
-test('the band does not replace the honest projection note', () => {
-  // Two different statements: the band says which machine, the note says what the feed cannot
-  // show. Losing the second would make an empty tool row look like a tool that returned nothing.
-  assert.match(feed, /sessions\.federated\.projection/);
+test('the projection note is gone: the band above already says it, and the line cost the window', () => {
+  // Was: assert.match(feed, /sessions\.federated\.projection/). Ricardo (16 dic): the sentence
+  // took a full line above the transcript while the feed's window was already too small, and the
+  // band above it already tells the reader the session ran elsewhere. The markup, the style, the
+  // key in both catalogues and the paragraph are gone; the band stays.
+  assert.doesNotMatch(feed, /projection-note|sessions\.federated\.projection/);
 });
 
 // --- paging the federated feed ------------------------------------------------------------

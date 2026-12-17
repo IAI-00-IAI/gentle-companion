@@ -233,7 +233,7 @@ const seen = new Set<string>();
 
   .head-text {
     display: grid;
-    gap: 4px;
+    gap: calc(4px * var(--dens));
     min-width: 0;
     flex: 1;
   }
@@ -245,12 +245,12 @@ const seen = new Set<string>();
   .pager {
     display: flex;
     align-items: center;
-    gap: 2px;
+    gap: calc(2px * var(--dens));
   }
 
   .question {
     display: grid;
-    gap: 12px;
+    gap: calc(12px * var(--dens));
     margin: 0;
     padding: 0;
     border: 0;
@@ -260,9 +260,9 @@ const seen = new Set<string>();
   legend {
     display: grid;
     justify-items: start;
-    gap: 8px;
+    gap: calc(8px * var(--dens));
     padding: 0;
-    margin-bottom: 12px;
+    margin-bottom: calc(12px * var(--dens));
   }
 
   .q {
@@ -279,16 +279,16 @@ const seen = new Set<string>();
 
   .options {
     display: grid;
-    gap: 8px;
+    gap: calc(8px * var(--dens));
   }
 
   .option {
     position: relative;
     display: flex;
     align-items: flex-start;
-    gap: 12px;
+    gap: calc(12px * var(--dens));
     min-height: 52px;
-    padding: 12px 14px;
+    padding: calc(12px * var(--dens)) calc(14px * var(--dens));
     border: 1px solid var(--border);
     border-radius: 16px;
     background: var(--surface-2);
@@ -327,7 +327,7 @@ const seen = new Set<string>();
     flex: none;
     width: 22px;
     height: 22px;
-    margin-top: 1px;
+    margin-top: calc(1px * var(--dens));
     border: 1.5px solid var(--border-strong);
     border-radius: 50%;
     color: transparent;
@@ -345,7 +345,7 @@ const seen = new Set<string>();
 
   .option-text {
     display: grid;
-    gap: 2px;
+    gap: calc(2px * var(--dens));
     min-width: 0;
     overflow-wrap: anywhere;
   }

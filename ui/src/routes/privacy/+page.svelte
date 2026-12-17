@@ -42,6 +42,6 @@ $effect(() => { $langStore; });
 
 <style>
   .bento { grid-template-columns: minmax(0, 1fr); }
-  .tile { display: grid; align-content: start; justify-items: start; gap: 12px; }
+  .tile { display: grid; align-content: start; justify-items: start; gap: calc(12px * var(--dens)); }
   .topic-icon { display: grid; place-items: center; width: 42px; height: 42px; border-radius: 14px; background: var(--accent-soft); color: var(--accent-text); }
 </style>

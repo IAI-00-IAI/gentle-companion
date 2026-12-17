@@ -8,5 +8,5 @@
   <div><button class="btn btn-sm" aria-label={t('automation.pagination.previous.aria')} disabled={page <= 1} onclick={() => onchange(page - 1)}><Icon name="back" size={16} />{t('automation.pagination.previous')}</button><button class="btn btn-sm" aria-label={t('automation.pagination.next.aria')} disabled={page >= pages} onclick={() => onchange(page + 1)}>{t('automation.pagination.next')}<Icon name="chevron" size={16} /></button></div>
 </nav>
 <style>
-  nav { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; padding-top: 16px; border-top: 1px solid var(--border); font-size: .76rem; } nav > div { display: flex; gap: 8px; } .btn { min-height: 44px; }
+  nav { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: calc(12px * var(--dens)); padding-top: calc(16px * var(--dens)); border-top: 1px solid var(--border); font-size: .76rem; } nav > div { display: flex; gap: calc(8px * var(--dens)); } .btn { min-height: 44px; }
 </style>

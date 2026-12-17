@@ -1178,7 +1178,6 @@ const messages: Record<Locale, MessageSet> = {
     'sessions.federated.info.limited': 'Less is shown here than for your own sessions: the other machine sends no working directory, no context and no last report. Those describe its daemon, not this session.',
     'sessions.federated.marks': 'Your own messages in this feed',
     'sessions.federated.pending': 'Not openable yet: reading another machine\u2019s session needs a route this build does not have. The name and the level are what can be shown today.',
-    'sessions.federated.projection': 'This feed shows what happened, not where and with what: the other machine sends which tool ran and whether it failed, and no arguments, results or paths.',
     'sessions.federated.older': 'Load earlier messages',
     'sessions.federated.closed.revoked': 'This peer stopped sharing this session.',
     'sessions.federated.closed.unreachable': 'The peer stopped answering.',
@@ -1292,6 +1291,12 @@ const messages: Record<Locale, MessageSet> = {
     'settings.catalogue.sexy.label': 'Sexy',
     'settings.catalogue.sexy.hint': 'Gentle Shell catalogue.',
     'settings.catalogue.darkonly': 'Palettes only apply in the dark theme. The catalogue has no light variants.',
+    'settings.density.label': 'Density',
+    'settings.density.hint': 'How much space the console takes. Compact fits more on a phone; comfortable is the spacing as authored.',
+    'settings.density.compact.label': 'Compact',
+    'settings.density.compact.hint': 'Padding, margins and gaps at 82%.',
+    'settings.density.comfortable.label': 'Comfortable',
+    'settings.density.comfortable.hint': 'The original spacing, for large screens and pointers.',
     'settings.toast.refreshed': 'Settings refreshed',
     'settings.toast.saved': 'Settings saved',
     'settings.usage.account': '{status} · updated {time}',
@@ -2587,7 +2592,6 @@ const messages: Record<Locale, MessageSet> = {
     'sessions.federated.info.limited': 'Aquí se muestra menos que en tus propias sesiones: la otra máquina no envía el directorio de trabajo, ni el contexto, ni el último informe. Eso describe su daemon, no esta sesión.',
     'sessions.federated.marks': 'Tus propios mensajes en este feed',
     'sessions.federated.pending': 'Todavía no se puede abrir: leer la sesión de otra máquina necesita una ruta que esta versión no tiene. El nombre y el nivel son lo que hoy se puede mostrar.',
-    'sessions.federated.projection': 'Este feed muestra qué pasó, no dónde ni con qué: la otra máquina envía qué herramienta corrió y si falló, y ningún argumento, resultado ni ruta.',
     'sessions.federated.older': 'Cargar mensajes anteriores',
     'sessions.federated.closed.revoked': 'Este peer dejó de compartir esta sesión.',
     'sessions.federated.closed.unreachable': 'El peer dejó de responder.',
@@ -2709,6 +2713,12 @@ const messages: Record<Locale, MessageSet> = {
     'settings.catalogue.sexy.label': 'Sexy',
     'settings.catalogue.sexy.hint': 'Catálogo de Gentle Shell.',
     'settings.catalogue.darkonly': 'Las paletas solo se aplican en tema oscuro. El catálogo no tiene variantes claras.',
+    'settings.density.label': 'Densidad',
+    'settings.density.hint': 'Cuánto espacio ocupa la consola. Compacto cabe más en el móvil; cómodo es el espaciado original.',
+    'settings.density.compact.label': 'Compacto',
+    'settings.density.compact.hint': 'Relleno, márgenes y huecos al 82 %.',
+    'settings.density.comfortable.label': 'Cómodo',
+    'settings.density.comfortable.hint': 'El espaciado original, para pantallas grandes y puntero.',
     'settings.toast.refreshed': 'Ajustes actualizados',
     'settings.toast.saved': 'Ajustes guardados',
     'settings.usage.account': '{status} · actualizado {time}',
@@ -2862,9 +2872,16 @@ function storedLocale(): Locale {
 
 const initialLocale = storedLocale();
 export const langStore = writable<Locale>(initialLocale);
-(globalThis as { $state?: (value: Locale) => Locale }).$state =
-  (globalThis as { $state?: (value: Locale) => Locale }).$state ??
-  ((value: Locale) => value);
+// The node --test path imports this module without Svelte's compiler, so `$state` has to exist
+// as a global identity function.
+try {
+  const shim = globalThis as { $state?: (value: Locale) => Locale };
+  shim.$state = shim.$state ?? ((value: Locale) => value);
+} catch {
+  // In a Svelte dev build `globalThis.$state` is a getter that throws rune_outside_svelte when
+  // read outside a compiled module; the compiled module uses its own runes, so the shim is not
+  // needed there. Without this guard the console is a black page before first paint.
+}
 
 let currentLang: Locale = $state(initialLocale);
 

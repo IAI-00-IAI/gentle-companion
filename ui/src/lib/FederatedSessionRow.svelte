@@ -191,7 +191,7 @@
     align-items: center;
     min-height: 44px;
     max-width: 100%;
-    padding: 2px 0;
+    padding: calc(2px * var(--dens)) 0;
     color: var(--text);
     text-decoration: none;
     overflow-wrap: anywhere;
@@ -219,9 +219,9 @@
   .node-line {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: calc(6px * var(--dens));
     flex-wrap: wrap;
-    margin: 4px 0 0;
+    margin: calc(4px * var(--dens)) 0 0;
     font-size: 0.8125rem;
     color: var(--text-2);
   }
@@ -229,18 +229,18 @@
   .badge.shared {
     border: 1px solid var(--border-1);
     border-radius: 6px;
-    padding: 0 6px;
+    padding: 0 calc(6px * var(--dens));
     font-size: 0.75rem;
   }
 
   .row-foot {
-    margin-top: 8px;
+    margin-top: calc(8px * var(--dens));
   }
 
   .questions {
     display: flex;
     align-items: center;
-    gap: 6px;
-    margin: 8px 0 0;
+    gap: calc(6px * var(--dens));
+    margin: calc(8px * var(--dens)) 0 0;
   }
 </style>

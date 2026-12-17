@@ -54,5 +54,5 @@ $effect(() => { $langStore; });
   {:else if !error}<div class="panel state" role="status">{t('automation.rundetail.loading')}</div>{/if}
 </div>
 <style>
-  .run-metadata { display: flex; align-items: center; gap: 24px; flex-wrap: wrap; } .run-metadata dl { flex: 1; margin: 0; grid-template-columns: repeat(3, minmax(0, 1fr)); } .state { padding: 32px; text-align: center; } @media(max-width: 550px) { .run-metadata { gap: 16px; } .run-metadata dl { grid-template-columns: 1fr; gap: 12px; } }
+  .run-metadata { display: flex; align-items: center; gap: calc(24px * var(--dens)); flex-wrap: wrap; } .run-metadata dl { flex: 1; margin: 0; grid-template-columns: repeat(3, minmax(0, 1fr)); } .state { padding: calc(32px * var(--dens)); text-align: center; } @media(max-width: 550px) { .run-metadata { gap: calc(16px * var(--dens)); } .run-metadata dl { grid-template-columns: 1fr; gap: calc(12px * var(--dens)); } }
 </style>

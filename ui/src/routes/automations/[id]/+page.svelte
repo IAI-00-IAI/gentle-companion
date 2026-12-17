@@ -235,6 +235,6 @@ $effect(() => { $langStore; });
   {/if}
 </div>
 <style>
-  .state { padding: 32px; text-align: center; }
-  .actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; }
+  .state { padding: calc(32px * var(--dens)); text-align: center; }
+  .actions { display: flex; flex-wrap: wrap; gap: calc(10px * var(--dens)); margin-top: calc(12px * var(--dens)); }
 </style>
