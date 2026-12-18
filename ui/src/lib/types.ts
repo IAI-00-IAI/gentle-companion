@@ -261,6 +261,8 @@ export type SettingsResponse = {
   tailcatStatus: TailcatStatus;
   /** Live SSH tunnel state, same pattern as tailcatStatus (CODY 207050c). */
   sshStatus?: SshStatus;
+  /** Live portal tunnel state (8e7e76f): url is present only while the relay serves. */
+  portalStatus?: PortalStatus;
   tailcatQrSvg?: string;
   /** Pairing QR (fresh invite) rendered for the portal address; null when the portal has no url. */
   portalQrSvg?: string | null;

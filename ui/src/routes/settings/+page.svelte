@@ -46,7 +46,8 @@
   let tailcatStatus = $state<TailcatStatus | null>(null);
   /**
    * Live portal tunnel state. The settings GET does not carry one (the daemon only broadcasts
-   * `portal.update`), so it starts from `seedPortalStatus` and every frame replaces it.
+   * `portal.update` until 8e7e76f, which puts it in the settings GET like tailcatStatus: the page
+   * uses that when present and keeps `seedPortalStatus` as the fallback. Every frame replaces it.
    */
   let portalStatus = $state<PortalStatus | null>(null);
   /**
@@ -192,7 +193,7 @@
       sshRemoteBind: response.settings?.sshRemoteBind ?? ''
     };
     tailcatStatus = response.tailcatStatus ?? null;
-    portalStatus = seedPortalStatus(settings);
+    portalStatus = response.portalStatus ?? seedPortalStatus(settings);
     sshStatus = response.sshStatus ?? seedSshStatus(settings);
     data = { ...response, settings };
     draft = { ...settings };
