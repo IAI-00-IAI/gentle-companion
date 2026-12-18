@@ -4898,6 +4898,38 @@ async fn persist(state: &AppState) {
     }
 }
 
+/// Mints a fresh pairing invite and renders its pairing URL as an SVG QR code.
+///
+/// One helper for the tailcat and portal QRs so the two cannot drift: the invite, the
+/// expiry and the QR encoding are the same mint, and only the fragment differs. `fragment`
+/// is appended after the query (tailcat puts `#tunnel=…&port=…` there; fragments never
+/// reach a server).
+async fn pairing_qr_svg(state: &AppState, settings: &Settings, fragment: Option<&str>) -> Option<String> {
+    fresh_pairing_qr(state, settings, fragment).await.map(|(_url, svg)| svg)
+}
+
+/// The invite URL the QR encodes, and the SVG. Split out so a test can assert the URL itself
+/// (the base, the invite query, and whether a fragment is present) instead of decoding pixels.
+async fn fresh_pairing_qr(state: &AppState, settings: &Settings, fragment: Option<&str>) -> Option<(String, String)> {
+    let token = Uuid::new_v4().simple().to_string() + &Uuid::new_v4().simple().to_string();
+    let compact = Uuid::new_v4().simple().to_string().to_uppercase();
+    let code = format!("{}-{}", &compact[0..4], &compact[4..8]);
+    let ttl = settings.pairing_ttl_minutes * 60;
+    let expires_at = now_secs() + ttl;
+    {
+        let mut pairings = state.pairings.write().await;
+        let now = now_secs();
+        pairings.retain(|_, invite| invite.expires_at >= now);
+        pairings.insert(token.clone(), PairingInvite { expires_at, code: compact[0..8].to_string(), operation: None });
+    }
+    let mut url = format!("{}/pair?invite={}", pairing_base(state).await, token);
+    if let Some(fragment) = fragment {
+        url.push_str(fragment);
+    }
+    let svg = QrCode::new(url.as_bytes()).ok()?.render::<svg::Color>().min_dimensions(220, 220).build();
+    Some((url, svg))
+}
+
 async fn get_settings(State(state): State<AppState>) -> Json<Value> {
     let settings = state.settings.read().await.clone();
     let tailcat_status = state.tailcat.read().await.status(settings.tailcat_enabled);
@@ -4905,22 +4937,18 @@ async fn get_settings(State(state): State<AppState>) -> Json<Value> {
     // (with the tunnel fragment when the tunnel runs), not the raw tc… address. A QR
     // holding the bare address shows up in a browser as an opaque token string.
     let tailcat_qr_svg = if !tailcat_status.address.is_empty() {
-        let token = Uuid::new_v4().simple().to_string() + &Uuid::new_v4().simple().to_string();
-        let compact = Uuid::new_v4().simple().to_string().to_uppercase();
-        let code = format!("{}-{}", &compact[0..4], &compact[4..8]);
-        let ttl = settings.pairing_ttl_minutes * 60;
-        let expires_at = now_secs() + ttl;
-        {
-            let mut pairings = state.pairings.write().await;
-            let now = now_secs();
-            pairings.retain(|_, invite| invite.expires_at >= now);
-            pairings.insert(token.clone(), PairingInvite { expires_at, code: compact[0..8].to_string(), operation: None });
-        }
-        let mut url = format!("{}/pair?invite={}", pairing_base(&state).await, token);
-        if tailcat_status.running {
-            url.push_str(&format!("#tunnel={}&port={}", tailcat_status.address, tailcat_status.port));
-        }
-        QrCode::new(url.as_bytes()).ok().map(|code| code.render::<svg::Color>().min_dimensions(220, 220).build())
+        let fragment = tailcat_status
+            .running
+            .then(|| format!("#tunnel={}&port={}", tailcat_status.address, tailcat_status.port));
+        pairing_qr_svg(&state, &settings, fragment.as_deref()).await
+    } else {
+        None
+    };
+    // The portal URL already is a real HTTPS page. The QR carries a fresh pairing invite on
+    // that same base (no fragment: the portal URL needs no tunnel coordinates), so a phone
+    // camera opens the app and lands configured.
+    let portal_qr_svg = if !settings.portal_url.is_empty() {
+        pairing_qr_svg(&state, &settings, None).await
     } else {
         None
     };
@@ -4939,6 +4967,7 @@ async fn get_settings(State(state): State<AppState>) -> Json<Value> {
             "error": tailcat_status.error,
         },
         "tailcatQrSvg": tailcat_qr_svg,
+        "portalQrSvg": portal_qr_svg,
         "about": {
             "version": VERSION,
             "adminUrl": format!("http://{}", local_addr()),
