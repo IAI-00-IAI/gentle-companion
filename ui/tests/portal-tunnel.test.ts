@@ -196,3 +196,18 @@ test('the portal address shows its pairing QR when the daemon sends one, and the
   const types = readFileSync(new URL('../src/lib/types.ts', import.meta.url), 'utf8');
   assert.match(types, /portalQrSvg\?: string \| null;/, 'the response type carries the field, nullable');
 });
+
+test('the portal light reads the supervised status: a dropped relay leaves green, and the GET seeds it', () => {
+  // 8e7e76f supervises the child for its whole life: a portal.update can arrive with running:false
+  // and an error («relay reconnecting», «relay failed (…)»), or with url:"" while it restarts.
+  // Was: the page seeded only from seedPortalStatus because the GET carried no portal status.
+  const down = { enabled: true, running: false, url: '', relayUrl: 'https://relay.example', name: 'companion', error: 'relay reconnecting' };
+  assert.equal(portalLight(down as never), 'error', 'an error from the supervisor turns the light red');
+  assert.equal(portalLight({ ...down, error: '' } as never), 'pending', 'no url and no error is amber, not green');
+  assert.equal(portalLight({ ...down, running: true, url: 'https://a.example', error: '' } as never), 'ok', 'recovered with a url is green again');
+  // The ready branch that paints URL + QR keys on running && url, so a down tunnel shows neither.
+  assert.match(page, /\{#if portalStatus && portalStatus\.running && portalStatus\.url\}/, 'URL and QR hide while the relay is down');
+  assert.match(page, /portalStatus = response\.portalStatus \?\? seedPortalStatus\(settings\);/, 'GET status first, seed as fallback');
+  const types = readFileSync(new URL('../src/lib/types.ts', import.meta.url), 'utf8');
+  assert.match(types, /portalStatus\?: PortalStatus;/, 'the response type carries the live portal status');
+});
