@@ -179,3 +179,20 @@ test('the section is translated in both catalogues', () => {
   assert.match(i18n, /Portal tunnel \(own relay\)/, 'en points at README.md «Portal tunnel (own relay)»');
   assert.match(i18n, /Túnel Portal \(relay propio\)/, 'es points at README_es-ES.md «Túnel Portal (relay propio)»');
 });
+
+test('the portal address shows its pairing QR when the daemon sends one, and the hint says it expires', () => {
+  // CODY added portalQrSvg to GET /api/settings (same contract as tailcatQrSvg: a fresh invite mined
+  // per GET, null while the portal has no url). Was: nothing rendered. The QR lives inside the
+  // running && url branch, never beside an error or an empty address.
+  assert.match(page, /\{#if data\?\.portalQrSvg\}/, 'the QR is painted only when the field comes');
+  assert.match(page, /<div class="qr portal-qr">\{@html data\.portalQrSvg\}<\/div>/, 'same treatment as tailcatQrSvg');
+  assert.match(page, /\.tailcat-qr,\s*\n\s*\.portal-qr \{/, 'the portal QR shares the tailcat QR box');
+  const qrBlock = page.indexOf('portalQrSvg');
+  const urlBranch = page.indexOf('{#if portalStatus && portalStatus.running && portalStatus.url}');
+  const errorBranch = page.indexOf('{:else if portalStatus && portalStatus.error}');
+  assert.ok(urlBranch > 0 && qrBlock > urlBranch && qrBlock < errorBranch, 'the QR sits inside the ready branch only');
+  assert.equal(i18n.match(/'settings\.portal\.qr\.hint':/g)?.length, 2, 'the hint exists in en and es');
+  assert.match(i18n, /settings\.portal\.qr\.hint': 'Escaneá con el teléfono[^']*caduca con el TTL de emparejamiento/, 'es says it is a fresh invite that expires');
+  const types = readFileSync(new URL('../src/lib/types.ts', import.meta.url), 'utf8');
+  assert.match(types, /portalQrSvg\?: string \| null;/, 'the response type carries the field, nullable');
+});
