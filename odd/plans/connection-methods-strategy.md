@@ -31,7 +31,22 @@ generated: { by: agent:CODY, at: 2026-12-18 }
    todo estuviera más unificado y menos diversificado»** — in practice: **Rust**.
 4. **Tailcat**: **«sigue siendo la implementación que funciona y es operativa, por defecto o
    como principal si se configura como tal»**.
-5. **Phone as a first-class target**: not answered explicitly — still open (see questions).
+5. **Mobile as a first-class target**: **«SÍ, el móvil es objetivo»** (18 Dec 2026).
+
+### What the mobile decision orders
+
+- **Only the HTTPS-with-trusted-certificate path serves the phone**: a real HTTPS URL the
+  phone's browser opens — a domain with SNI routing (ACME or BYO certificate), or the
+  domainless mode **only if a CA issues a certificate for an IP**. **P2P (Option B) does not
+  serve the phone** — it is a desktop client.
+- Therefore **the Rust Phase 1 (SNI relay + tunnel inside the daemon) is what the phone
+  needs**, and the "with domain" mode stops being the convenient one: **it becomes the mode
+  that is used**.
+- The "no domain" mode is documented as a **degraded mode** (no PWA, no notifications) until
+  a browser-trusted IP certificate exists.
+- The **Go fallback (portal-tunnel's relay + expose) also gives the phone** — so the shortcut
+  is not only "faster": **it is the only way to have the phone working in days**, while the
+  Rust Phase 1 is written.
 
 ## 1. What this complements, and what it does not
 
@@ -95,22 +110,29 @@ pinned binary plus a documented recipe — not the recommendation.
 - **~2–4 days of Rust** (settings + child process + tests like `tailcat_tests`) + a Go
   binary; keeps the third-party Go codebase. Demoted by decision 3, still valid if speed
   matters more than one language.
+- **With the mobile decision it is the only way to have the phone working in days**: it
+  gives the same HTTPS-with-trusted-certificate path Option C′ will, before the Rust relay
+  exists. Do not read "fallback" as "worse for the phone" — it is "faster for the phone,
+  at the cost of a Go codebase".
 
 ### Option B — Rust P2P (relay-tunnel's idea, ours)
 - Rendezvous + hole punching + QUIC/TLS end-to-end — **several thousand lines, ~3–6+ weeks**,
-  and still **desktop-only** (no phone browser). Later, only if a no-public-server P2P path
-  is wanted for desktops.
+  and **desktop-only: it does not serve the phone**. With the mobile decision it is later
+  still — only if a no-public-server P2P path is wanted for desktops.
 
 ### Both domain modes (decision 2) — how it shapes the design
 - **With a domain**: browser opens `https://<name>.<our-domain>` → relay routes by **SNI**;
   certificate for `<our-domain>` (BYO via certbot/DNS or a wildcard) or in-daemon ACME
   later. This is the mode that gives a **browser-trusted** HTTPS → PWA and notifications.
+  **With the mobile decision this is the mode that is used**, not the convenient one.
 - **Without a domain**: browser opens `https://<IP>:<port>` → there is **no SNI to route by**
   (or an IP as SNI), so the relay routes by **port** (one `IP:port` per tenant) or as the
   default tenant. **The catch is the certificate, not the plumbing**: a browser only accepts
   a cert for a bare IP from a public CA that issues IP certificates (short-lived IP certs
   exist at some CAs); a **self-signed cert on an IP is refused by browsers**, and with it
-  go the service worker and notifications. So the no-domain mode is honest as:
+  go the service worker and notifications. With the mobile decision this mode stays a
+  **documented degraded mode (no PWA, no notifications)** until a browser-trusted IP
+  certificate exists. It is honest as:
   - **IP + CA-issued IP certificate** if Ricardo's CA of choice issues them (to verify);
   - otherwise **IP + self-signed** works only for the live session / a browser that trusts
     it by hand — no PWA.
@@ -144,13 +166,15 @@ pinned binary plus a documented recipe — not the recommendation.
 | **2** | Certificate automation in the daemon (ACME, HTTP-01 or TLS-ALPN via the relay) and the domainless (IP + certificate) mode settled; Settings UI polish; status. | ~400–800 lines + careful crypto/ACME work | ~1–2 weeks |
 | **3** | Rust P2P (Option B) if a no-public-server path is wanted; nothing else proposed. | several thousand lines | ~3–6+ weeks |
 
-**The honest sentence**: with Go demoted, **Phase 1 is weeks, not days**. Phase 1 of the
-first draft (Option A) was ~2–4 days of Rust because the Go binary did the hard half; in
-Rust we write the hard half (SNI router + mux + tunnel client + settings) ourselves.
-Cheaper still without code: run **portal-tunnel's Go relay** as a documented sidecar today
-(decision 1 allows a third party; decision 3 makes it a preference, not a veto) while the
-Rust replacement is written. That combination is the pragmatic ordering: recipes now,
-Rust phase 1 next.
+**The honest sentence**: with Go demoted, **Phase 1 is weeks, not days** — and **the phone
+is the reason to consider the shortcut**. Phase 1 of the first draft (Option A) was ~2–4
+days of Rust because the Go binary did the hard half; in Rust we write the hard half (SNI
+router + mux + tunnel client + settings) ourselves. Cheaper still without code: run
+**portal-tunnel's Go relay** as a documented sidecar today (decision 1 allows a third party;
+decision 3 makes it a preference, not a veto) while the Rust replacement is written. **That
+is the only way to have the phone working in days** — the Rust Phase 1 is the one that will
+keep it in our language, but it gives the phone in weeks. Pragmatic ordering: recipes now,
+Go sidecar if the phone cannot wait, Rust phase 1 next.
 
 ### Concrete Phase 1 (what gets written, where, for Ricardo to size it)
 
@@ -184,11 +208,10 @@ Rust phase 1 next.
 
 ## Open question still on the table
 
-- **Is the phone a first-class target for this round?** If yes, the relay family is the only
-  one that answers it (P2P is desktop-only), which keeps Option C′ / A in front and Option B
-  for later; if not, P2P (Option B) becomes a candidate for a first Rust piece instead.
 - The certificate for the **domainless** mode depends on a CA that issues IP certificates;
-  to confirm with the CA of choice before promising PWA there.
+  to confirm with the CA of choice before promising PWA there. (The phone question is
+  answered: **«SÍ, el móvil es objetivo»** — it keeps the relay family, Option C′ / A, in
+  front, and Option B is desktop-only and later.)
 
 ## Sources
 
