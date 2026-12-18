@@ -188,6 +188,26 @@ export type Settings = {
   portalUrl: string;
   /** Extra origins the device surface admits, next to PI_COMPANION_ALLOWED_ORIGINS. */
   allowedOrigins: string[];
+  /**
+   * When true, the daemon keeps an inverse SSH tunnel (`ssh -R`) to a host you own.
+   *
+   * The outward variant, and optional: `ssh -L` from your machine or a private network
+   * (`deviceBind`) reaches the device surface with none of this.
+   */
+  sshEnabled: boolean;
+  /** The public host whose sshd accepts the reverse forward, e.g. vps.example.com. */
+  sshHost: string;
+  /** The ssh user on that host. */
+  sshUser: string;
+  /** sshd port. 0 means the ssh default (22). */
+  sshPort: number;
+  /** Private key file on this machine; empty uses ssh's own defaults / ssh-agent. */
+  sshKeyPath: string;
+  /**
+   * Where sshd listens on the remote side: `[addr:]port`, e.g. 0.0.0.0:443 (needs
+   * `GatewayPorts yes`) or 127.0.0.1:43723 behind a reverse proxy on that host.
+   */
+  sshRemoteBind: string;
   /** Point the pairing QR at the HTTPS surface instead of the plain-HTTP address. */
   pairingHttps: boolean;
   /**
@@ -217,6 +237,20 @@ export type PortalStatus = {
   url: string;
   relayUrl: string;
   name: string;
+  error: string;
+};
+
+/**
+ * Live SSH tunnel state, from the daemon's `ssh.update` frame (same shape as tailcat.update).
+ *
+ * The settings GET does not carry it: `ssh.update` is the only producer, so a page that has not
+ * received one yet seeds its start state from the settings (see `ssh-tunnel.ts`). There is no
+ * discovered address either: ssh prints no URL, so the public address stays the operator's.
+ */
+export type SshStatus = {
+  enabled: boolean;
+  running: boolean;
+  host: string;
   error: string;
 };
 

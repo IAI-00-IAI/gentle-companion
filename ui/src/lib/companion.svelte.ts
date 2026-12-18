@@ -15,7 +15,7 @@ import { warmRuntimeCache } from './tailcat-runtime.ts';
 import { diag, diagSeq } from './diagnostics.ts';
 import { httpsLinkFor } from './https-link.ts';
 import { looksLikeUntrustedCertificate, certificateUrlFor } from './tls-diagnosis.ts';
-import type { AskAnswers, AskRequest, FederatedAsk, GitWorktree, PairedDevice, Pairing, PortalStatus, Session, SettingsResponse, Settings, TailcatStatus, TempFile } from './types.ts';
+import type { AskAnswers, AskRequest, FederatedAsk, GitWorktree, PairedDevice, Pairing, PortalStatus, Session, SettingsResponse, Settings, SshStatus, TailcatStatus, TempFile } from './types.ts';
 
 /**
  * Single live connection to the daemon, shared by every page.
@@ -625,6 +625,8 @@ class Companion {
   onTailcatUpdate?: (status: TailcatStatus) => void;
   /** Observer for portal tunnel status changes (same four-state indicator, own relay). */
   onPortalUpdate?: (status: PortalStatus) => void;
+  /** Observer for SSH tunnel status changes (same four-state indicator, a host of your own). */
+  onSshUpdate?: (status: SshStatus) => void;
   /** Observer for one pushed federated event, already projected by the peer's daemon. */
   onFederatedEvent?: (frame: { peer: string; session: string; message: unknown }) => void;
   /** Observer for a federated channel that closed, with the reason the daemon gave. */
@@ -687,6 +689,10 @@ class Companion {
       case 'portal.update':
         const portal = message.status as PortalStatus;
         if (portal && typeof portal.running === 'boolean') this.onPortalUpdate?.(portal);
+        break;
+      case 'ssh.update':
+        const ssh = message.status as SshStatus;
+        if (ssh && typeof ssh.running === 'boolean') this.onSshUpdate?.(ssh);
         break;
       case 'federated.event':
         // The daemon watches the peer and pushes; the frame carries the same projected event the

@@ -8,8 +8,9 @@
   import { theme, CATALOGUE_THEMES, DENSITIES, type ThemePreference, type CatalogueTheme } from '#lib/theme.svelte.ts';
   import { langStore, setLang, LOCALES, localeName, t } from '#lib/i18n.svelte.ts';
   import { errorMessage, toasts } from '#lib/toast.svelte.ts';
-  import type { PortalStatus, Settings, SettingsResponse, TailcatStatus } from '#lib/types.ts';
+  import type { PortalStatus, Settings, SettingsResponse, SshStatus, TailcatStatus } from '#lib/types.ts';
   import { portalLight, PORTAL_LIGHT_KEY, seedPortalStatus } from '#lib/portal-tunnel.ts';
+  import { sshLight, SSH_LIGHT_KEY, seedSshStatus } from '#lib/ssh-tunnel.ts';
   import { estimatedCost, providerSnapshots, reportedTime, snapshotStatus, sourceLabel, usagePercent, weeklyConsumption } from '#lib/usage.ts';
 
   let tab = $state<'general' | 'usage'>('general');
@@ -33,7 +34,7 @@
   }
 
   let data = $state<SettingsResponse | null>(null);
-  let draft = $state<Settings>({ publicUrl: '', pairingTtlMinutes: 5, maxUploadMb: 25, allowedUploadTypes: [], bridgeEnabled: true, tailcatEnabled: false, tailcatAddress: '', tailcatPort: 0, deviceBind: '', pairingHttps: false, tlsSelfSigned: false, portalEnabled: false, relayUrl: '', portalName: '', portalUrl: '', allowedOrigins: [] });
+  let draft = $state<Settings>({ publicUrl: '', pairingTtlMinutes: 5, maxUploadMb: 25, allowedUploadTypes: [], bridgeEnabled: true, tailcatEnabled: false, tailcatAddress: '', tailcatPort: 0, deviceBind: '', pairingHttps: false, tlsSelfSigned: false, portalEnabled: false, relayUrl: '', portalName: '', portalUrl: '', allowedOrigins: [], sshEnabled: false, sshHost: '', sshUser: '', sshPort: 0, sshKeyPath: '', sshRemoteBind: '' });
   /** Comma or newline separated MIME patterns, edited as text. */
   let typesText = $state('');
   /** Comma or newline separated origins, edited as text like the upload types. */
@@ -48,6 +49,11 @@
    * `portal.update`), so it starts from `seedPortalStatus` and every frame replaces it.
    */
   let portalStatus = $state<PortalStatus | null>(null);
+  /**
+   * Live SSH tunnel state. Same shape of problem as the portal: the settings GET carries no ssh
+   * status, so this starts from `seedSshStatus` and every `ssh.update` frame replaces it.
+   */
+  let sshStatus = $state<SshStatus | null>(null);
 
   const parseTypes = (text: string) =>
     text
@@ -88,6 +94,14 @@
         // look "clean" while holding a URL the daemon no longer has.
         draft.portalUrl.trim() !== data!.settings.portalUrl ||
         parseOrigins(originsText).join(',') !== (data!.settings.allowedOrigins ?? []).join(',') ||
+        // SSH tunnel. Every field save() sends is compared here for the same reason: a field
+        // outside this check is a field whose edit never shows the save bar.
+        draft.sshEnabled !== data!.settings.sshEnabled ||
+        draft.sshHost.trim() !== data!.settings.sshHost ||
+        draft.sshUser.trim() !== data!.settings.sshUser ||
+        Number(draft.sshPort) !== Number(data!.settings.sshPort) ||
+        draft.sshKeyPath.trim() !== data!.settings.sshKeyPath ||
+        draft.sshRemoteBind.trim() !== data!.settings.sshRemoteBind ||
         parseTypes(typesText).join(',') !== (data!.settings.allowedUploadTypes ?? []).join(','))
   );
 
@@ -141,6 +155,12 @@
 
   const portalText = (status: PortalStatus) => t(PORTAL_LIGHT_KEY[portalLight(status)]);
 
+  // Same four colours, same shared classes. `sshLight` owns the order (off beats a stale error,
+  // an error beats "starting", green needs a running child) and is asserted on its own.
+  const sshClass = (status: SshStatus) => sshLight(status);
+
+  const sshText = (status: SshStatus) => t(SSH_LIGHT_KEY[sshLight(status)]);
+
   function apply(response: SettingsResponse) {
     const settings: Settings = {
       publicUrl: response.settings?.publicUrl ?? '',
@@ -162,10 +182,17 @@
       portalUrl: response.settings?.portalUrl ?? '',
       allowedOrigins: Array.isArray(response.settings?.allowedOrigins)
         ? response.settings.allowedOrigins
-        : []
+        : [],
+      sshEnabled: response.settings?.sshEnabled ?? false,
+      sshHost: response.settings?.sshHost ?? '',
+      sshUser: response.settings?.sshUser ?? '',
+      sshPort: Number(response.settings?.sshPort ?? 0),
+      sshKeyPath: response.settings?.sshKeyPath ?? '',
+      sshRemoteBind: response.settings?.sshRemoteBind ?? ''
     };
     tailcatStatus = response.tailcatStatus ?? null;
     portalStatus = seedPortalStatus(settings);
+    sshStatus = seedSshStatus(settings);
     data = { ...response, settings };
     draft = { ...settings };
     typesText = settings.allowedUploadTypes.join(', ');
@@ -176,6 +203,7 @@
     if (!companion.isAdmin) return;
     companion.onTailcatUpdate = (status) => { tailcatStatus = status; };
     companion.onPortalUpdate = (status) => { portalStatus = status; };
+    companion.onSshUpdate = (status) => { sshStatus = status; };
     void (async () => {
       try {
         apply(await companion.getSettings());
@@ -186,6 +214,7 @@
     return () => {
       companion.onTailcatUpdate = undefined;
       companion.onPortalUpdate = undefined;
+      companion.onSshUpdate = undefined;
     };
   });
 
@@ -212,7 +241,13 @@
           // Round-tripped like tailcatAddress: the daemon keeps its own value while the portal
           // runs, so a stale page echoing an older URL cannot wipe it.
           portalUrl: draft.portalUrl.trim(),
-          allowedOrigins: parseOrigins(originsText)
+          allowedOrigins: parseOrigins(originsText),
+          sshEnabled: draft.sshEnabled,
+          sshHost: draft.sshHost.trim(),
+          sshUser: draft.sshUser.trim(),
+          sshPort: Number(draft.sshPort),
+          sshKeyPath: draft.sshKeyPath.trim(),
+          sshRemoteBind: draft.sshRemoteBind.trim()
         })
       );
       toasts.show(t('settings.toast.saved'), 'success');
@@ -509,6 +544,75 @@
             </div>
           {:else}
             <span class="hint" id="portal-hint">{t('settings.portal.disabled.hint')}</span>
+          {/if}
+        </div>
+      </section>
+
+      <!-- The outward variant, and optional: the hint below says so before any field is read. -->
+      <section class="card tile section" aria-labelledby="ssh">
+        <div class="section-copy">
+          <h2 id="ssh">{t('settings.ssh.title')}</h2>
+          <p class="muted">{t('settings.ssh.hint')}</p>
+          {#if sshStatus}
+            <p class="tailcat-status {sshClass(sshStatus)}" aria-live="polite">
+              <span class="dot" aria-hidden="true"></span>
+              <span class="tailcat-status-text">{sshText(sshStatus)}</span>
+            </p>
+          {/if}
+          <p class="muted tailcat-status-hint">{t('settings.ssh.status.hint')}</p>
+          <p class="muted tailcat-status-hint">{t('settings.ssh.optional.hint')}</p>
+          <p class="muted tailcat-status-hint">{t('settings.ssh.publicurl.hint')}</p>
+        </div>
+        <div class="fields">
+          <label class="check-field">
+            <input id="ssh-enabled" type="checkbox" bind:checked={draft.sshEnabled} aria-describedby="ssh-hint" />
+            <span>{t('settings.ssh.label')}</span>
+          </label>
+          <div class="field">
+            <label for="ssh-host">{t('settings.ssh.host.label')}</label>
+            <input id="ssh-host" class="input" type="text" placeholder={t('settings.ssh.host.placeholder')}
+              bind:value={draft.sshHost} autocomplete="off" spellcheck="false" aria-describedby="ssh-host-hint" />
+            <span class="hint" id="ssh-host-hint">{t('settings.ssh.host.hint')}</span>
+          </div>
+          <div class="field">
+            <label for="ssh-user">{t('settings.ssh.user.label')}</label>
+            <input id="ssh-user" class="input" type="text" placeholder={t('settings.ssh.user.placeholder')}
+              bind:value={draft.sshUser} autocomplete="off" spellcheck="false" aria-describedby="ssh-user-hint" />
+            <span class="hint" id="ssh-user-hint">{t('settings.ssh.user.hint')}</span>
+          </div>
+          <div class="field short">
+            <label for="ssh-port">{t('settings.ssh.port.label')}</label>
+            <div class="unit">
+              <!-- 0 means the ssh default (22), which is what the daemon stores, so 0 is allowed. -->
+              <input id="ssh-port" class="input" type="number" min="0" max="65535" inputmode="numeric" bind:value={draft.sshPort} aria-describedby="ssh-port-hint" />
+            </div>
+            <span class="hint" id="ssh-port-hint">{t('settings.ssh.port.hint')}</span>
+          </div>
+          <div class="field">
+            <label for="ssh-key">{t('settings.ssh.key.label')}</label>
+            <input id="ssh-key" class="input" type="text" placeholder={t('settings.ssh.key.placeholder')}
+              bind:value={draft.sshKeyPath} autocomplete="off" spellcheck="false" aria-describedby="ssh-key-hint" />
+            <span class="hint" id="ssh-key-hint">{t('settings.ssh.key.hint')}</span>
+          </div>
+          <div class="field">
+            <label for="ssh-remote-bind">{t('settings.ssh.bind.label')}</label>
+            <input id="ssh-remote-bind" class="input" type="text" placeholder={t('settings.ssh.bind.placeholder')}
+              bind:value={draft.sshRemoteBind} autocomplete="off" spellcheck="false" aria-describedby="ssh-bind-hint" />
+            <span class="hint" id="ssh-bind-hint">{t('settings.ssh.bind.hint')}</span>
+          </div>
+          <!-- No URL to copy and no QR: ssh discovers no address, so the QR keeps carrying the public
+               address the operator typed. The error field is gated by the light's own rule, not by
+               `error` alone: off beats a stale error, so a stopped tunnel shows grey and no red. -->
+          {#if sshStatus && sshLight(sshStatus) === 'error'}
+            <div class="field field-error">
+              <span class="hint" id="ssh-hint" role="alert">{t('settings.ssh.error')}: {sshStatus.error}</span>
+            </div>
+          {:else if draft.sshEnabled}
+            <div class="field">
+              <span class="hint" id="ssh-hint">{t('settings.ssh.starting')}</span>
+            </div>
+          {:else}
+            <span class="hint" id="ssh-hint">{t('settings.ssh.disabled.hint')}</span>
           {/if}
         </div>
       </section>
