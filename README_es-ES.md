@@ -368,6 +368,68 @@ El daemon busca `tailcat` en este orden: el PATH del sistema, un binario local l
 
 El túnel usa [Tailcat](https://tailscale.com/products/tailcat), que se encuentra bajo la **licencia BSD 3-Clause** (ver [THIRD-PARTY-LICENSES_es-ES.md](THIRD-PARTY-LICENSES_es-ES.md)).
 
+## Túnel Portal (relay propio)
+
+El túnel Portal publica la **superficie de dispositivo** mediante una URL HTTPS de un relay [Portal](https://github.com/gosuda/portal-tunnel) que ejecutas como binario (sin contenedor), de modo que el navegador de un teléfono en cualquier red puede abrir la interfaz del Companion con un certificado real: funcionan el service worker, la instalación y las notificaciones.
+
+Se activa en **Ajustes → Túnel** con:
+
+- **URL del relay** — el relay Portal que se usa, por ejemplo `https://relay.example.com`. Obligatoria para activarlo; vacía mantiene el portal apagado.
+- **Nombre del portal** — una etiqueta DNS como `companion`. El relay concede `https://<nombre>.<dominio-relay>/` si el nombre está libre; un nombre fijo mantiene la dirección del QR entre reinicios. Vacío pide uno aleatorio.
+- **Orígenes extra** (Ajustes) — una lista aceptada junto a `PI_COMPANION_ALLOWED_ORIGINS` para orígenes que la superficie de dispositivo debe admitir, por ejemplo un túnel HTTPS propio.
+
+Al activarlo, el daemon lanza `portal expose 127.0.0.1:<puerto de dispositivo> --relays <relayUrl> --discovery=false --name <nombre> --identity-path <directorio de datos>/portal/identity.json --log-format json` como proceso hijo, igual que tailcat. Cuando el hijo registra `event=relay_status state=ready` en la salida estándar, la URL anunciada (`alias_url` si el nombre fue concedido; si no `public_url`) se escribe en **Dirección pública**: el QR de emparejamiento y las invitaciones la usan y la superficie de dispositivo acepta su origen. Al apagar el portal se detiene el hijo y se limpia esa dirección pública si la había fijado el portal.
+
+El relay nunca ve el tráfico en claro: sólo lee el SNI del TLS y reenvía texto cifrado; el hijo `portal` completa el saludo TLS en local y después habla HTTP plano con la superficie de dispositivo en loopback. Sólo se expone `127.0.0.1:<puerto de dispositivo>` (43722 por defecto); la consola de administración (43721) nunca se le pasa.
+
+### Ejecutar el relay (binario + systemd, sin contenedor)
+
+Para un dominio `relay.example.com` cuyo certificado sale de Let's Encrypt (el soporte ACME del relay; credenciales de API DNS, como un token de Cloudflare, si el certificado usa DNS de Cloudflare), o detrás de un proxy inverso propio:
+
+```sh
+git clone https://github.com/gosuda/portal-tunnel
+cd portal-tunnel
+go build -trimpath -ldflags "-s -w" -o portal-relay ./cmd/relay-server
+go build -trimpath -ldflags "-s -w" -o portal ./cmd/portal-tunnel
+```
+
+Copia ambos binarios a `/usr/local/bin`: el relay va en el servidor y `portal` en la máquina del daemon. El entorno del relay (`/etc/portal-relay.env`):
+
+```dotenv
+PORTAL_URL=https://relay.example.com
+SNI_PORT=443
+IDENTITY_PATH=/var/lib/portal-relay
+APPROVAL_MODE=manual
+# Proveedor DNS para los certificados ACME (ejemplo con Cloudflare):
+# ACME_DNS_PROVIDER=cloudflare
+# CLOUDFLARE_TOKEN=<token con Zone:Read y DNS:Edit>
+```
+
+Unidad systemd (`/etc/systemd/system/portal-relay.service`):
+
+```ini
+[Unit]
+Description=Portal relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/portal-relay
+EnvironmentFile=/etc/portal-relay.env
+StateDirectory=portal-relay
+User=portal
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```sh
+systemctl enable --now portal-relay
+```
+
+Después activa el portal en **Ajustes → Túnel** con la URL del relay y el nombre.
+
 ## Metadatos y uso de la sesión
 
 El título de la sesión compartida, el modelo, el esfuerzo (effort) y el directorio de trabajo se refrescan en eventos de Gentle Shell y una vez por segundo mientras se comparte, incluso mientras esté inactivo. El detalle de la sesión muestra el uso de la ventana de contexto y el costo estimado de la sesión. El contexto nativo de Gentle Shell y los costos de uso registrados tienen prioridad; los informes independientes de la extensión rellenan los campos no disponibles. El uso ausente se muestra como no disponible, no como cero.
