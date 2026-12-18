@@ -8,7 +8,8 @@
   import { theme, CATALOGUE_THEMES, DENSITIES, type ThemePreference, type CatalogueTheme } from '#lib/theme.svelte.ts';
   import { langStore, setLang, LOCALES, localeName, t } from '#lib/i18n.svelte.ts';
   import { errorMessage, toasts } from '#lib/toast.svelte.ts';
-  import type { Settings, SettingsResponse, TailcatStatus } from '#lib/types.ts';
+  import type { PortalStatus, Settings, SettingsResponse, TailcatStatus } from '#lib/types.ts';
+  import { portalLight, PORTAL_LIGHT_KEY, seedPortalStatus } from '#lib/portal-tunnel.ts';
   import { estimatedCost, providerSnapshots, reportedTime, snapshotStatus, sourceLabel, usagePercent, weeklyConsumption } from '#lib/usage.ts';
 
   let tab = $state<'general' | 'usage'>('general');
@@ -32,19 +33,33 @@
   }
 
   let data = $state<SettingsResponse | null>(null);
-  let draft = $state<Settings>({ publicUrl: '', pairingTtlMinutes: 5, maxUploadMb: 25, allowedUploadTypes: [], bridgeEnabled: true, tailcatEnabled: false, tailcatAddress: '', tailcatPort: 0, deviceBind: '', pairingHttps: false, tlsSelfSigned: false });
+  let draft = $state<Settings>({ publicUrl: '', pairingTtlMinutes: 5, maxUploadMb: 25, allowedUploadTypes: [], bridgeEnabled: true, tailcatEnabled: false, tailcatAddress: '', tailcatPort: 0, deviceBind: '', pairingHttps: false, tlsSelfSigned: false, portalEnabled: false, relayUrl: '', portalName: '', portalUrl: '', allowedOrigins: [] });
   /** Comma or newline separated MIME patterns, edited as text. */
   let typesText = $state('');
+  /** Comma or newline separated origins, edited as text like the upload types. */
+  let originsText = $state('');
   let saving = $state(false);
   let error = $state('');
   let loadError = $state('');
   /** Live tailcat tunnel state from the daemon (green/red/amber indicator). */
   let tailcatStatus = $state<TailcatStatus | null>(null);
+  /**
+   * Live portal tunnel state. The settings GET does not carry one (the daemon only broadcasts
+   * `portal.update`), so it starts from `seedPortalStatus` and every frame replaces it.
+   */
+  let portalStatus = $state<PortalStatus | null>(null);
 
   const parseTypes = (text: string) =>
     text
       .split(/[\s,]+/)
       .map((value) => value.trim().toLowerCase())
+      .filter(Boolean);
+
+  /** Same shape as the upload types: origins carry no spaces, so both separators are safe here. */
+  const parseOrigins = (text: string) =>
+    text
+      .split(/[\s,]+/)
+      .map((value) => value.trim())
       .filter(Boolean);
 
   const dirty = $derived(
@@ -63,6 +78,16 @@
         draft.pairingHttps !== data!.settings.pairingHttps ||
         draft.deviceBind.trim() !== data!.settings.deviceBind ||
         draft.tailcatAddress.trim() !== data!.settings.tailcatAddress ||
+        // Portal tunnel. Every field save() sends is compared here: a field outside this
+        // check is a field whose edit never shows the save bar, which is how a switch gets
+        // dropped in silence.
+        draft.portalEnabled !== data!.settings.portalEnabled ||
+        draft.relayUrl.trim() !== data!.settings.relayUrl ||
+        draft.portalName.trim() !== data!.settings.portalName ||
+        // Discovered by the daemon, round-tripped like tailcatAddress, so a stale page cannot
+        // look "clean" while holding a URL the daemon no longer has.
+        draft.portalUrl.trim() !== data!.settings.portalUrl ||
+        parseOrigins(originsText).join(',') !== (data!.settings.allowedOrigins ?? []).join(',') ||
         parseTypes(typesText).join(',') !== (data!.settings.allowedUploadTypes ?? []).join(','))
   );
 
@@ -109,6 +134,13 @@
     return t('settings.tailcat.disabled');
   };
 
+  // The portal light shares the tailcat one's classes: same four colours, same rules. What it
+  // reports differs -- `portalLight` owns that order (off beats a stale error, an error beats
+  // "starting", green needs both a running child and a URL) and is asserted on its own.
+  const portalClass = (status: PortalStatus) => portalLight(status);
+
+  const portalText = (status: PortalStatus) => t(PORTAL_LIGHT_KEY[portalLight(status)]);
+
   function apply(response: SettingsResponse) {
     const settings: Settings = {
       publicUrl: response.settings?.publicUrl ?? '',
@@ -123,17 +155,27 @@
       tailcatPort: Number(response.settings?.tailcatPort ?? 0),
       deviceBind: response.settings?.deviceBind ?? '',
       pairingHttps: response.settings?.pairingHttps ?? false,
-      tlsSelfSigned: response.settings?.tlsSelfSigned ?? false
+      tlsSelfSigned: response.settings?.tlsSelfSigned ?? false,
+      portalEnabled: response.settings?.portalEnabled ?? false,
+      relayUrl: response.settings?.relayUrl ?? '',
+      portalName: response.settings?.portalName ?? '',
+      portalUrl: response.settings?.portalUrl ?? '',
+      allowedOrigins: Array.isArray(response.settings?.allowedOrigins)
+        ? response.settings.allowedOrigins
+        : []
     };
     tailcatStatus = response.tailcatStatus ?? null;
+    portalStatus = seedPortalStatus(settings);
     data = { ...response, settings };
     draft = { ...settings };
     typesText = settings.allowedUploadTypes.join(', ');
+    originsText = settings.allowedOrigins.join(', ');
   }
 
   onMount(() => {
     if (!companion.isAdmin) return;
     companion.onTailcatUpdate = (status) => { tailcatStatus = status; };
+    companion.onPortalUpdate = (status) => { portalStatus = status; };
     void (async () => {
       try {
         apply(await companion.getSettings());
@@ -143,6 +185,7 @@
     })();
     return () => {
       companion.onTailcatUpdate = undefined;
+      companion.onPortalUpdate = undefined;
     };
   });
 
@@ -162,7 +205,14 @@
           tailcatPort: Number(draft.tailcatPort),
           deviceBind: draft.deviceBind.trim(),
           pairingHttps: draft.pairingHttps,
-          tlsSelfSigned: draft.tlsSelfSigned
+          tlsSelfSigned: draft.tlsSelfSigned,
+          portalEnabled: draft.portalEnabled,
+          relayUrl: draft.relayUrl.trim(),
+          portalName: draft.portalName.trim(),
+          // Round-tripped like tailcatAddress: the daemon keeps its own value while the portal
+          // runs, so a stale page echoing an older URL cannot wipe it.
+          portalUrl: draft.portalUrl.trim(),
+          allowedOrigins: parseOrigins(originsText)
         })
       );
       toasts.show(t('settings.toast.saved'), 'success');
@@ -396,6 +446,65 @@
             </div>
           {:else}
             <span class="hint">{t('settings.tailcat.disabled.hint')}</span>
+          {/if}
+        </div>
+      </section>
+
+      <section class="card tile section" aria-labelledby="portal">
+        <div class="section-copy">
+          <h2 id="portal">{t('settings.portal.title')}</h2>
+          <p class="muted">{t('settings.portal.hint')}</p>
+          {#if portalStatus}
+            <p class="tailcat-status {portalClass(portalStatus)}" aria-live="polite">
+              <span class="dot" aria-hidden="true"></span>
+              <span class="tailcat-status-text">{portalText(portalStatus)}</span>
+            </p>
+          {/if}
+          <p class="muted tailcat-status-hint">{t('settings.portal.status.hint')}</p>
+          <p class="muted tailcat-status-hint">{t('settings.portal.install.hint')}</p>
+        </div>
+        <div class="fields">
+          <label class="check-field">
+            <input id="portal-enabled" type="checkbox" bind:checked={draft.portalEnabled} aria-describedby="portal-hint" />
+            <span>{t('settings.portal.label')}</span>
+          </label>
+          <div class="field">
+            <label for="relay-url">{t('settings.portal.relay.label')}</label>
+            <input id="relay-url" class="input" type="url" inputmode="url" placeholder={t('settings.portal.relay.placeholder')}
+              bind:value={draft.relayUrl} autocomplete="off" spellcheck="false" aria-describedby="relay-url-hint" />
+            <span class="hint" id="relay-url-hint">{t('settings.portal.relay.hint')}</span>
+          </div>
+          <div class="field">
+            <label for="portal-name">{t('settings.portal.name.label')}</label>
+            <input id="portal-name" class="input" type="text" placeholder={t('settings.portal.name.placeholder')}
+              bind:value={draft.portalName} autocomplete="off" spellcheck="false" aria-describedby="portal-name-hint" />
+            <span class="hint" id="portal-name-hint">{t('settings.portal.name.hint')}</span>
+          </div>
+          <div class="field">
+            <label for="portal-origins">{t('settings.portal.origins.label')}</label>
+            <input id="portal-origins" class="input" type="text" placeholder={t('settings.portal.origins.placeholder')}
+              bind:value={originsText} autocomplete="off" spellcheck="false" aria-describedby="portal-origins-hint" />
+            <span class="hint" id="portal-origins-hint">{t('settings.portal.origins.hint')}</span>
+          </div>
+          {#if portalStatus && portalStatus.running && portalStatus.url}
+            <div class="field">
+              <label for="portal-url">{t('settings.portal.url.label')}</label>
+              <div class="unit">
+                <input id="portal-url" class="input" type="text" readonly value={portalStatus.url} />
+                <button type="button" class="btn copy" id="portal-copy" onclick={() => { if (portalStatus) navigator.clipboard.writeText(portalStatus.url); }}><Icon name="copy" size={14} /></button>
+              </div>
+              <span class="hint" id="portal-hint">{t('settings.portal.url.hint')}</span>
+            </div>
+          {:else if portalStatus && portalStatus.error}
+            <div class="field field-error">
+              <span class="hint" id="portal-hint" role="alert">{t('settings.portal.error')}: {portalStatus.error}</span>
+            </div>
+          {:else if draft.portalEnabled}
+            <div class="field">
+              <span class="hint" id="portal-hint">{t('settings.portal.starting')}</span>
+            </div>
+          {:else}
+            <span class="hint" id="portal-hint">{t('settings.portal.disabled.hint')}</span>
           {/if}
         </div>
       </section>
