@@ -379,6 +379,8 @@ Enable it from **Settings → Tunnel** with:
 
 When enabled the daemon starts `portal expose 127.0.0.1:<device port> --relays <relayUrl> --discovery=false --name <name> --identity-path <data dir>/portal/identity.json --log-format json` as a child process, the same shape as tailcat. When the child logs `event=relay_status state=ready` on stdout, the reported URL (`alias_url` when the name was granted, else `public_url`) is written to the **Public address** setting — the pairing QR and invites carry it and the device surface accepts its origin. Turning the portal off stops the child and clears that Public address when the portal was the one that set it.
 
+The daemon keeps reading the child's `relay_status` records for its whole life: when the relay stops serving (`connecting`, `failed`, an approval request or a deselection), the tunnel is marked down, the **Public address stops advertising the dead URL**, and after a 60-second grace the child is replaced with backoff (5 s → 60 s) so a fresh lease — possibly on a new URL — is attempted. `GET /api/settings` carries `portalStatus { enabled, running, url, relayUrl, name, error }`, with `url` present only while the tunnel is actually serving.
+
 The relay never sees the traffic in clear: it reads the TLS SNI only and forwards ciphertext; the `portal` child completes the TLS handshake locally and then talks plain HTTP to the device surface on loopback. Only `127.0.0.1:<device port>` (43722 by default) is ever exposed; the admin console (43721) is never passed to it.
 
 ### Run the relay (binary + systemd, no container)
