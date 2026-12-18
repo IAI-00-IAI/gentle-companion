@@ -2,32 +2,56 @@
 //!
 //! When enabled, the daemon spawns `portal expose <device port> --relays <relay>
 //! --discovery=false --name <name> --identity-path <data dir>/portal/identity.json
-//! --log-format json` and reads the URL it announces on stdout. The relay forwards the
-//! browser's TLS bytes by SNI; the Tunnel completes the TLS handshake locally and then
-//! talks plain HTTP to the device surface on loopback, exactly like tailcat forwards to
-//! loopback today. Only the device port is ever given to the child.
+//! --log-format json` and keeps reading its stdout for the life of the child: the relay's
+//! state changes arrive there as `relay_status` records (`ready` with a URL, `connecting`
+//! while reconnecting, `failed` with a reason, `approval` when the relay refuses the lease).
+//! The relay forwards the browser's TLS bytes by SNI; `portal expose` completes the TLS
+//! handshake locally and then talks plain HTTP to the device surface on loopback. Only the
+//! device port is ever given to the child.
+//!
+//! **Readiness is not a one-time fact**: a child that stays alive while its relay stops
+//! serving would leave a green URL that answers nothing — worse than an error. The supervisor
+//! reads every line, turns a non-ready state into `running = false` with the reason, and when
+//! the relay does not come back within the grace it kills the child and starts a fresh lease
+//! with backoff.
 //!
 //! Source: portal-tunnel (gosuda, MIT), `cmd/portal-tunnel` (`portal expose`), sdk/expose.go
-//! (`RelayStatus`, `announceRelayStatusChange`: line "service ready at <url> (short URL:
-//! <alias>)", `--log-format json` puts one zerolog JSON record per line on stdout with
-//! `event=relay_status`, `state=ready|connecting|failed`, `public_url`, `alias_url`).
+//! (`RelayStatus`, `announceRelayStatusChange`, `relayStatusLogEvent`).
 
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::io::AsyncBufReadExt;
-use tokio::process::Command;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command};
 use tracing::{debug, warn};
 
-/// How long the daemon waits for `portal expose` to report a ready relay.
+/// How long the daemon waits for `portal expose` to report a ready relay on start.
+#[cfg(not(test))]
 const READY_TIMEOUT: Duration = Duration::from_secs(20);
+#[cfg(test)]
+const READY_TIMEOUT: Duration = Duration::from_millis(2500);
+/// How long a relay may stay non-ready (connecting/reconnecting) before the child is replaced.
+#[cfg(not(test))]
+const DEGRADED_GRACE: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const DEGRADED_GRACE: Duration = Duration::from_millis(400);
+#[cfg(not(test))]
+const BACKOFF_START: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const BACKOFF_START: Duration = Duration::from_millis(150);
+#[cfg(not(test))]
+const BACKOFF_MAX: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const BACKOFF_MAX: Duration = Duration::from_millis(500);
 
 #[derive(Debug, PartialEq)]
 pub enum PortalError {
     NotFound(String),
     Spawn(String),
     ReadyTimeout,
-    ReadUrl(String),
+    /// The relay reported a failure (or refused the lease) before a URL was ready.
+    RelayFailed(String),
     AlreadyRunning,
     NotRunning,
 }
@@ -38,7 +62,7 @@ impl std::fmt::Display for PortalError {
             PortalError::NotFound(s) => write!(f, "portal binary not found: {s}"),
             PortalError::Spawn(s) => write!(f, "failed to spawn portal: {s}"),
             PortalError::ReadyTimeout => write!(f, "timeout waiting for the portal to report a ready URL"),
-            PortalError::ReadUrl(s) => write!(f, "failed to read the portal URL: {s}"),
+            PortalError::RelayFailed(s) => write!(f, "portal relay failed: {s}"),
             PortalError::AlreadyRunning => write!(f, "process already running"),
             PortalError::NotRunning => write!(f, "process not running"),
         }
@@ -56,6 +80,70 @@ pub struct PortalStatus {
     pub relay_url: String,
     pub name: String,
     pub error: String,
+}
+
+/// What one stdout line of `portal expose --log-format json` said about the relay.
+#[derive(Debug, PartialEq)]
+pub(crate) enum PortalEvent {
+    /// The relay is ready and announced this URL (alias_url when the name was granted, else
+    /// public_url).
+    Ready(String),
+    /// The relay is not serving right now and may come back (connecting / reconnecting).
+    Degraded(String),
+    /// The relay failed, the lease was refused, or the exposure was deselected: replace the child.
+    Failed(String),
+    /// Any other log line.
+    Other,
+}
+
+fn parse_portal_line(line: &str) -> PortalEvent {
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(line) else {
+        return PortalEvent::Other;
+    };
+    if json.get("event").and_then(serde_json::Value::as_str) != Some("relay_status") {
+        return PortalEvent::Other;
+    }
+    let text_of = |key: &str| json.get(key).and_then(serde_json::Value::as_str).map(str::to_string);
+    if json.get("deselected").and_then(serde_json::Value::as_bool) == Some(true) {
+        return PortalEvent::Failed("relay deselected the exposure".to_string());
+    }
+    if let Some(approval) = text_of("approval").filter(|value| !value.is_empty()) {
+        return PortalEvent::Failed(format!("relay requires approval ({approval})"));
+    }
+    let state = text_of("state").unwrap_or_default();
+    match state.as_str() {
+        "ready" => {
+            let alias = text_of("alias_url").filter(|value| !value.is_empty());
+            let public = text_of("public_url");
+            let url = alias.or(public).unwrap_or_default();
+            let url = url.trim().to_string();
+            if url.starts_with("https://") || url.starts_with("http://") {
+                PortalEvent::Ready(url)
+            } else {
+                PortalEvent::Other
+            }
+        }
+        "connecting" => PortalEvent::Degraded("relay reconnecting".to_string()),
+        "failed" => {
+            let failure = text_of("failure").filter(|value| !value.is_empty());
+            let message = text_of("message").filter(|value| !value.is_empty());
+            let reason = match (failure, message) {
+                (Some(failure), _) => format!("relay failed ({failure})"),
+                (None, Some(message)) => format!("relay failed: {message}"),
+                (None, None) => "relay failed".to_string(),
+            };
+            PortalEvent::Failed(reason)
+        }
+        _ => PortalEvent::Other,
+    }
+}
+
+/// Reads one stdout line and returns the ready URL, if the line announces one.
+pub(crate) fn ready_url_from_line(line: &str) -> Option<String> {
+    match parse_portal_line(line) {
+        PortalEvent::Ready(url) => Some(url),
+        _ => None,
+    }
 }
 
 /// Builds the `portal expose` arguments.
@@ -86,44 +174,44 @@ pub(crate) fn expose_args(port: u16, relay_url: &str, name: &str, identity_path:
     args
 }
 
-/// Reads one stdout line of `portal expose --log-format json`.
-///
-/// Returns the URL when the line announces a ready relay: the granted short URL
-/// (`alias_url`) when the relay granted the requested name, the canonical `public_url`
-/// otherwise. Anything that is not a `relay_status` record with `state == "ready"` and an
-/// absolute http(s) URL is ignored — `connecting`, `failed` (Portal retries other relays),
-/// and log lines of other events.
-pub(crate) fn ready_url_from_line(line: &str) -> Option<String> {
-    let json: serde_json::Value = serde_json::from_str(line).ok()?;
-    if json.get("event").and_then(serde_json::Value::as_str) != Some("relay_status") {
-        return None;
-    }
-    if json.get("state").and_then(serde_json::Value::as_str) != Some("ready") {
-        return None;
-    }
-    let alias = json.get("alias_url").and_then(serde_json::Value::as_str).filter(|value| !value.is_empty());
-    let public = json.get("public_url").and_then(serde_json::Value::as_str);
-    let url = alias.or(public)?.trim();
-    (url.starts_with("https://") || url.starts_with("http://")).then(|| url.to_string())
-}
-
 /// Where the portal identity lives: beside the daemon's other state, never in `$HOME`.
 pub(crate) fn identity_path(data_dir: &Path) -> std::path::PathBuf {
     data_dir.join("portal").join("identity.json")
 }
 
-/// Manages a `portal expose` process.
-#[derive(Debug, Default)]
+#[derive(Default)]
+struct PortalRunState {
+    running: bool,
+    url: String,
+    error: String,
+}
+
+/// What the supervisor was launched with; the child is respawned with the same values.
+#[derive(Clone)]
+struct PortalSpawn {
+    port: u16,
+    relay_url: String,
+    name: String,
+    identity: std::path::PathBuf,
+    log_file: std::path::PathBuf,
+}
+
+/// Manages and supervises the `portal expose` child.
+#[derive(Default)]
 #[must_use]
 pub struct PortalManager {
-    child: Option<tokio::process::Child>,
-    url: String,
+    run: Arc<Mutex<PortalRunState>>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
     port: u16,
-    running: bool,
-    error: String,
-    /// What the running child was launched with; a change of relay or name restarts it.
     launch_relay: String,
     launch_name: String,
+}
+
+enum ChildEnd {
+    Stopped,
+    Ended(String),
+    Degraded(String),
 }
 
 impl PortalManager {
@@ -131,28 +219,39 @@ impl PortalManager {
         Self::default()
     }
 
-    /// Current status for the UI indicator.
-    pub fn status(&self, enabled: bool, relay_url: &str, name: &str) -> PortalStatus {
-        PortalStatus {
-            enabled,
-            running: self.running,
-            url: self.url.clone(),
-            relay_url: relay_url.to_string(),
-            name: name.to_string(),
-            error: self.error.clone(),
+    fn set_state(&self, running: bool, error: String, url: Option<String>) {
+        let mut state = self.run.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.running = running;
+        state.error = error;
+        if let Some(url) = url {
+            state.url = url;
         }
     }
 
-    pub fn url(&self) -> &str {
-        &self.url
+    /// Whether a supervisor (and with it a child) exists.
+    pub fn is_running(&self) -> bool {
+        self.task.is_some()
+    }
+
+    /// Current status for the UI indicator.
+    pub fn status(&self, enabled: bool, relay_url: &str, name: &str) -> PortalStatus {
+        let state = self.run.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        PortalStatus {
+            enabled,
+            running: state.running,
+            url: state.url.clone(),
+            relay_url: relay_url.to_string(),
+            name: name.to_string(),
+            error: state.error.clone(),
+        }
+    }
+
+    pub fn url(&self) -> String {
+        self.run.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).url.clone()
     }
 
     pub fn port(&self) -> u16 {
         self.port
-    }
-
-    pub fn is_running(&self) -> bool {
-        self.running
     }
 
     pub fn launch_relay(&self) -> &str {
@@ -163,130 +262,247 @@ impl PortalManager {
         &self.launch_name
     }
 
-    /// Starts `portal expose` for the device port. Returns the URL the relay reported.
-    /// On failure the spawned child is killed and the error is recorded in `self.error`.
+    /// Starts the supervisor and waits for the first ready URL (Ok) or the first failure (Err).
+    /// On failure the supervisor keeps retrying with backoff while the mode stays on.
     pub async fn start(&mut self, port: u16, relay_url: &str, name: &str, data_dir: &Path) -> Result<String, PortalError> {
-        if self.running {
+        if self.task.is_some() {
             return Err(PortalError::AlreadyRunning);
         }
-        self.error.clear();
+        self.set_state(false, String::new(), Some(String::new()));
         if relay_url.trim().is_empty() {
             let error = PortalError::Spawn("a relay URL is required".to_string());
-            self.error = error.to_string();
+            self.set_state(false, error.to_string(), None);
             return Err(error);
         }
 
         let hint = portal_install_hint().to_string();
-        let portal_bin = find_portal_bin().ok_or_else(|| {
+        if find_portal_bin().is_none() {
             let error = PortalError::NotFound(hint);
-            self.error = error.to_string();
-            error
-        })?;
-        debug!(portal_bin = ?portal_bin, "starting portal expose");
-
+            self.set_state(false, error.to_string(), None);
+            return Err(error);
+        }
         let state_dir = data_dir.join("portal");
         if let Err(error) = std::fs::create_dir_all(&state_dir) {
             let error = PortalError::Spawn(format!("cannot create {}: {error}", state_dir.display()));
-            self.error = error.to_string();
+            self.set_state(false, error.to_string(), None);
             return Err(error);
         }
-        let identity = identity_path(data_dir);
-        let args = expose_args(port, relay_url, name, &identity);
+        let spawn = PortalSpawn {
+            port,
+            relay_url: relay_url.trim().trim_end_matches('/').to_string(),
+            name: name.trim().to_string(),
+            identity: identity_path(data_dir),
+            log_file: state_dir.join("expose.log"),
+        };
+        self.port = port;
+        self.launch_relay = spawn.relay_url.clone();
+        self.launch_name = spawn.name.clone();
 
-        // Same reason as tailcat's serve.log: the child must not hold the parent's stderr
-        // pipe open after the daemon goes away.
-        let expose_log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(state_dir.join("expose.log"))
-            .ok();
-        let mut output = Command::new(&portal_bin)
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(match expose_log {
-                Some(file) => std::process::Stdio::from(file),
-                None => std::process::Stdio::null(),
-            })
-            .spawn()
-            .map_err(|e| {
-                let error = PortalError::Spawn(e.to_string());
-                self.error = error.to_string();
-                error
-            })?;
-
-        let stdout = output.stdout.take().unwrap();
-        let mut line_buf = tokio::io::BufReader::new(stdout);
-        let mut line = String::new();
-        let ready = tokio::time::timeout(READY_TIMEOUT, async move {
+        let run = self.run.clone();
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let mut backoff = BACKOFF_START;
             loop {
-                line.clear();
-                let bytes = line_buf
-                    .read_line(&mut line)
-                    .await
-                    .map_err(|e| PortalError::ReadUrl(e.to_string()))?;
-                if bytes == 0 {
-                    return Err(PortalError::ReadyTimeout);
+                let end = run_child(&spawn, &run, &mut rx).await;
+                match end {
+                    ChildEnd::Stopped => break,
+                    ChildEnd::Ended(message) | ChildEnd::Degraded(message) => {
+                        set_run(&run, false, message, None);
+                        debug!("portal child ended; will retry after backoff");
+                    }
                 }
-                if let Some(url) = ready_url_from_line(&line) {
-                    return Ok(url);
+                if wait_or_stop(&mut rx, backoff).await {
+                    break;
                 }
+                backoff = (backoff * 2).min(BACKOFF_MAX);
             }
-        })
-        .await;
+            set_run(&run, false, String::new(), None);
+        });
+        self.stop = Some(tx);
+        self.task = Some(task);
 
-        match ready {
-            Ok(Ok(url)) => {
-                self.child = Some(output);
-                self.url = url.clone();
-                self.port = port;
-                self.running = true;
-                self.launch_relay = relay_url.trim().trim_end_matches('/').to_string();
-                self.launch_name = name.trim().to_string();
+        let deadline = tokio::time::Instant::now() + READY_TIMEOUT;
+        loop {
+            let (running, url, error) = {
+                let state = self.run.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                (state.running, state.url.clone(), state.error.clone())
+            };
+            if running {
                 debug!(%url, "portal expose reported a ready URL");
-                Ok(url)
+                return Ok(url);
             }
-            Ok(Err(err)) => {
-                let _ = output.kill().await;
-                let _ = output.wait().await;
-                self.error = err.to_string();
-                warn!(error = ?err, "portal expose failed to start");
-                Err(err)
+            if !error.is_empty() {
+                warn!(%error, "portal expose failed to start");
+                return Err(PortalError::RelayFailed(error));
             }
-            Err(_) => {
-                let _ = output.kill().await;
-                let _ = output.wait().await;
-                self.error = PortalError::ReadyTimeout.to_string();
-                warn!("portal expose failed to start: no ready URL within the timeout");
-                Err(PortalError::ReadyTimeout)
+            if tokio::time::Instant::now() >= deadline {
+                let message = PortalError::ReadyTimeout.to_string();
+                self.set_state(false, message, None);
+                warn!("portal expose did not report a ready URL within the timeout");
+                return Err(PortalError::ReadyTimeout);
             }
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
 
-    /// Stops the portal child and clears the recorded URL and error.
+    /// Stops the supervisor (killing the child) and clears the recorded state.
     pub async fn stop(&mut self) -> Result<(), PortalError> {
-        if !self.running {
+        let Some(task) = self.task.take() else {
             return Err(PortalError::NotRunning);
+        };
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
         }
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            debug!("portal tunnel stopped");
-        }
-        self.url.clear();
-        self.error.clear();
-        self.running = false;
-        self.launch_relay.clear();
-        self.launch_name.clear();
+        let _ = task.await;
+        self.set_state(false, String::new(), Some(String::new()));
         Ok(())
     }
+}
 
-    #[cfg(test)]
-    pub fn set_running_for_test(&mut self, url: &str, port: u16) {
-        self.url = url.to_string();
-        self.port = port;
-        self.running = true;
+fn set_run(run: &Arc<Mutex<PortalRunState>>, running: bool, error: String, url: Option<String>) {
+    let mut state = run.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.running = running;
+    state.error = error;
+    if let Some(url) = url {
+        state.url = url;
     }
+}
+
+async fn wait_or_stop(rx: &mut tokio::sync::oneshot::Receiver<()>, dur: Duration) -> bool {
+    tokio::select! {
+        _ = &mut *rx => true,
+        _ = tokio::time::sleep(dur) => false,
+    }
+}
+
+/// Runs one child until it stops, exits, or its relay is degraded beyond the grace.
+async fn run_child(spawn: &PortalSpawn, run: &Arc<Mutex<PortalRunState>>, rx: &mut tokio::sync::oneshot::Receiver<()>) -> ChildEnd {
+    let mut child = match spawn_portal(spawn) {
+        Ok(child) => child,
+        Err(error) => return ChildEnd::Ended(error),
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill().await;
+        return ChildEnd::Ended("portal stdout was not available".to_string());
+    };
+    let stderr_tail = child.stderr.take().map(drain_last_line);
+    let mut lines = BufReader::new(stdout).lines();
+    let mut degraded_since: Option<tokio::time::Instant> = None;
+    let mut saw_ready = false;
+
+    loop {
+        let grace_deadline = degraded_since.map(|at| at + DEGRADED_GRACE);
+        tokio::select! {
+            _ = &mut *rx => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return ChildEnd::Stopped;
+            }
+            line = lines.next_line() => match line {
+                Ok(Some(text)) => match parse_portal_line(&text) {
+                    PortalEvent::Ready(url) => {
+                        saw_ready = true;
+                        degraded_since = None;
+                        set_run(run, true, String::new(), Some(url));
+                    }
+                    PortalEvent::Degraded(reason) => {
+                        // Only a downgrade of a connected tunnel is news: before the first
+                        // ready this is just the startup retries.
+                        if saw_ready {
+                            set_run(run, false, reason, None);
+                            degraded_since.get_or_insert_with(tokio::time::Instant::now);
+                        }
+                    }
+                    PortalEvent::Failed(reason) => {
+                        set_run(run, false, reason.clone(), None);
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        return ChildEnd::Degraded(reason);
+                    }
+                    PortalEvent::Other => {}
+                },
+                Ok(None) | Err(_) => {
+                    let status = child.wait().await;
+                    let message = exit_message("portal exited", status, &stderr_tail);
+                    set_run(run, false, message.clone(), None);
+                    return ChildEnd::Ended(message);
+                }
+            },
+            _ = async {
+                match grace_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                // The relay did not come back within the grace: replace the child so a fresh
+                // lease (and possibly another relay URL) is attempted.
+                let message = format!("relay not ready for {}s; restarting portal", DEGRADED_GRACE.as_secs());
+                set_run(run, false, message.clone(), None);
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return ChildEnd::Degraded(message);
+            }
+        }
+    }
+}
+
+/// Keeps the last non-empty stderr line (trimmed, at most 300 chars) for the error message.
+fn drain_last_line(stderr: tokio::process::ChildStderr) -> Arc<Mutex<String>> {
+    let tail = Arc::new(Mutex::new(String::new()));
+    let sink = tail.clone();
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(stderr);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let text = line.trim();
+                    if !text.is_empty() {
+                        let capped: String = text.chars().rev().take(300).collect::<Vec<char>>().into_iter().rev().collect();
+                        *sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = capped;
+                    }
+                }
+            }
+        }
+    });
+    tail
+}
+
+fn exit_message(prefix: &str, exit: Result<std::process::ExitStatus, std::io::Error>, stderr: &Option<Arc<Mutex<String>>>) -> String {
+    let code = match exit {
+        Ok(status) => status.code().map(|code| code.to_string()).unwrap_or_else(|| "signal".to_string()),
+        Err(error) => error.to_string(),
+    };
+    let detail = stderr
+        .as_ref()
+        .map(|tail| tail.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone())
+        .unwrap_or_default();
+    if detail.is_empty() {
+        format!("{prefix} ({code})")
+    } else {
+        format!("{prefix} ({code}): {detail}")
+    }
+}
+
+fn spawn_portal(spawn: &PortalSpawn) -> Result<Child, String> {
+    let bin = find_portal_bin().ok_or_else(|| "portal binary not found on PATH".to_string())?;
+    let args = expose_args(spawn.port, &spawn.relay_url, &spawn.name, &spawn.identity);
+    // Same reason as tailcat's serve.log: the child must not hold the parent's stderr pipe
+    // open after the daemon goes away.
+    let expose_log = std::fs::OpenOptions::new().create(true).append(true).open(&spawn.log_file).ok();
+    Command::new(&bin)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(match expose_log {
+            Some(file) => std::process::Stdio::from(file),
+            None => std::process::Stdio::null(),
+        })
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| format!("cannot start {bin}: {error}"))
 }
 
 fn portal_install_hint() -> &'static str {

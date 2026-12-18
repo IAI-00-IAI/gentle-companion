@@ -93,7 +93,7 @@ async fn portal_manager_starts_and_reports_the_url_with_a_fake_binary() {
         r#"#!/bin/sh
 echo '{"event":"relay_status","state":"connecting"}'
 echo '{"event":"relay_status","state":"ready","public_url":"https://abc.relay.example","alias_url":"https://companion.relay.example"}'
-sleep 3
+/bin/sleep 10
 "#,
     )
     .unwrap();
@@ -115,14 +115,18 @@ sleep 3
 }
 
 #[tokio::test]
-async fn portal_manager_records_an_error_when_no_ready_line_arrives() {
+async fn portal_manager_reports_a_relay_failure_and_keeps_retrying() {
     let (_serial, _path) = isolated_fake_binary();
     let tmp = scratch("error");
     std::fs::create_dir_all(&tmp).unwrap();
     let data_dir = scratch("error-data");
 
     let fake = tmp.join("portal");
-    std::fs::write(&fake, "#!/bin/sh\necho '{\"event\":\"relay_status\",\"state\":\"failed\"}'\n").unwrap();
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\necho '{\"event\":\"relay_status\",\"state\":\"failed\",\"failure\":\"terminal\"}'\n/bin/sleep 10\n",
+    )
+    .unwrap();
     std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let _link = CwdPortalLink::to(&fake);
 
@@ -130,14 +134,122 @@ async fn portal_manager_records_an_error_when_no_ready_line_arrives() {
     let error = manager
         .start(43722, "https://relay.example", "companion", &data_dir)
         .await
-        .expect_err("a portal that never reports ready must not look started");
-    assert_eq!(error, PortalError::ReadyTimeout);
-    assert!(!manager.is_running());
+        .expect_err("a relay that reports failed must not look started");
+    let PortalError::RelayFailed(message) = error else { panic!("expected RelayFailed, got {error:?}") };
+    assert!(message.contains("relay failed"), "the reason names the relay failure: {message}");
+    assert!(manager.is_running(), "the supervisor stays for retries");
+    let status = manager.status(true, "https://relay.example", "companion");
+    assert!(!status.running);
+    assert!(status.error.contains("relay failed"));
     assert!(manager.url().is_empty());
-    assert!(!manager.status(true, "https://relay.example", "companion").error.is_empty());
+
+    manager.stop().await.expect("the supervisor is stopped");
+    assert!(!manager.is_running());
 
     let _ = std::fs::remove_dir_all(&tmp);
     let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+/// A child that stays alive while its relay stops serving must not leave a green URL: the
+/// supervisor reads the state change, marks the tunnel down, and after the grace replaces the
+/// child so a fresh lease (a new URL) is attempted.
+#[tokio::test]
+async fn portal_manager_replaces_a_child_whose_relay_stops_serving() {
+    let (_serial, _path) = isolated_fake_binary();
+    let tmp = scratch("degrade");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let data_dir = scratch("degrade-data");
+    let count_file = tmp.join("runs");
+
+    let fake = tmp.join("portal");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\nif [ ! -f {count} ]; then echo 1 > {count}; echo '{{\"event\":\"relay_status\",\"state\":\"ready\",\"public_url\":\"https://first.relay.example\"}}'; /bin/sleep 0.15; echo '{{\"event\":\"relay_status\",\"state\":\"connecting\"}}'; /bin/sleep 10; else echo '{{\"event\":\"relay_status\",\"state\":\"ready\",\"public_url\":\"https://second.relay.example\"}}'; /bin/sleep 10; fi\n",
+            count = count_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let _link = CwdPortalLink::to(&fake);
+
+    let mut manager = PortalManager::new();
+    let first = manager.start(43722, "https://relay.example", "companion", &data_dir).await.unwrap();
+    assert_eq!(first, "https://first.relay.example");
+
+    let mut saw_down = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        let status = manager.status(true, "https://relay.example", "companion");
+        if !status.running && !status.error.is_empty() {
+            saw_down = true;
+        }
+        if status.running && status.url == "https://second.relay.example" {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("the supervisor never recovered with a new URL; last status: {status:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(saw_down, "the degraded state must be visible while the relay is gone");
+
+    manager.stop().await.unwrap();
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+/// The watcher mirrors the supervisor into settings: when the relay drops, portalUrl (and the
+/// Public address when the portal set it) stops advertising the dead URL.
+#[tokio::test]
+async fn portal_watcher_stops_announcing_a_dead_url_when_the_relay_fails() {
+    let (_serial, _path) = isolated_fake_binary();
+    let tmp = scratch("watch");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let fake = tmp.join("portal");
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\necho '{\"event\":\"relay_status\",\"state\":\"ready\",\"public_url\":\"https://dead.relay.example\"}'\n/bin/sleep 0.6\necho '{\"event\":\"relay_status\",\"state\":\"failed\",\"failure\":\"terminal\"}'\n/bin/sleep 10\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let _link = CwdPortalLink::to(&fake);
+
+    let state = test_state();
+    {
+        let mut settings = state.settings.read().await.clone();
+        settings.portal_enabled = true;
+        settings.relay_url = "https://relay.example".into();
+        settings.portal_name = "companion".into();
+        *state.settings.write().await = settings.validate().unwrap();
+    }
+    start_portal_if_enabled(&state).await.expect("first ready URL is published");
+    assert_eq!(state.settings.read().await.portal_url, "https://dead.relay.example");
+
+    {
+        let router = local_router(state.clone());
+        let (status, body) = call(&router, get("/api/settings", Some(CONSOLE_ORIGIN), None)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let value: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["portalStatus"]["running"], true, "a late-opened page sees the live portal status: {body}");
+        assert_eq!(value["portalStatus"]["url"], "https://dead.relay.example");
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let settings = state.settings.read().await.clone();
+        if settings.portal_url.is_empty() && settings.public_url.is_empty() {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("the dead URL stayed announced: portal_url={:?} public_url={:?}", settings.portal_url, settings.public_url);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    state.portal.write().await.stop().await.expect("stop the supervisor");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&state.data_dir);
 }
 
 #[tokio::test]
@@ -160,7 +272,7 @@ async fn portal_startup_publishes_the_discovered_url_as_the_public_address() {
     std::fs::write(
         &fake,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > {args}\necho '{{\"event\":\"relay_status\",\"state\":\"ready\",\"public_url\":\"https://abc.relay.example\",\"alias_url\":\"https://companion.relay.example\"}}'\nsleep 3\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > {args}\necho '{{\"event\":\"relay_status\",\"state\":\"ready\",\"public_url\":\"https://abc.relay.example\",\"alias_url\":\"https://companion.relay.example\"}}'\n/bin/sleep 10\n",
             args = args_file.display()
         ),
     )

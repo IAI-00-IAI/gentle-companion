@@ -380,6 +380,8 @@ Se activa en **Ajustes → Túnel** con:
 
 Al activarlo, el daemon lanza `portal expose 127.0.0.1:<puerto de dispositivo> --relays <relayUrl> --discovery=false --name <nombre> --identity-path <directorio de datos>/portal/identity.json --log-format json` como proceso hijo, igual que tailcat. Cuando el hijo registra `event=relay_status state=ready` en la salida estándar, la URL anunciada (`alias_url` si el nombre fue concedido; si no `public_url`) se escribe en **Dirección pública**: el QR de emparejamiento y las invitaciones la usan y la superficie de dispositivo acepta su origen. Al apagar el portal se detiene el hijo y se limpia esa dirección pública si la había fijado el portal.
 
+El daemon sigue leyendo los registros `relay_status` del hijo durante toda su vida: cuando el relay deja de servir (`connecting`, `failed`, una petición de aprobación o una deselección), el túnel se marca caído, la **Dirección pública deja de anunciar la URL muerta** y tras 60 s de gracia se sustituye el hijo con backoff (5 s → 60 s) para intentar un contrato nuevo — posiblemente con otra URL. `GET /api/settings` lleva `portalStatus { enabled, running, url, relayUrl, name, error }`, con `url` sólo mientras el túnel está sirviendo de verdad.
+
 El relay nunca ve el tráfico en claro: sólo lee el SNI del TLS y reenvía texto cifrado; el hijo `portal` completa el saludo TLS en local y después habla HTTP plano con la superficie de dispositivo en loopback. Sólo se expone `127.0.0.1:<puerto de dispositivo>` (43722 por defecto); la consola de administración (43721) nunca se le pasa.
 
 ### Ejecutar el relay (binario + systemd, sin contenedor)

@@ -364,6 +364,8 @@ struct AppState {
     tailcat: Arc<RwLock<tailcat::TailcatManager>>,
     portal: Arc<RwLock<portal::PortalManager>>,
     ssh: Arc<RwLock<ssh_tunnel::SshManager>>,
+    /// True while the portal watcher mirrors the supervisor's state into settings.
+    portal_watch_running: Arc<std::sync::atomic::AtomicBool>,
     /// Extra loopback listener serving the device surface while the tailcat tunnel runs.
     tunnel_listener: Arc<Mutex<Option<TunnelHandle>>>,
     env_public_url: Option<String>,
@@ -456,6 +458,7 @@ impl AppState {
             tailcat: Arc::new(RwLock::new(tailcat::TailcatManager::new())),
             portal: Arc::new(RwLock::new(portal::PortalManager::new())),
             ssh: Arc::new(RwLock::new(ssh_tunnel::SshManager::new())),
+            portal_watch_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tunnel_listener: Arc::new(Mutex::new(None)),
             env_public_url,
             tls_port: Arc::new(std::sync::atomic::AtomicU16::new(0)),
@@ -3769,6 +3772,68 @@ async fn broadcast_portal_update(state: &AppState) {
     }));
 }
 
+#[cfg(not(test))]
+const PORTAL_WATCH_INTERVAL: Duration = Duration::from_millis(500);
+#[cfg(test)]
+const PORTAL_WATCH_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Mirrors the portal supervisor's live state into settings and the UI.
+///
+/// The URL written when the tunnel first reports ready must not outlive the lease that
+/// produced it: when the relay stops serving, `portalUrl` (and the Public address, when the
+/// portal set it) stops being announced until a relay reports ready again — possibly with a
+/// new URL after the child was replaced. One watcher runs while the portal stays enabled.
+async fn watch_portal(state: AppState) {
+    let mut announced: Option<(bool, String, String)> = None;
+    loop {
+        if !state.settings.read().await.portal_enabled {
+            break;
+        }
+        let status = {
+            let (relay_url, name) = {
+                let settings = state.settings.read().await;
+                (settings.relay_url.clone(), settings.portal_name.clone())
+            };
+            state.portal.read().await.status(true, &relay_url, &name)
+        };
+        let current = (status.running, status.url.clone(), status.error.clone());
+        if announced.as_ref() != Some(&current) {
+            let mut settings_changed = false;
+            {
+                let mut settings = state.settings.write().await;
+                let previous_url = settings.portal_url.clone();
+                if status.running && !status.url.is_empty() {
+                    if settings.portal_url != status.url {
+                        // Only a Public address the portal set follows the portal's URL; one the
+                        // user pinned stays.
+                        let ours = settings.public_url.is_empty() || settings.public_url == previous_url;
+                        settings.portal_url = status.url.clone();
+                        if ours {
+                            settings.public_url = status.url.clone();
+                        }
+                        settings_changed = true;
+                    }
+                } else if !settings.portal_url.is_empty() {
+                    // Not serving: stop advertising the dead URL as good.
+                    let ours = settings.public_url == settings.portal_url;
+                    settings.portal_url.clear();
+                    if ours {
+                        settings.public_url.clear();
+                    }
+                    settings_changed = true;
+                }
+            }
+            if settings_changed {
+                persist(&state).await;
+            }
+            broadcast_portal_update(&state).await;
+            announced = Some(current);
+        }
+        tokio::time::sleep(PORTAL_WATCH_INTERVAL).await;
+    }
+    state.portal_watch_running.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Start `portal expose` when the portal tunnel is enabled. Called after startup and on a
 /// settings change.
 ///
@@ -3784,6 +3849,12 @@ async fn start_portal_if_enabled(state: &AppState) -> Result<(), portal::PortalE
     if !enabled {
         return Ok(());
     }
+    // One watcher per enabled period: it turns the supervisor's live state (ready, relay down,
+    // new URL after a restart) into settings and UI events.
+    if !state.portal_watch_running.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        let watch_state = state.clone();
+        tokio::spawn(async move { watch_portal(watch_state).await; });
+    }
     let port = device_port();
     let data_dir = state.data_dir.clone();
     let mut manager = state.portal.write().await;
@@ -3791,8 +3862,11 @@ async fn start_portal_if_enabled(state: &AppState) -> Result<(), portal::PortalE
         Ok(url) => {
             tracing::info!(%url, "portal tunnel started");
             let mut settings = state.settings.write().await;
+            let ours = settings.public_url.is_empty() || settings.public_url == settings.portal_url;
             settings.portal_url = url.clone();
-            settings.public_url = url;
+            if ours {
+                settings.public_url = url;
+            }
             Ok(())
         }
         Err(error) => {
@@ -5024,6 +5098,7 @@ async fn get_settings(State(state): State<AppState>) -> Json<Value> {
     let settings = state.settings.read().await.clone();
     let tailcat_status = state.tailcat.read().await.status(settings.tailcat_enabled);
     let ssh_status = state.ssh.read().await.status(settings.ssh_enabled);
+    let portal_status = state.portal.read().await.status(settings.portal_enabled, &settings.relay_url, &settings.portal_name);
     // The tunnel QR must be openable by a phone camera: it encodes the pairing URL
     // (with the tunnel fragment when the tunnel runs), not the raw tc… address. A QR
     // holding the bare address shows up in a browser as an opaque token string.
@@ -5059,6 +5134,16 @@ async fn get_settings(State(state): State<AppState>) -> Json<Value> {
         },
         "tailcatQrSvg": tailcat_qr_svg,
         "portalQrSvg": portal_qr_svg,
+        // Same reason as tailcatStatus/sshStatus: a page opened late has no `portal.update`
+        // frame to wait for. The URL is only carried while the tunnel is actually serving.
+        "portalStatus": {
+            "enabled": portal_status.enabled,
+            "running": portal_status.running,
+            "url": if portal_status.running { portal_status.url.clone() } else { String::new() },
+            "relayUrl": portal_status.relay_url,
+            "name": portal_status.name,
+            "error": portal_status.error,
+        },
         // Like tailcatStatus: a settings page opened after the tunnel started has no live
         // `ssh.update` frame to wait for, so the live status travels with the read too.
         "sshStatus": {
