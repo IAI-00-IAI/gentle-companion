@@ -494,6 +494,10 @@
                 <button type="button" class="btn copy" id="portal-copy" onclick={() => { if (portalStatus) navigator.clipboard.writeText(portalStatus.url); }}><Icon name="copy" size={14} /></button>
               </div>
               <span class="hint" id="portal-hint">{t('settings.portal.url.hint')}</span>
+              {#if data?.portalQrSvg}
+                <div class="qr portal-qr">{@html data.portalQrSvg}</div>
+                <span class="hint">{t('settings.portal.qr.hint')}</span>
+              {/if}
             </div>
           {:else if portalStatus && portalStatus.error}
             <div class="field field-error">
@@ -928,11 +932,13 @@
     }
   }
 
-  .tailcat-qr {
+  .tailcat-qr,
+  .portal-qr {
     width: 180px;
     margin: calc(10px * var(--dens)) 0 calc(6px * var(--dens));
   }
-  .tailcat-qr :global(svg) {
+  .tailcat-qr :global(svg),
+  .portal-qr :global(svg) {
     width: 100%;
     height: auto;
     display: block;

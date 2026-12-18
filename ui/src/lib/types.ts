@@ -226,5 +226,7 @@ export type SettingsResponse = {
   limits: { maxUploadMb: number };
   tailcatStatus: TailcatStatus;
   tailcatQrSvg?: string;
+  /** Pairing QR (fresh invite) rendered for the portal address; null when the portal has no url. */
+  portalQrSvg?: string | null;
   about: { version: string; adminUrl: string; deviceUrl: string; dataDir: string; tempDir: string };
 };
