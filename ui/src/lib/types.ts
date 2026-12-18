@@ -259,6 +259,8 @@ export type SettingsResponse = {
   effective: { publicUrl: string; publicUrlFromEnv: boolean };
   limits: { maxUploadMb: number };
   tailcatStatus: TailcatStatus;
+  /** Live SSH tunnel state, same pattern as tailcatStatus (CODY 207050c). */
+  sshStatus?: SshStatus;
   tailcatQrSvg?: string;
   /** Pairing QR (fresh invite) rendered for the portal address; null when the portal has no url. */
   portalQrSvg?: string | null;

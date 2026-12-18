@@ -50,8 +50,9 @@
    */
   let portalStatus = $state<PortalStatus | null>(null);
   /**
-   * Live SSH tunnel state. Same shape of problem as the portal: the settings GET carries no ssh
-   * status, so this starts from `seedSshStatus` and every `ssh.update` frame replaces it.
+   * Live SSH tunnel state. Since CODY's 207050c the settings GET carries `sshStatus` (like
+   * `tailcatStatus`), so the page uses it when present; the seed stays as the fallback for a daemon
+   * that answers without it. Every `ssh.update` frame replaces it.
    */
   let sshStatus = $state<SshStatus | null>(null);
 
@@ -192,7 +193,7 @@
     };
     tailcatStatus = response.tailcatStatus ?? null;
     portalStatus = seedPortalStatus(settings);
-    sshStatus = seedSshStatus(settings);
+    sshStatus = response.sshStatus ?? seedSshStatus(settings);
     data = { ...response, settings };
     draft = { ...settings };
     typesText = settings.allowedUploadTypes.join(', ');

@@ -5023,6 +5023,7 @@ async fn fresh_pairing_qr(state: &AppState, settings: &Settings, fragment: Optio
 async fn get_settings(State(state): State<AppState>) -> Json<Value> {
     let settings = state.settings.read().await.clone();
     let tailcat_status = state.tailcat.read().await.status(settings.tailcat_enabled);
+    let ssh_status = state.ssh.read().await.status(settings.ssh_enabled);
     // The tunnel QR must be openable by a phone camera: it encodes the pairing URL
     // (with the tunnel fragment when the tunnel runs), not the raw tc… address. A QR
     // holding the bare address shows up in a browser as an opaque token string.
@@ -5058,6 +5059,14 @@ async fn get_settings(State(state): State<AppState>) -> Json<Value> {
         },
         "tailcatQrSvg": tailcat_qr_svg,
         "portalQrSvg": portal_qr_svg,
+        // Like tailcatStatus: a settings page opened after the tunnel started has no live
+        // `ssh.update` frame to wait for, so the live status travels with the read too.
+        "sshStatus": {
+            "enabled": ssh_status.enabled,
+            "running": ssh_status.running,
+            "host": ssh_status.host,
+            "error": ssh_status.error,
+        },
         "about": {
             "version": VERSION,
             "adminUrl": format!("http://{}", local_addr()),

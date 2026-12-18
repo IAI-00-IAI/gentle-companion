@@ -146,7 +146,12 @@ test('the response mapping defaults every ssh field instead of leaving it undefi
   assert.match(apply, /sshPort: Number\(response\.settings\?\.sshPort \?\? 0\)/);
   assert.match(apply, /sshKeyPath: response\.settings\?\.sshKeyPath \?\? ''/);
   assert.match(apply, /sshRemoteBind: response\.settings\?\.sshRemoteBind \?\? ''/);
-  assert.match(apply, /sshStatus = seedSshStatus\(settings\);/, 'seeded, since the GET carries no ssh status');
+  // Was: sshStatus = seedSshStatus(settings); only. CODY's 207050c puts sshStatus in the settings
+  // response, so the page takes the daemon's live status when it comes and keeps the seed as the
+  // fallback for a daemon that answers without the field.
+  assert.match(apply, /sshStatus = response\.sshStatus \?\? seedSshStatus\(settings\);/, 'live status first, seed as fallback');
+  const types = readFileSync(new URL('../src/lib/types.ts', import.meta.url), 'utf8');
+  assert.match(types, /sshStatus\?: SshStatus;/, 'the response type carries the live status');
 });
 
 test('the page subscribes to the live frame and is unsubscribed on teardown', () => {

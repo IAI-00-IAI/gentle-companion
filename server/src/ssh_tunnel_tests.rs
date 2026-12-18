@@ -244,3 +244,48 @@ async fn any_tunnel_including_ssh_keeps_the_loopback_mirror_needed() {
     state.settings.write().await.ssh_enabled = true;
     assert!(any_tunnel_enabled(&state).await, "ssh alone needs the loopback mirror too (it connects from 127.0.0.1)");
 }
+
+/// A settings page opened late has no `ssh.update` frame to wait for: the live status must
+/// travel with GET /api/settings, like `tailcatStatus` does.
+#[tokio::test]
+async fn settings_report_the_live_ssh_status_for_a_page_opened_late() {
+    let (_serial, _path) = isolated_fake_binary();
+    let work = scratch("late");
+    std::fs::create_dir_all(&work).unwrap();
+    let fake = work.join("ssh");
+    std::fs::write(&fake, "#!/bin/sh\n/bin/sleep 10\n").unwrap();
+    std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let _link = CwdSshLink::to(&fake);
+
+    let state = test_state();
+    let router = local_router(state.clone());
+    let (_, body) = call(&router, get("/api/settings", Some(CONSOLE_ORIGIN), None)).await;
+    let value: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["sshStatus"]["enabled"], false);
+    assert_eq!(value["sshStatus"]["running"], false);
+
+    {
+        let mut settings = state.settings.read().await.clone();
+        settings.ssh_enabled = true;
+        settings.ssh_host = "vps.example".into();
+        settings.ssh_user = "ricardo".into();
+        settings.ssh_remote_bind = "0.0.0.0:443".into();
+        *state.settings.write().await = settings.validate().unwrap();
+    }
+    start_ssh_if_enabled(&state).await.expect("the fake ssh is connected");
+
+    let (_, body) = call(&router, get("/api/settings", Some(CONSOLE_ORIGIN), None)).await;
+    let value: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["sshStatus"]["enabled"], true);
+    assert_eq!(value["sshStatus"]["running"], true, "a late-opened page must see green, not wait for a frame");
+    assert_eq!(value["sshStatus"]["host"], "vps.example");
+    assert_eq!(value["sshStatus"]["error"], "");
+
+    stop_ssh(&state).await;
+    let (_, body) = call(&router, get("/api/settings", Some(CONSOLE_ORIGIN), None)).await;
+    let value: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["sshStatus"]["running"], false);
+
+    let _ = std::fs::remove_dir_all(&work);
+    let _ = std::fs::remove_dir_all(&state.data_dir);
+}
