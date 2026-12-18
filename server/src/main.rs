@@ -11,6 +11,7 @@ mod automation;
 mod assets;
 mod bridge;
 mod config;
+mod portal;
 mod tailcat;
 mod tls;
 #[cfg(test)]
@@ -360,6 +361,7 @@ struct AppState {
     device_connections: Arc<RwLock<HashMap<String, usize>>>,
     settings: Arc<RwLock<Settings>>,
     tailcat: Arc<RwLock<tailcat::TailcatManager>>,
+    portal: Arc<RwLock<portal::PortalManager>>,
     /// Extra loopback listener serving the device surface while the tailcat tunnel runs.
     tunnel_listener: Arc<Mutex<Option<TunnelHandle>>>,
     env_public_url: Option<String>,
@@ -450,6 +452,7 @@ impl AppState {
             device_connections: Arc::new(RwLock::new(HashMap::new())),
             settings: Arc::new(RwLock::new(settings)),
             tailcat: Arc::new(RwLock::new(tailcat::TailcatManager::new())),
+            portal: Arc::new(RwLock::new(portal::PortalManager::new())),
             tunnel_listener: Arc::new(Mutex::new(None)),
             env_public_url,
             tls_port: Arc::new(std::sync::atomic::AtomicU16::new(0)),
@@ -720,6 +723,8 @@ async fn main() {
     print_banner(&state).await;
     let tailcat_state = state.clone();
     tokio::spawn(async move { let _ = start_tailcat_if_enabled(&tailcat_state).await; });
+    let portal_state = state.clone();
+    tokio::spawn(async move { let _ = start_portal_if_enabled(&portal_state).await; });
     // `tailcat serve` forwards to 127.0.0.1, so when the primary bind is a LAN IP the
     // device surface must also be reachable on loopback at the same port.
     let tunnel_state = state.clone();
@@ -785,6 +790,7 @@ async fn main() {
     );
     automation::cancel_all(&state).await;
     stop_tailcat(&state).await;
+    stop_portal(&state).await;
     local_result.expect("local server failed");
     remote_result.expect("remote server failed");
 }
@@ -3605,6 +3611,10 @@ async fn device_origins(state: &AppState) -> Vec<String> {
     let mut origins: Vec<String> = loopback_origins(remote_addr()).collect();
     origins.extend(origin_of(&public_url(state).await));
     origins.extend(state.extra_origins.iter().cloned());
+    origins.extend(
+        state.settings.read().await.allowed_origins.iter()
+            .filter_map(|entry| origin_of(entry)),
+    );
     let https_port = state.tls_port.load(std::sync::atomic::Ordering::Relaxed);
     if https_port != 0 {
         let twins: Vec<String> = origins
@@ -3725,9 +3735,101 @@ async fn stop_tailcat(state: &AppState) {
             settings.tailcat_address.clear();
         }
     }
-    stop_tunnel_listener(state).await;
+    // The loopback mirror serves both tunnels; it stops only when neither needs it.
+    if !state.settings.read().await.portal_enabled {
+        stop_tunnel_listener(state).await;
+    }
     persist(&state).await;
     broadcast_tailcat_update(state).await;
+}
+
+/// Broadcast the portal tunnel status to every browser (Settings → Tunnel indicator).
+async fn broadcast_portal_update(state: &AppState) {
+    let (enabled, relay_url, name) = {
+        let settings = state.settings.read().await;
+        (settings.portal_enabled, settings.relay_url.clone(), settings.portal_name.clone())
+    };
+    let status = state.portal.read().await.status(enabled, &relay_url, &name);
+    broadcast(state, serde_json::json!({
+        "type": "portal.update",
+        "status": {
+            "enabled": status.enabled,
+            "running": status.running,
+            "url": status.url,
+            "relayUrl": status.relay_url,
+            "name": status.name,
+            "error": status.error,
+        },
+    }));
+}
+
+/// Start `portal expose` when the portal tunnel is enabled. Called after startup and on a
+/// settings change.
+///
+/// The URL the relay reports becomes the Public address (`public_url`), so the pairing QR and
+/// invites carry it and the device surface accepts its origin. That URL is the HTTPS one a
+/// phone browser opens; the relay forwards the TLS bytes by SNI and `portal expose` finishes
+/// the handshake locally before talking plain HTTP to the device surface on loopback.
+async fn start_portal_if_enabled(state: &AppState) -> Result<(), portal::PortalError> {
+    let (enabled, relay_url, name) = {
+        let settings = state.settings.read().await;
+        (settings.portal_enabled, settings.relay_url.clone(), settings.portal_name.clone())
+    };
+    if !enabled {
+        return Ok(());
+    }
+    let port = device_port();
+    let data_dir = state.data_dir.clone();
+    let mut manager = state.portal.write().await;
+    let outcome = match manager.start(port, &relay_url, &name, &data_dir).await {
+        Ok(url) => {
+            tracing::info!(%url, "portal tunnel started");
+            let mut settings = state.settings.write().await;
+            settings.portal_url = url.clone();
+            settings.public_url = url;
+            Ok(())
+        }
+        Err(error) => {
+            tracing::warn!(?error, "failed to start the portal tunnel; the user can retry from settings");
+            Err(error)
+        }
+    };
+    drop(manager);
+    persist(state).await;
+    broadcast_portal_update(state).await;
+    outcome
+}
+
+/// Stop the `portal expose` child. Leaves settings alone: the shutdown path calls this and a
+/// stopped daemon must not rewrite the persisted Public address.
+async fn stop_portal(state: &AppState) {
+    if state.portal.read().await.is_running() {
+        let mut manager = state.portal.write().await;
+        if manager.stop().await.is_ok() {
+            tracing::info!("portal tunnel stopped");
+        }
+    }
+    if !state.settings.read().await.tailcat_enabled {
+        stop_tunnel_listener(state).await;
+    }
+}
+
+/// Stop the portal child and forget what it discovered, when the tunnel is turned off.
+///
+/// The Public address is cleared only when the portal was the one that set it (`public_url`
+/// equal to the discovered `portal_url`); a value the user chose survives.
+async fn stop_portal_and_clear(state: &AppState) {
+    stop_portal(state).await;
+    {
+        let mut settings = state.settings.write().await;
+        let discovered = settings.portal_url.clone();
+        if !discovered.is_empty() && settings.public_url == discovered {
+            settings.public_url.clear();
+        }
+        settings.portal_url.clear();
+    }
+    persist(state).await;
+    broadcast_portal_update(state).await;
 }
 
 /// Serve the device surface on 127.0.0.1 at the same device port while the tailcat
@@ -3737,8 +3839,11 @@ async fn stop_tailcat(state: &AppState) {
 /// primary bind is already loopback or the loopback port is taken. The listener is
 /// stored in `state.tunnel_listener` and closed by `stop_tunnel_listener`.
 async fn start_tunnel_listener(state: &AppState) {
-    if !state.settings.read().await.tailcat_enabled {
-        return;
+    {
+        let settings = state.settings.read().await;
+        if !settings.tailcat_enabled && !settings.portal_enabled {
+            return;
+        }
     }
     let mut guard = state.tunnel_listener.lock().await;
     if guard.is_some() {
@@ -4873,6 +4978,18 @@ fn merge_settings(mut current: Settings, patch: &Value) -> Result<Settings, Stri
                 let port = u64_field(key, value)?;
                 current.tailcat_port = u16::try_from(port).map_err(|_| format!("{key} must be at most 65535."))?;
             }
+            "portalEnabled" => current.portal_enabled = bool_field(key, value)?,
+            "relayUrl" => current.relay_url = string_field(key, value)?,
+            "portalName" => current.portal_name = string_field(key, value)?,
+            // Accepted for round-tripping, but the daemon overwrites it from the live tunnel.
+            "portalUrl" => current.portal_url = string_field(key, value)?,
+            "allowedOrigins" => {
+                let list = value.as_array().ok_or_else(|| format!("{key} must be a list."))?;
+                current.allowed_origins = list
+                    .iter()
+                    .map(|entry| entry.as_str().map(str::to_string).ok_or_else(|| format!("{key} must contain strings.")))
+                    .collect::<Result<Vec<_>, _>>()?;
+            }
             "deviceBind" => current.device_bind = string_field(key, value)?,
             "pairingHttps" => current.pairing_https = bool_field(key, value)?,
             "tlsSelfSigned" => current.tls_self_signed = bool_field(key, value)?,
@@ -4918,6 +5035,12 @@ async fn put_settings(
     let tailcat_stays_on = valid.tailcat_enabled;
     let old_tailcat_on = old_settings.tailcat_enabled;
     let tailcat_changed = tailcat_stays_on && (old_settings.tailcat_port != valid.tailcat_port || !old_tailcat_on);
+    let portal_stays_on = valid.portal_enabled;
+    let old_portal_on = old_settings.portal_enabled;
+    let portal_changed = portal_stays_on
+        && (old_settings.relay_url != valid.relay_url
+            || old_settings.portal_name != valid.portal_name
+            || !old_portal_on);
     let mut settings = state.settings.write().await;
     *settings = valid.clone();
     // `tailcat_address` is discovered by the daemon when the tunnel starts, not chosen by
@@ -4927,6 +5050,19 @@ async fn put_settings(
     // the user actually turned the tunnel off.
     if tailcat_stays_on && old_settings.tailcat_address != valid.tailcat_address {
         settings.tailcat_address = old_settings.tailcat_address.clone();
+    }
+    // Same rule for the portal: `portal_url` is the URL the relay reported, and when the portal
+    // set the Public address too, a stale page echoing an older value must not wipe it.
+    if portal_stays_on {
+        if old_settings.portal_url != valid.portal_url {
+            settings.portal_url = old_settings.portal_url.clone();
+        }
+        if !old_settings.portal_url.is_empty()
+            && old_settings.public_url == old_settings.portal_url
+            && settings.public_url != old_settings.public_url
+        {
+            settings.public_url = old_settings.public_url.clone();
+        }
     }
     drop(settings);
     let new_bind = remote_bind_addr(&state).await;
@@ -4953,6 +5089,19 @@ async fn put_settings(
     } else if !tailcat_stays_on && old_tailcat_on {
         // Turning tailcat off: stop the tunnel.
         stop_tailcat(&state).await;
+    }
+    if portal_stays_on {
+        if old_portal_on && (old_settings.relay_url != valid.relay_url || old_settings.portal_name != valid.portal_name) {
+            // Changing relay or name while enabled: restart the tunnel.
+            stop_portal(&state).await;
+        }
+        if portal_changed {
+            let portal_state = state.clone();
+            tokio::spawn(async move { let _ = start_portal_if_enabled(&portal_state).await; });
+        }
+    } else if old_portal_on {
+        // Turning the portal off: stop the child and forget what it discovered.
+        stop_portal_and_clear(&state).await;
     }
     persist(&state).await;
     broadcast(&state, serde_json::json!({ "type": "settings.update" }));

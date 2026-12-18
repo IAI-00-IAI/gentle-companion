@@ -367,6 +367,68 @@ The daemon looks for `tailcat` in this order: the system PATH, a local binary na
 
 The tunnel uses [Tailcat](https://tailscale.com/products/tailcat), which is licensed under the **BSD 3-Clause License** (see [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md)).
 
+## Portal tunnel (own relay)
+
+The portal tunnel publishes the **device surface** over an HTTPS URL from a [Portal](https://github.com/gosuda/portal-tunnel) relay you run as a binary (no container), so a phone browser on any network can open the Companion UI with a real certificate — service worker, install and notifications work.
+
+Enable it from **Settings → Tunnel** with:
+
+- **Relay URL** — the Portal relay to use, e.g. `https://relay.example.com`. Required to enable; empty keeps the portal off.
+- **Portal name** — a DNS label such as `companion`. The relay grants `https://<name>.<relay-domain>/` when the name is free; a fixed name keeps the QR's address across restarts. Empty asks for a random one.
+- **Extra origins** (Settings) — a list accepted beside `PI_COMPANION_ALLOWED_ORIGINS` for origins the device surface should admit, e.g. an HTTPS tunnel of your own.
+
+When enabled the daemon starts `portal expose 127.0.0.1:<device port> --relays <relayUrl> --discovery=false --name <name> --identity-path <data dir>/portal/identity.json --log-format json` as a child process, the same shape as tailcat. When the child logs `event=relay_status state=ready` on stdout, the reported URL (`alias_url` when the name was granted, else `public_url`) is written to the **Public address** setting — the pairing QR and invites carry it and the device surface accepts its origin. Turning the portal off stops the child and clears that Public address when the portal was the one that set it.
+
+The relay never sees the traffic in clear: it reads the TLS SNI only and forwards ciphertext; the `portal` child completes the TLS handshake locally and then talks plain HTTP to the device surface on loopback. Only `127.0.0.1:<device port>` (43722 by default) is ever exposed; the admin console (43721) is never passed to it.
+
+### Run the relay (binary + systemd, no container)
+
+For a domain `relay.example.com` whose certificate comes from Let's Encrypt (the relay's ACME support; DNS-API credentials such as a Cloudflare token when the certificate uses Cloudflare DNS), or behind a reverse proxy you operate:
+
+```sh
+git clone https://github.com/gosuda/portal-tunnel
+cd portal-tunnel
+go build -trimpath -ldflags "-s -w" -o portal-relay ./cmd/relay-server
+go build -trimpath -ldflags "-s -w" -o portal ./cmd/portal-tunnel
+```
+
+Copy both binaries to `/usr/local/bin` — the relay belongs on the server, `portal` on the machine that runs the daemon. The relay's environment (`/etc/portal-relay.env`):
+
+```dotenv
+PORTAL_URL=https://relay.example.com
+SNI_PORT=443
+IDENTITY_PATH=/var/lib/portal-relay
+APPROVAL_MODE=manual
+# DNS provider for ACME certificates (Cloudflare example):
+# ACME_DNS_PROVIDER=cloudflare
+# CLOUDFLARE_TOKEN=<token with Zone:Read and DNS:Edit>
+```
+
+A systemd unit (`/etc/systemd/system/portal-relay.service`):
+
+```ini
+[Unit]
+Description=Portal relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/portal-relay
+EnvironmentFile=/etc/portal-relay.env
+StateDirectory=portal-relay
+User=portal
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```sh
+systemctl enable --now portal-relay
+```
+
+Then enable the portal in **Settings → Tunnel** with the relay URL and the name.
+
 ## Session metadata and usage
 
 Shared session title, model, effort and working directory refresh on Gentle Shell events and once per second while sharing, including while idle. Session detail shows context-window usage and estimated session cost. Native Gentle Shell context and recorded usage costs take precedence; independent extension reports fill unavailable fields. Missing usage is shown as unavailable, not zero.
