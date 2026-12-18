@@ -430,6 +430,50 @@ systemctl enable --now portal-relay
 
 Después activa el portal en **Ajustes → Túnel** con la URL del relay y el nombre.
 
+## SSH (alcance privado y el túnel inverso hacia fuera)
+
+**SSH es la respuesta cuando la máquina ya tiene SSH o una red privada: para eso no hace falta un servidor público.** Dos niveles, de lo más simple a lo más elaborado:
+
+### 1. Reenvío local: nada que configurar en el daemon
+
+Desde la máquina donde quieres usar la consola (un portátil, o el mismo PC):
+
+```sh
+ssh -L 8443:127.0.0.1:43722 user@la-maquina-del-companion
+```
+
+y abre `http://127.0.0.1:8443`. La superficie de dispositivo responde **sólo si su origen está admitido**, así que añade ese origen en **Ajustes → Orígenes extra** (o `PI_COMPANION_ALLOWED_ORIGINS=http://127.0.0.1:8443`). En HTTP plano no hay service worker, ni instalación, ni notificaciones; para HTTPS pon un certificado real delante — o usa el propio listener TLS del daemon como destino del reenvío (`ssh -L 8443:127.0.0.1:43723 …` con `PI_COMPANION_TLS_CERT/KEY` configurado en el daemon) y abre `https://`.
+
+### 2. Ya tienes una red privada (Tailscale, WireGuard, LAN)
+
+No hace falta túnel alguno: pon `deviceBind` (Ajustes → Bind de dispositivo) a la dirección de esa interfaz y **Ajustes → Dirección pública** a la URL con la que llegas, por ejemplo `http://100.64.0.5:43722`. La superficie de dispositivo admite ese origen; Tailscale/WireGuard mantienen el tráfico privado. Es la misma receta que el plan de métodos de conexión (`odd/plans/connection-methods.md`) describe como Tailscale/red privada.
+
+### 3. Hacia fuera: el túnel SSH inverso (`ssh -R`) desde Ajustes → Túnel
+
+Para cuando la máquina del companion debe alcanzarse **a través de un host público propio** (un VPS con `sshd`), el daemon puede mantener un túnel SSH inverso como proceso hijo. **Este modo es la variante hacia fuera; no es obligatorio para usar SSH.** Campos en **Ajustes → Túnel**:
+
+- **SSH activado** (`sshEnabled`) — arranca el hijo.
+- **Host SSH** (`sshHost`) — el VPS.
+- **Usuario SSH** (`sshUser`)
+- **Puerto SSH** (`sshPort`, 0 = 22)
+- **Ruta de la clave SSH** (`sshKeyPath`, opcional — vacío usa las claves por defecto de ssh / `ssh-agent`)
+- **Bind remoto SSH** (`sshRemoteBind`, p. ej. `0.0.0.0:443`)
+- **Dirección pública** (`publicUrl`) — la pones tú, p. ej. `https://companion.example.com`; ssh no imprime URL, así que esta es la dirección que usan el QR y la lista de orígenes permitidos.
+
+El daemon ejecuta:
+
+```sh
+ssh -N -T -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ExitOnForwardFailure=yes \
+    -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=10 \
+    [-p <sshPort>] [-i <sshKeyPath>] -R <sshRemoteBind>:127.0.0.1:<destino> <sshUser>@<sshHost>
+```
+
+**Dónde termina el TLS:** en el propio listener HTTPS del daemon cuando hay `PI_COMPANION_TLS_CERT/KEY` (o el interruptor autofirmado) — el destino es entonces el puerto HTTPS (puerto de dispositivo + 1, o `PI_COMPANION_TLS_PORT`) y el `sshd` del VPS sólo reenvía bytes TCP: ve texto cifrado. Eso requiere `GatewayPorts yes` en el `sshd_config` del VPS y el puerto remoto libre (`0.0.0.0:443`). Si el 443 del VPS ya está ocupado, haz el bind en loopback (`127.0.0.1:43723`) y pon delante nginx/Caddy con el certificado en el VPS: ahí el TLS termina en ese proxy y el destino es el puerto de dispositivo en plano.
+
+**Claves y comprobación de host**: `BatchMode=yes` significa que no hay pregunta de contraseña: hace falta una clave o `ssh-agent`. `StrictHostKeyChecking=accept-new` fija la clave del host al primer contacto y rechaza un cambio en el fichero known-hosts estándar; si lo prefieres, pré-siémbralo con `ssh-keyscan <host> >> ~/.ssh/known_hosts`.
+
+**Comportamiento**: el hijo cuenta como conectado cuando sigue vivo tras un breve asentamiento; si sale antes, la última línea de stderr es el error que se ve en **Ajustes → Túnel** (`Permission denied (publickey)`, `remote port forwarding failed`…). Mientras está activado, un supervisor lo reinicia con backoff (5 s → 60 s). El estado **Túnel SSH** se emite en vivo como evento `ssh.update`, con la misma forma que tailcat/portal. El espejo loopback se arranca mientras el túnel SSH está activado, igual que los otros dos. Ojo: `tunnelMode` (rama `feat/tunnel-mode`) está aparcado; hasta que se retome, SSH es un booleano más junto a `tailcatEnabled`/`portalEnabled`.
+
 ## Metadatos y uso de la sesión
 
 El título de la sesión compartida, el modelo, el esfuerzo (effort) y el directorio de trabajo se refrescan en eventos de Gentle Shell y una vez por segundo mientras se comparte, incluso mientras esté inactivo. El detalle de la sesión muestra el uso de la ventana de contexto y el costo estimado de la sesión. El contexto nativo de Gentle Shell y los costos de uso registrados tienen prioridad; los informes independientes de la extensión rellenan los campos no disponibles. El uso ausente se muestra como no disponible, no como cero.

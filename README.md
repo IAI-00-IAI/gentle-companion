@@ -429,6 +429,50 @@ systemctl enable --now portal-relay
 
 Then enable the portal in **Settings → Tunnel** with the relay URL and the name.
 
+## SSH (private reach, and the outward reverse tunnel)
+
+**SSH is the answer when the machine already has SSH or a private network — you do not need a public server for that.** Two levels, from simplest to most involved:
+
+### 1. Local forward — nothing to configure in the daemon
+
+From the machine you want to use (a laptop, or the same PC):
+
+```sh
+ssh -L 8443:127.0.0.1:43722 user@the-companion-machine
+```
+
+then open `http://127.0.0.1:8443`. The device surface answers **only if its origin is accepted**, so add that origin in **Settings → Extra origins** (or `PI_COMPANION_ALLOWED_ORIGINS=http://127.0.0.1:8443`). Plain HTTP means no service worker, no install and no notifications; for HTTPS put a real certificate in front — or use the daemon's own TLS listener as the forward target (`ssh -L 8443:127.0.0.1:43723 …` with `PI_COMPANION_TLS_CERT/KEY` configured on the daemon) and open `https://`.
+
+### 2. You already have a private network (Tailscale, WireGuard, LAN)
+
+No tunnel is needed at all: set `deviceBind` (Settings → Device bind) to that interface's address and **Settings → Public address** to the URL you reach it at, for example `http://100.64.0.5:43722`. The device surface accepts that origin; Tailscale/WireGuard keep the traffic private. This is the same recipe the connection-methods plan (`odd/plans/connection-methods.md`) describes as Tailscale/private network.
+
+### 3. Outward: the reverse SSH tunnel (`ssh -R`) from Settings → Tunnel
+
+For the case where the companion machine should be reached **through a public host you own** (a VPS with `sshd`), the daemon can keep an inverse SSH tunnel as a child process. **This mode is the outward variant; it is not required to use SSH.** Fields in **Settings → Tunnel**:
+
+- **SSH enabled** (`sshEnabled`) — start the child.
+- **SSH host** (`sshHost`) — the VPS.
+- **SSH user** (`sshUser`)
+- **SSH port** (`sshPort`, 0 = 22)
+- **SSH key path** (`sshKeyPath`, optional — empty uses ssh's defaults / `ssh-agent`)
+- **SSH remote bind** (`sshRemoteBind`, e.g. `0.0.0.0:443`)
+- **Public address** (`publicUrl`) — set by you, e.g. `https://companion.example.com`; ssh prints no URL, so this is the address the QR and the origin allow-list use.
+
+The daemon runs:
+
+```sh
+ssh -N -T -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ExitOnForwardFailure=yes \
+    -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=10 \
+    [-p <sshPort>] [-i <sshKeyPath>] -R <sshRemoteBind>:127.0.0.1:<target> <sshUser>@<sshHost>
+```
+
+**Where the TLS ends:** in the daemon's own HTTPS listener when `PI_COMPANION_TLS_CERT/KEY` (or the self-signed switch) is configured — the target is then the HTTPS port (device port + 1, or `PI_COMPANION_TLS_PORT`) and the VPS's `sshd` only forwards TCP bytes, seeing ciphertext. That needs `GatewayPorts yes` in the VPS `sshd_config` and the remote port free (`0.0.0.0:443`). If 443 on the VPS is already taken, bind loopback instead (`127.0.0.1:43723`) and put nginx/Caddy with the certificate in front of it on the VPS — there TLS ends at that proxy, and the target is the plain device port.
+
+**Keys and host checking**: `BatchMode=yes` means no password prompt — a key or agent is required. `StrictHostKeyChecking=accept-new` pins the host key on first contact and refuses a changed one in the standard known-hosts file; pre-seed it with `ssh-keyscan <host> >> ~/.ssh/known_hosts` if you prefer.
+
+**Behaviour**: the child counts as connected once it is still alive after a short settle; if it exits first, the last stderr line is the error shown in **Settings → Tunnel** (`Permission denied (publickey)`, `remote port forwarding failed`…). While enabled, a supervisor restarts it with backoff (5 s → 60 s). The **SSH tunnel** status is broadcast live as a `ssh.update` event, the same shape as tailcat/portal. The loopback mirror is started while the SSH tunnel is enabled just like the other two. Note that `tunnelMode` (branch `feat/tunnel-mode`) is parked; until it is resumed SSH is one more boolean beside `tailcatEnabled`/`portalEnabled`.
+
 ## Session metadata and usage
 
 Shared session title, model, effort and working directory refresh on Gentle Shell events and once per second while sharing, including while idle. Session detail shows context-window usage and estimated session cost. Native Gentle Shell context and recorded usage costs take precedence; independent extension reports fill unavailable fields. Missing usage is shown as unavailable, not zero.

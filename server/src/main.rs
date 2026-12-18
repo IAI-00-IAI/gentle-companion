@@ -12,6 +12,7 @@ mod assets;
 mod bridge;
 mod config;
 mod portal;
+mod ssh_tunnel;
 mod tailcat;
 mod tls;
 #[cfg(test)]
@@ -362,6 +363,7 @@ struct AppState {
     settings: Arc<RwLock<Settings>>,
     tailcat: Arc<RwLock<tailcat::TailcatManager>>,
     portal: Arc<RwLock<portal::PortalManager>>,
+    ssh: Arc<RwLock<ssh_tunnel::SshManager>>,
     /// Extra loopback listener serving the device surface while the tailcat tunnel runs.
     tunnel_listener: Arc<Mutex<Option<TunnelHandle>>>,
     env_public_url: Option<String>,
@@ -453,6 +455,7 @@ impl AppState {
             settings: Arc::new(RwLock::new(settings)),
             tailcat: Arc::new(RwLock::new(tailcat::TailcatManager::new())),
             portal: Arc::new(RwLock::new(portal::PortalManager::new())),
+            ssh: Arc::new(RwLock::new(ssh_tunnel::SshManager::new())),
             tunnel_listener: Arc::new(Mutex::new(None)),
             env_public_url,
             tls_port: Arc::new(std::sync::atomic::AtomicU16::new(0)),
@@ -725,6 +728,8 @@ async fn main() {
     tokio::spawn(async move { let _ = start_tailcat_if_enabled(&tailcat_state).await; });
     let portal_state = state.clone();
     tokio::spawn(async move { let _ = start_portal_if_enabled(&portal_state).await; });
+    let ssh_state = state.clone();
+    tokio::spawn(async move { let _ = start_ssh_if_enabled(&ssh_state).await; });
     // `tailcat serve` forwards to 127.0.0.1, so when the primary bind is a LAN IP the
     // device surface must also be reachable on loopback at the same port.
     let tunnel_state = state.clone();
@@ -791,6 +796,7 @@ async fn main() {
     automation::cancel_all(&state).await;
     stop_tailcat(&state).await;
     stop_portal(&state).await;
+    stop_ssh(&state).await;
     local_result.expect("local server failed");
     remote_result.expect("remote server failed");
 }
@@ -3735,8 +3741,8 @@ async fn stop_tailcat(state: &AppState) {
             settings.tailcat_address.clear();
         }
     }
-    // The loopback mirror serves both tunnels; it stops only when neither needs it.
-    if !state.settings.read().await.portal_enabled {
+    // The loopback mirror serves every tunnel; it stops only when none needs it.
+    if !any_tunnel_enabled(state).await {
         stop_tunnel_listener(state).await;
     }
     persist(&state).await;
@@ -3809,7 +3815,7 @@ async fn stop_portal(state: &AppState) {
             tracing::info!("portal tunnel stopped");
         }
     }
-    if !state.settings.read().await.tailcat_enabled {
+    if !any_tunnel_enabled(state).await {
         stop_tunnel_listener(state).await;
     }
 }
@@ -3832,6 +3838,93 @@ async fn stop_portal_and_clear(state: &AppState) {
     broadcast_portal_update(state).await;
 }
 
+/// True when any tunnel (tailcat, portal or ssh) is enabled: the loopback mirror is shared.
+async fn any_tunnel_enabled(state: &AppState) -> bool {
+    let settings = state.settings.read().await;
+    settings.tailcat_enabled || settings.portal_enabled || settings.ssh_enabled
+}
+
+/// Broadcast the SSH tunnel status to every browser (Settings → Tunnel indicator).
+async fn broadcast_ssh_update(state: &AppState) {
+    let enabled = state.settings.read().await.ssh_enabled;
+    let status = state.ssh.read().await.status(enabled);
+    broadcast(state, serde_json::json!({
+        "type": "ssh.update",
+        "status": {
+            "enabled": status.enabled,
+            "running": status.running,
+            "host": status.host,
+            "error": status.error,
+        },
+    }));
+}
+
+/// Start the inverse SSH tunnel when enabled.
+///
+/// **The target is decided here, not by the operator**: with TLS configured on the daemon
+/// (`PI_COMPANION_TLS_CERT/KEY` or the self-signed switch) the `-R` forwards to the HTTPS
+/// listener's port, so the TLS handshake ends in this process and the remote sshd only moves
+/// bytes; without TLS it forwards to the plain device port, and a reverse proxy on the remote
+/// host is what terminates TLS. **No URL is discovered**: ssh prints none, so the public URL is
+/// the one the operator typed into Public address (Settings → Public address).
+async fn start_ssh_if_enabled(state: &AppState) -> Result<(), ssh_tunnel::SshError> {
+    let settings = state.settings.read().await.clone();
+    if !settings.ssh_enabled {
+        return Ok(());
+    }
+    let tls_on = tls::resolve_mode(settings.tls_self_signed)
+        .map(|mode| mode != tls::TlsMode::Off)
+        .unwrap_or(false);
+    let target_port = if tls_on { tls_port(state).await } else { device_port() };
+    // ssh connects from this machine to the address the surface actually bound. A wildcard bind
+    // is reached on loopback; a loopback or LAN bind is already an address this machine reaches.
+    let bind = remote_bind_addr(state).await;
+    let bind_host = bind.rsplit_once(':').map(|(host, _)| host).unwrap_or("127.0.0.1").to_string();
+    let target_host = if bind_host.is_empty() || bind_host == "0.0.0.0" || bind_host == "::" {
+        "127.0.0.1".to_string()
+    } else {
+        bind_host
+    };
+    let params = ssh_tunnel::SshParams {
+        host: settings.ssh_host.clone(),
+        user: settings.ssh_user.clone(),
+        port: settings.ssh_port,
+        key_path: settings.ssh_key_path.clone(),
+        remote_bind: settings.ssh_remote_bind.clone(),
+        target_host,
+        target_port,
+    };
+    let host = settings.ssh_host.clone();
+    let mut manager = state.ssh.write().await;
+    let outcome = match manager.start(params).await {
+        Ok(()) => {
+            tracing::info!(%host, "ssh tunnel started");
+            Ok(())
+        }
+        Err(error) => {
+            tracing::warn!(%host, ?error, "failed to start the ssh tunnel");
+            Err(error)
+        }
+    };
+    drop(manager);
+    broadcast_ssh_update(state).await;
+    outcome
+}
+
+/// Stop the SSH tunnel supervisor (and its child).
+async fn stop_ssh(state: &AppState) {
+    if state.ssh.read().await.is_active() {
+        let mut manager = state.ssh.write().await;
+        if manager.stop().await.is_ok() {
+            tracing::info!("ssh tunnel stopped");
+        }
+    }
+    if !any_tunnel_enabled(state).await {
+        stop_tunnel_listener(state).await;
+    }
+    broadcast_ssh_update(state).await;
+}
+
 /// Serve the device surface on 127.0.0.1 at the same device port while the tailcat
 /// tunnel is enabled. `tailcat serve` always forwards to loopback, so when the primary
 /// device-surface bind is a LAN IP, this extra listener is what makes tunneled
@@ -3839,11 +3932,8 @@ async fn stop_portal_and_clear(state: &AppState) {
 /// primary bind is already loopback or the loopback port is taken. The listener is
 /// stored in `state.tunnel_listener` and closed by `stop_tunnel_listener`.
 async fn start_tunnel_listener(state: &AppState) {
-    {
-        let settings = state.settings.read().await;
-        if !settings.tailcat_enabled && !settings.portal_enabled {
-            return;
-        }
+    if !any_tunnel_enabled(state).await {
+        return;
     }
     let mut guard = state.tunnel_listener.lock().await;
     if guard.is_some() {
@@ -5008,6 +5098,15 @@ fn merge_settings(mut current: Settings, patch: &Value) -> Result<Settings, Stri
                 current.tailcat_port = u16::try_from(port).map_err(|_| format!("{key} must be at most 65535."))?;
             }
             "portalEnabled" => current.portal_enabled = bool_field(key, value)?,
+            "sshEnabled" => current.ssh_enabled = bool_field(key, value)?,
+            "sshHost" => current.ssh_host = string_field(key, value)?,
+            "sshUser" => current.ssh_user = string_field(key, value)?,
+            "sshPort" => {
+                let port = u64_field(key, value)?;
+                current.ssh_port = u16::try_from(port).map_err(|_| format!("{key} must be at most 65535."))?;
+            }
+            "sshKeyPath" => current.ssh_key_path = string_field(key, value)?,
+            "sshRemoteBind" => current.ssh_remote_bind = string_field(key, value)?,
             "relayUrl" => current.relay_url = string_field(key, value)?,
             "portalName" => current.portal_name = string_field(key, value)?,
             // Accepted for round-tripping, but the daemon overwrites it from the live tunnel.
@@ -5070,6 +5169,14 @@ async fn put_settings(
         && (old_settings.relay_url != valid.relay_url
             || old_settings.portal_name != valid.portal_name
             || !old_portal_on);
+    let ssh_stays_on = valid.ssh_enabled;
+    let old_ssh_on = old_settings.ssh_enabled;
+    let ssh_config_changed = old_settings.ssh_host != valid.ssh_host
+        || old_settings.ssh_user != valid.ssh_user
+        || old_settings.ssh_port != valid.ssh_port
+        || old_settings.ssh_key_path != valid.ssh_key_path
+        || old_settings.ssh_remote_bind != valid.ssh_remote_bind;
+    let ssh_changed = ssh_stays_on && (ssh_config_changed || !old_ssh_on);
     let mut settings = state.settings.write().await;
     *settings = valid.clone();
     // `tailcat_address` is discovered by the daemon when the tunnel starts, not chosen by
@@ -5131,6 +5238,18 @@ async fn put_settings(
     } else if old_portal_on {
         // Turning the portal off: stop the child and forget what it discovered.
         stop_portal_and_clear(&state).await;
+    }
+    if ssh_stays_on {
+        if old_ssh_on && ssh_config_changed {
+            // Changing host, user, port, key or remote bind while enabled: restart the tunnel.
+            stop_ssh(&state).await;
+        }
+        if ssh_changed {
+            let ssh_state = state.clone();
+            tokio::spawn(async move { let _ = start_ssh_if_enabled(&ssh_state).await; });
+        }
+    } else if old_ssh_on {
+        stop_ssh(&state).await;
     }
     persist(&state).await;
     broadcast(&state, serde_json::json!({ "type": "settings.update" }));
