@@ -178,6 +178,16 @@ export type Settings = {
   tailcatPort: number;
   /** Bind address for the device surface, e.g. 0.0.0.0:43722. Empty derives it from the public URL. */
   deviceBind: string;
+  /** When true, the daemon runs `portal expose` against a Portal relay (HTTPS device surface). */
+  portalEnabled: boolean;
+  /** Portal relay URL, e.g. https://relay.example.com. Required to enable the portal (400 otherwise). */
+  relayUrl: string;
+  /** Stable short name requested from the relay (one DNS label); empty asks for a random one. */
+  portalName: string;
+  /** URL the relay reported ready. Discovered by the daemon: read-only here, round-tripped like tailcatAddress. */
+  portalUrl: string;
+  /** Extra origins the device surface admits, next to PI_COMPANION_ALLOWED_ORIGINS. */
+  allowedOrigins: string[];
   /** Point the pairing QR at the HTTPS surface instead of the plain-HTTP address. */
   pairingHttps: boolean;
   /**
@@ -192,6 +202,21 @@ export type TailcatStatus = {
   running: boolean;
   address: string;
   port: number;
+  error: string;
+};
+
+/**
+ * Live Portal tunnel state, from the daemon's `portal.update` frame (same shape as tailcat.update).
+ *
+ * The settings GET does not carry it: `portal.update` is the only producer, so a page that has not
+ * received one yet seeds its start state from `portalUrl` (see `portal-tunnel.ts`).
+ */
+export type PortalStatus = {
+  enabled: boolean;
+  running: boolean;
+  url: string;
+  relayUrl: string;
+  name: string;
   error: string;
 };
 
