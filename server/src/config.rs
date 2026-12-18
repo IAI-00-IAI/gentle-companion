@@ -82,6 +82,28 @@ pub struct Settings {
     /// `PI_COMPANION_ALLOWED_ORIGINS` keeps working beside this list.
     #[serde(default)]
     pub allowed_origins: Vec<String>,
+    /// When true, the daemon keeps an inverse SSH tunnel (`ssh -R`) to a host the user owns,
+    /// publishing the device surface there. Like `portal_enabled`, a third boolean beside the
+    /// parked `tunnelMode` selector (branch feat/tunnel-mode): when that is resumed, "ssh"
+    /// joins the enum and this folds into it from the boolean, as tailcat/portal do.
+    #[serde(default)]
+    pub ssh_enabled: bool,
+    /// The public host (a VPS the user owns) whose sshd accepts the reverse forward.
+    #[serde(default)]
+    pub ssh_host: String,
+    /// The ssh user on that host.
+    #[serde(default)]
+    pub ssh_user: String,
+    /// sshd port; 0 means the ssh default (22).
+    #[serde(default)]
+    pub ssh_port: u16,
+    /// Private key file on this machine; empty uses ssh's own defaults / ssh-agent.
+    #[serde(default)]
+    pub ssh_key_path: String,
+    /// Where sshd listens on the remote side: `[addr:]port`, e.g. `0.0.0.0:443` (public, needs
+    /// `GatewayPorts yes`) or `127.0.0.1:43723` (behind a reverse proxy on that host).
+    #[serde(default)]
+    pub ssh_remote_bind: String,
     /// Address the device surface binds to, e.g. `0.0.0.0:43722` to answer on every
     /// interface. Empty means derive it from the public URL (a LAN IP binds that IP,
     /// a domain binds loopback). This lives in settings rather than only in the
@@ -122,7 +144,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { public_url: String::new(), pairing_ttl_minutes: 5, max_upload_mb: 25, allowed_upload_types: Vec::new(), bridge_enabled: true, tailcat_enabled: false, tailcat_address: String::new(), tailcat_port: 0, portal_enabled: false, relay_url: String::new(), portal_name: String::new(), portal_url: String::new(), allowed_origins: Vec::new(), device_bind: String::new(), pairing_https: false, tls_self_signed: false, federation_enabled: federation_enabled_default(), federation_default_level: federation_default_level_default() }
+        Self { public_url: String::new(), pairing_ttl_minutes: 5, max_upload_mb: 25, allowed_upload_types: Vec::new(), bridge_enabled: true, tailcat_enabled: false, tailcat_address: String::new(), tailcat_port: 0, portal_enabled: false, relay_url: String::new(), portal_name: String::new(), portal_url: String::new(), allowed_origins: Vec::new(), ssh_enabled: false, ssh_host: String::new(), ssh_user: String::new(), ssh_port: 0, ssh_key_path: String::new(), ssh_remote_bind: String::new(), device_bind: String::new(), pairing_https: false, tls_self_signed: false, federation_enabled: federation_enabled_default(), federation_default_level: federation_default_level_default() }
     }
 }
 
@@ -211,7 +233,53 @@ impl Settings {
                 allowed_origins.push(entry);
             }
         }
-        Ok(Settings { public_url, allowed_upload_types, device_bind, relay_url, portal_name, allowed_origins, ..self.clone() })
+        let (ssh_host, ssh_user, ssh_remote_bind, ssh_key_path) = self.validate_ssh()?;
+        Ok(Settings { public_url, allowed_upload_types, device_bind, relay_url, portal_name, allowed_origins, ssh_host, ssh_user, ssh_remote_bind, ssh_key_path, ..self.clone() })
+    }
+
+    /// The inverse SSH tunnel's own rules, kept in a helper so `validate()` stays readable.
+    ///
+    /// Host and user may not start with `-`: the argv is handed to ssh directly, and a value
+    /// like `-oProxyCommand=…` would be read as an option instead of a destination. The remote
+    /// bind is `[addr:]port`; the key path is a plain absolute-ish path with no whitespace, and
+    /// its existence is checked when the child starts, not here.
+    fn validate_ssh(&self) -> Result<(String, String, String, String), String> {
+        let host = self.ssh_host.trim().to_string();
+        let user = self.ssh_user.trim().to_string();
+        let remote = self.ssh_remote_bind.trim().to_string();
+        let key = self.ssh_key_path.trim().to_string();
+        if !self.ssh_enabled {
+            return Ok((host, user, remote, key));
+        }
+        for (name, value) in [("sshHost", &host), ("sshUser", &user)] {
+            if value.is_empty() {
+                return Err(format!("{name} is required to enable the SSH tunnel."));
+            }
+            if value.starts_with('-') || value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(format!("{name} must be a plain host or user name, not an option."));
+            }
+        }
+        if remote.is_empty() {
+            return Err("sshRemoteBind is required to enable the SSH tunnel, for example 0.0.0.0:443.".into());
+        }
+        let (bind_host, port) = match remote.rsplit_once(':') {
+            Some((host, port)) => (host, port),
+            None => ("", remote.as_str()),
+        };
+        let port: u16 = port
+            .parse()
+            .ok()
+            .filter(|port| *port > 0)
+            .ok_or_else(|| "sshRemoteBind must be [addr:]port, for example 0.0.0.0:443.".to_string())?;
+        if !bind_host.is_empty()
+            && (bind_host.starts_with('-') || bind_host.chars().any(|c| c.is_whitespace() || c.is_control()))
+        {
+            return Err("sshRemoteBind address is not a plain address.".into());
+        }
+        if !key.is_empty() && key.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err("sshKeyPath must not contain spaces or control characters.".into());
+        }
+        Ok((host, user, if bind_host.is_empty() { port.to_string() } else { format!("{bind_host}:{port}") }, key))
     }
 
     /// Whether an upload of `mime` passes the allowlist (always true when the list is empty).
