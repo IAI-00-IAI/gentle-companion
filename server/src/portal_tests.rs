@@ -302,3 +302,44 @@ async fn device_origins_take_the_settings_allowed_origins_as_well_as_the_environ
     let console = call(&local_router(state.clone()), get("/api/context", Some("https://app.example"), None)).await;
     assert_eq!(console.0, StatusCode::FORBIDDEN, "a device-surface origin must not open the console");
 }
+
+#[tokio::test]
+async fn settings_carry_a_portal_pairing_qr_when_the_portal_reports_a_url() {
+    let state = test_state();
+    let router = local_router(state.clone());
+
+    // Before the portal runs there is no portal QR.
+    let (_status, body) = call(&router, get("/api/settings", Some(CONSOLE_ORIGIN), None)).await;
+    let value: Value = serde_json::from_str(&body).unwrap();
+    assert!(value["portalQrSvg"].is_null(), "no portal URL, no portal QR: {body}");
+
+    {
+        let mut settings = state.settings.write().await;
+        settings.portal_url = "https://companion.relay.example".into();
+        settings.public_url = "https://companion.relay.example".into();
+    }
+
+    let (_status, body) = call(&router, get("/api/settings", Some(CONSOLE_ORIGIN), None)).await;
+    let value: Value = serde_json::from_str(&body).unwrap();
+    let svg = value["portalQrSvg"].as_str().expect("portalQrSvg must be an SVG string once the portal reports a URL");
+    assert!(svg.contains("<svg"), "{svg}");
+    assert!(svg.contains("</svg>"));
+
+    // Each settings read mints one more invite: the QR is a pairing QR, not just the address.
+    let minted = state.pairings.read().await.len();
+    let (_status, _) = call(&router, get("/api/settings", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(state.pairings.read().await.len(), minted + 1);
+
+    // The URL the QR encodes is a fresh invite on the portal's own HTTPS base — the base the
+    // pairing URLs use — with no tailcat fragment.
+    let settings = state.settings.read().await.clone();
+    let (url, _) = fresh_pairing_qr(&state, &settings, None).await.unwrap();
+    assert!(url.starts_with("https://companion.relay.example/pair?invite="), "{url}");
+    assert!(!url.contains('#'), "the portal QR carries no tunnel fragment: {url}");
+
+    // And the tailcat QR keeps working through the same helper (address set → QR, with fragment).
+    state.tailcat.write().await.set_running_for_test("tc-abc123", 43722);
+    let (_status, body) = call(&router, get("/api/settings", Some(CONSOLE_ORIGIN), None)).await;
+    let value: Value = serde_json::from_str(&body).unwrap();
+    assert!(value["tailcatQrSvg"].as_str().is_some_and(|svg| svg.contains("<svg")));
+}
