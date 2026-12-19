@@ -372,6 +372,11 @@ struct AppState {
     /// Port of the HTTPS surface, or 0 when TLS is off. The client links from the plain
     /// HTTP LAN page to it, so it has to know whether that surface exists at all.
     tls_port: Arc<std::sync::atomic::AtomicU16>,
+    /// Why the HTTPS listener is not running, when it is not: empty while it serves or when TLS
+    /// is simply off, non-empty after a configuration error or a bind failure. Carried into
+    /// Settings so a missing listener has a reason somewhere a person can read it (the
+    /// supervisor discards stderr).
+    tls_error: Arc<std::sync::Mutex<String>>,
     /// The certificate the HTTPS surface is serving, when it is serving one. A phone has
     /// to trust it before the app can be installed, and downloading it is the only way to
     /// do that without moving files by hand.
@@ -462,6 +467,7 @@ impl AppState {
             tunnel_listener: Arc::new(Mutex::new(None)),
             env_public_url,
             tls_port: Arc::new(std::sync::atomic::AtomicU16::new(0)),
+            tls_error: Arc::new(std::sync::Mutex::new(String::new())),
             tls_cert: Arc::new(std::sync::RwLock::new(None)),
             extra_origins,
             browser_tx,
@@ -740,14 +746,7 @@ async fn main() {
     // Opt-in HTTPS on its own port (see `tls` and `start_tls_listener`).
     // The persisted switch opts in; the environment keeps working for one-off runs, and an
     // explicit certificate pair still wins over both.
-    let tls_opt_in = state.settings.read().await.tls_self_signed;
-    if let Ok(mode) = tls::resolve_mode(tls_opt_in) {
-        if mode != tls::TlsMode::Off {
-            let tls_state = state.clone();
-            let port = tls_port(&state).await;
-            tokio::spawn(async move { start_tls_listener(tls_state, mode, port).await; });
-        }
-    }
+    start_tls_from_settings(&state).await;
 
     // Federation surface. Binding is optional on purpose: a new surface must never stop
     // the ones that predate it, so a taken port is reported and the daemon keeps serving.
@@ -837,6 +836,37 @@ async fn serve_tls_certificate(State(state): State<AppState>) -> Response {
     }
 }
 
+/// How long the HTTPS listener keeps trying to bind a port still held by the daemon it is
+/// replacing (a restart leaves 43723 in TIME_WAIT/CLOSE for a moment).
+const TLS_BIND_ATTEMPTS: u32 = 20;
+const TLS_BIND_RETRY: Duration = Duration::from_millis(250);
+
+fn record_tls_error(state: &AppState, message: String) {
+    *state.tls_error.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = message;
+}
+
+/// Starts the HTTPS listener from the settings and the environment, and says why when it cannot.
+///
+/// This used to be an `if let Ok(mode)`: a broken TLS configuration (one of the two PEM
+/// variables set, or the certificate path missing) became indistinguishable from TLS being off
+/// — nothing listened and nothing was logged. The error is now printed and recorded where
+/// `/api/settings` reports it.
+async fn start_tls_from_settings(state: &AppState) {
+    let tls_opt_in = state.settings.read().await.tls_self_signed;
+    match tls::resolve_mode(tls_opt_in) {
+        Ok(mode) if mode != tls::TlsMode::Off => {
+            let tls_state = state.clone();
+            let port = tls_port(state).await;
+            tokio::spawn(async move { start_tls_listener(tls_state, mode, port).await; });
+        }
+        Ok(_) => {}
+        Err(error) => {
+            eprintln!("gentle-companion-server: HTTPS listener not started: {error}");
+            record_tls_error(state, error);
+        }
+    }
+}
+
 async fn start_tls_listener(state: AppState, mode: tls::TlsMode, port: u16) {
     if mode == tls::TlsMode::Off {
         return;
@@ -847,7 +877,10 @@ async fn start_tls_listener(state: AppState, mode: tls::TlsMode, port: u16) {
     let addr: std::net::SocketAddr = match bind.parse() {
         Ok(addr) => addr,
         Err(error) => {
+            let message = format!("cannot parse the bind address {bind}: {error}");
             tracing::warn!(%bind, %error, "TLS listener: cannot parse the bind address");
+            eprintln!("gentle-companion-server: HTTPS listener not started: {message}");
+            record_tls_error(&state, message);
             return;
         }
     };
@@ -868,6 +901,8 @@ async fn start_tls_listener(state: AppState, mode: tls::TlsMode, port: u16) {
                 }
                 Err(error) => {
                     tracing::warn!(%error, "TLS listener: cannot prepare the self-signed certificate");
+                    eprintln!("gentle-companion-server: HTTPS listener not started: {error}");
+                    record_tls_error(&state, error);
                     return;
                 }
             }
@@ -878,7 +913,49 @@ async fn start_tls_listener(state: AppState, mode: tls::TlsMode, port: u16) {
     let config = match RustlsConfig::from_pem_file(&cert, &key).await {
         Ok(config) => config,
         Err(error) => {
+            let message = format!("cannot load the certificate: {error}");
             tracing::warn!(%error, "TLS listener: cannot load the certificate");
+            eprintln!("gentle-companion-server: HTTPS listener not started: {message}");
+            record_tls_error(&state, message);
+            return;
+        }
+    };
+    // Bind here, not inside the server: the bind is the step that fails (a port still held by
+    // the daemon being replaced, or by something else), and only an explicit bind lets us
+    // retry it and say what happened when the retries run out.
+    let listener = {
+        let mut attempt = 1;
+        loop {
+            match tokio::net::TcpListener::bind(addr).await {
+                Ok(listener) => match listener.into_std() {
+                    Ok(std_listener) => break std_listener,
+                    Err(error) => {
+                        let message = format!("cannot convert the listener on {bind}: {error}");
+                        eprintln!("gentle-companion-server: HTTPS listener not started: {message}");
+                        record_tls_error(&state, message);
+                        return;
+                    }
+                },
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse && attempt < TLS_BIND_ATTEMPTS => {
+                    attempt += 1;
+                    tokio::time::sleep(TLS_BIND_RETRY).await;
+                }
+                Err(error) => {
+                    let message = format!("cannot bind {bind}: {error} (after {attempt} attempt(s))");
+                    tracing::warn!(%bind, %error, "TLS listener: cannot bind");
+                    eprintln!("gentle-companion-server: HTTPS listener not started: {message}");
+                    record_tls_error(&state, message);
+                    return;
+                }
+            }
+        }
+    };
+    let server = match axum_server::from_tcp_rustls(listener, config) {
+        Ok(server) => server,
+        Err(error) => {
+            let message = format!("cannot serve TLS on {bind}: {error}");
+            eprintln!("gentle-companion-server: HTTPS listener not started: {message}");
+            record_tls_error(&state, message);
             return;
         }
     };
@@ -886,14 +963,14 @@ async fn start_tls_listener(state: AppState, mode: tls::TlsMode, port: u16) {
     println!("  HTTPS surface    https://{bind}");
     state.tls_port.store(port, std::sync::atomic::Ordering::Relaxed);
     *state.tls_cert.write().unwrap() = Some(Arc::new(cert.clone()));
-    let result = axum_server::bind_rustls(addr, config)
-        .serve(router.into_make_service())
-        .await;
+    record_tls_error(&state, String::new());
+    let result = server.serve(router.into_make_service()).await;
     // The surface is gone, so stop advertising a link to it or a certificate from it.
     state.tls_port.store(0, std::sync::atomic::Ordering::Relaxed);
     *state.tls_cert.write().unwrap() = None;
     if let Err(error) = result {
         tracing::warn!(%error, "TLS listener failed");
+        record_tls_error(&state, format!("TLS listener stopped: {error}"));
     }
 }
 
@@ -5098,6 +5175,8 @@ async fn get_settings(State(state): State<AppState>) -> Json<Value> {
     let settings = state.settings.read().await.clone();
     let tailcat_status = state.tailcat.read().await.status(settings.tailcat_enabled);
     let ssh_status = state.ssh.read().await.status(settings.ssh_enabled);
+    let tls_port_now = state.tls_port.load(std::sync::atomic::Ordering::Relaxed);
+    let tls_error = state.tls_error.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
     let portal_status = state.portal.read().await.status(settings.portal_enabled, &settings.relay_url, &settings.portal_name);
     // The tunnel QR must be openable by a phone camera: it encodes the pairing URL
     // (with the tunnel fragment when the tunnel runs), not the raw tc… address. A QR
@@ -5136,6 +5215,13 @@ async fn get_settings(State(state): State<AppState>) -> Json<Value> {
         "portalQrSvg": portal_qr_svg,
         // Same reason as tailcatStatus/sshStatus: a page opened late has no `portal.update`
         // frame to wait for. The URL is only carried while the tunnel is actually serving.
+        // A listener that is missing must say why: the HTTPS port is the SSH -R target and the
+        // PWA path, and the supervisor throws stderr away.
+        "tlsStatus": {
+            "listening": tls_port_now != 0,
+            "port": if tls_port_now != 0 { tls_port_now } else { tls_port(&state).await },
+            "error": tls_error,
+        },
         "portalStatus": {
             "enabled": portal_status.enabled,
             "running": portal_status.running,
