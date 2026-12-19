@@ -314,6 +314,10 @@ differ — `ask=orq-e2e-1` left one machine and came back with the same value at
 were actually executed, each command with the output to expect, and the four traps that each cost a
 night. [Leer en español](docs/federating-nodes_es-ES.md).
 
+For copy-paste steps for every connection method — LAN, Tailcat, a private network,
+Portal (own relay or public), SSH local and reverse, Cloudflare Tunnel — see
+**[docs/connection-methods-guide.md](docs/connection-methods-guide.md)**.
+
 ## Tailcat tunnel
 
 > **Experimental:** the tailcat tunnel is experimental and still under development. It is included behind the **Settings → Tunnel** toggle, but the client side is not finished; use it at your own risk.

@@ -315,6 +315,10 @@ son distintos — `ask=orq-e2e-1` salió de una máquina y volvió con el mismo 
 que se ejecutaron de verdad, cada comando con la salida que hay que esperar, y las cuatro trampas que
 costaron una noche cada una. [Read in English](docs/federating-nodes.md).
 
+Para pasos listos para copiar de cada método de conexión — LAN, Tailcat, red privada,
+Portal (relay propio o público), SSH local e inverso, Cloudflare Tunnel — ver
+**[docs/connection-methods-guide_es-ES.md](docs/connection-methods-guide_es-ES.md)**.
+
 ## Túnel Tailcat
 
 > **Experimental:** el túnel Tailcat es experimental y todavía está en desarrollo. Está incluido detrás del conmutador de **Configuración → Túnel**, pero el lado del cliente no está terminado; úsalo a tu responsabilidad.
