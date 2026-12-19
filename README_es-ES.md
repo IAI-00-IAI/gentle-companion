@@ -315,6 +315,10 @@ son distintos — `ask=orq-e2e-1` salió de una máquina y volvió con el mismo 
 que se ejecutaron de verdad, cada comando con la salida que hay que esperar, y las cuatro trampas que
 costaron una noche cada una. [Read in English](docs/federating-nodes.md).
 
+Para pasos listos para copiar de cada método de conexión — LAN, Tailcat, red privada,
+Portal (relay propio o público), SSH local e inverso, Cloudflare Tunnel — ver
+**[docs/connection-methods-guide_es-ES.md](docs/connection-methods-guide_es-ES.md)**.
+
 ## Túnel Tailcat
 
 > **Experimental:** el túnel Tailcat es experimental y todavía está en desarrollo. Está incluido detrás del conmutador de **Configuración → Túnel**, pero el lado del cliente no está terminado; úsalo a tu responsabilidad.
@@ -367,6 +371,114 @@ El daemon busca `tailcat` en este orden: el PATH del sistema, un binario local l
 - **Linux/Windows**: instala una release desde [https://github.com/tailscale/tailcat/releases](https://github.com/tailscale/tailcat/releases) y ponla en PATH para usar una versión distinta de la incluida.
 
 El túnel usa [Tailcat](https://tailscale.com/products/tailcat), que se encuentra bajo la **licencia BSD 3-Clause** (ver [THIRD-PARTY-LICENSES_es-ES.md](THIRD-PARTY-LICENSES_es-ES.md)).
+
+## Túnel Portal (relay propio)
+
+El túnel Portal publica la **superficie de dispositivo** mediante una URL HTTPS de un relay [Portal](https://github.com/gosuda/portal-tunnel) que ejecutas como binario (sin contenedor), de modo que el navegador de un teléfono en cualquier red puede abrir la interfaz del Companion con un certificado real: funcionan el service worker, la instalación y las notificaciones.
+
+Se activa en **Ajustes → Túnel** con:
+
+- **URL del relay** — el relay Portal que se usa, por ejemplo `https://relay.example.com`. Obligatoria para activarlo; vacía mantiene el portal apagado.
+- **Nombre del portal** — una etiqueta DNS como `companion`. El relay concede `https://<nombre>.<dominio-relay>/` si el nombre está libre; un nombre fijo mantiene la dirección del QR entre reinicios. Vacío pide uno aleatorio.
+- **Orígenes extra** (Ajustes) — una lista aceptada junto a `PI_COMPANION_ALLOWED_ORIGINS` para orígenes que la superficie de dispositivo debe admitir, por ejemplo un túnel HTTPS propio.
+
+Al activarlo, el daemon lanza `portal expose 127.0.0.1:<puerto de dispositivo> --relays <relayUrl> --discovery=false --name <nombre> --identity-path <directorio de datos>/portal/identity.json --log-format json` como proceso hijo, igual que tailcat. Cuando el hijo registra `event=relay_status state=ready` en la salida estándar, la URL anunciada (`alias_url` si el nombre fue concedido; si no `public_url`) se escribe en **Dirección pública**: el QR de emparejamiento y las invitaciones la usan y la superficie de dispositivo acepta su origen. Al apagar el portal se detiene el hijo y se limpia esa dirección pública si la había fijado el portal.
+
+El daemon sigue leyendo los registros `relay_status` del hijo durante toda su vida: cuando el relay deja de servir (`connecting`, `failed`, una petición de aprobación o una deselección), el túnel se marca caído, la **Dirección pública deja de anunciar la URL muerta** y tras 60 s de gracia se sustituye el hijo con backoff (5 s → 60 s) para intentar un contrato nuevo — posiblemente con otra URL. `GET /api/settings` lleva `portalStatus { enabled, running, url, relayUrl, name, error }`, con `url` sólo mientras el túnel está sirviendo de verdad.
+
+El relay nunca ve el tráfico en claro: sólo lee el SNI del TLS y reenvía texto cifrado; el hijo `portal` completa el saludo TLS en local y después habla HTTP plano con la superficie de dispositivo en loopback. Sólo se expone `127.0.0.1:<puerto de dispositivo>` (43722 por defecto); la consola de administración (43721) nunca se le pasa.
+
+### Ejecutar el relay (binario + systemd, sin contenedor)
+
+Para un dominio `relay.example.com` cuyo certificado sale de Let's Encrypt (el soporte ACME del relay; credenciales de API DNS, como un token de Cloudflare, si el certificado usa DNS de Cloudflare), o detrás de un proxy inverso propio:
+
+```sh
+git clone https://github.com/gosuda/portal-tunnel
+cd portal-tunnel
+go build -trimpath -ldflags "-s -w" -o portal-relay ./cmd/relay-server
+go build -trimpath -ldflags "-s -w" -o portal ./cmd/portal-tunnel
+```
+
+Copia ambos binarios a `/usr/local/bin`: el relay va en el servidor y `portal` en la máquina del daemon. El entorno del relay (`/etc/portal-relay.env`):
+
+```dotenv
+PORTAL_URL=https://relay.example.com
+SNI_PORT=443
+IDENTITY_PATH=/var/lib/portal-relay
+APPROVAL_MODE=manual
+# Proveedor DNS para los certificados ACME (ejemplo con Cloudflare):
+# ACME_DNS_PROVIDER=cloudflare
+# CLOUDFLARE_TOKEN=<token con Zone:Read y DNS:Edit>
+```
+
+Unidad systemd (`/etc/systemd/system/portal-relay.service`):
+
+```ini
+[Unit]
+Description=Portal relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/portal-relay
+EnvironmentFile=/etc/portal-relay.env
+StateDirectory=portal-relay
+User=portal
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```sh
+systemctl enable --now portal-relay
+```
+
+Después activa el portal en **Ajustes → Túnel** con la URL del relay y el nombre.
+
+## SSH (alcance privado y el túnel inverso hacia fuera)
+
+**SSH es la respuesta cuando la máquina ya tiene SSH o una red privada: para eso no hace falta un servidor público.** Dos niveles, de lo más simple a lo más elaborado:
+
+### 1. Reenvío local: nada que configurar en el daemon
+
+Desde la máquina donde quieres usar la consola (un portátil, o el mismo PC):
+
+```sh
+ssh -L 8443:127.0.0.1:43722 user@la-maquina-del-companion
+```
+
+y abre `http://127.0.0.1:8443`. La superficie de dispositivo responde **sólo si su origen está admitido**, así que añade ese origen en **Ajustes → Orígenes extra** (o `PI_COMPANION_ALLOWED_ORIGINS=http://127.0.0.1:8443`). En HTTP plano no hay service worker, ni instalación, ni notificaciones; para HTTPS pon un certificado real delante — o usa el propio listener TLS del daemon como destino del reenvío (`ssh -L 8443:127.0.0.1:43723 …` con `PI_COMPANION_TLS_CERT/KEY` configurado en el daemon) y abre `https://`.
+
+### 2. Ya tienes una red privada (Tailscale, WireGuard, LAN)
+
+No hace falta túnel alguno: pon `deviceBind` (Ajustes → Bind de dispositivo) a la dirección de esa interfaz y **Ajustes → Dirección pública** a la URL con la que llegas, por ejemplo `http://100.64.0.5:43722`. La superficie de dispositivo admite ese origen; Tailscale/WireGuard mantienen el tráfico privado. Es la misma receta que el plan de métodos de conexión (`odd/plans/connection-methods.md`) describe como Tailscale/red privada.
+
+### 3. Hacia fuera: el túnel SSH inverso (`ssh -R`) desde Ajustes → Túnel
+
+Para cuando la máquina del companion debe alcanzarse **a través de un host público propio** (un VPS con `sshd`), el daemon puede mantener un túnel SSH inverso como proceso hijo. **Este modo es la variante hacia fuera; no es obligatorio para usar SSH.** Campos en **Ajustes → Túnel**:
+
+- **SSH activado** (`sshEnabled`) — arranca el hijo.
+- **Host SSH** (`sshHost`) — el VPS.
+- **Usuario SSH** (`sshUser`)
+- **Puerto SSH** (`sshPort`, 0 = 22)
+- **Ruta de la clave SSH** (`sshKeyPath`, opcional — vacío usa las claves por defecto de ssh / `ssh-agent`)
+- **Bind remoto SSH** (`sshRemoteBind`, p. ej. `0.0.0.0:443`)
+- **Dirección pública** (`publicUrl`) — la pones tú, p. ej. `https://companion.example.com`; ssh no imprime URL, así que esta es la dirección que usan el QR y la lista de orígenes permitidos.
+
+El daemon ejecuta:
+
+```sh
+ssh -N -T -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ExitOnForwardFailure=yes \
+    -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=10 \
+    [-p <sshPort>] [-i <sshKeyPath>] -R <sshRemoteBind>:127.0.0.1:<destino> <sshUser>@<sshHost>
+```
+
+**Dónde termina el TLS:** en el propio listener HTTPS del daemon cuando hay `PI_COMPANION_TLS_CERT/KEY` (o el interruptor autofirmado) — el destino es entonces el puerto HTTPS (puerto de dispositivo + 1, o `PI_COMPANION_TLS_PORT`) y el `sshd` del VPS sólo reenvía bytes TCP: ve texto cifrado. Eso requiere `GatewayPorts yes` en el `sshd_config` del VPS y el puerto remoto libre (`0.0.0.0:443`). Si el 443 del VPS ya está ocupado, haz el bind en loopback (`127.0.0.1:43723`) y pon delante nginx/Caddy con el certificado en el VPS: ahí el TLS termina en ese proxy y el destino es el puerto de dispositivo en plano.
+
+**Claves y comprobación de host**: `BatchMode=yes` significa que no hay pregunta de contraseña: hace falta una clave o `ssh-agent`. `StrictHostKeyChecking=accept-new` fija la clave del host al primer contacto y rechaza un cambio en el fichero known-hosts estándar; si lo prefieres, pré-siémbralo con `ssh-keyscan <host> >> ~/.ssh/known_hosts`.
+
+**Comportamiento**: el hijo cuenta como conectado cuando sigue vivo tras un breve asentamiento; si sale antes, la última línea de stderr es el error que se ve en **Ajustes → Túnel** (`Permission denied (publickey)`, `remote port forwarding failed`…). Mientras está activado, un supervisor lo reinicia con backoff (5 s → 60 s). El estado **Túnel SSH** se emite en vivo como evento `ssh.update`, con la misma forma que tailcat/portal. El espejo loopback se arranca mientras el túnel SSH está activado, igual que los otros dos. Ojo: `tunnelMode` (rama `feat/tunnel-mode`) está aparcado; hasta que se retome, SSH es un booleano más junto a `tailcatEnabled`/`portalEnabled`.
 
 ## Metadatos y uso de la sesión
 

@@ -178,6 +178,36 @@ export type Settings = {
   tailcatPort: number;
   /** Bind address for the device surface, e.g. 0.0.0.0:43722. Empty derives it from the public URL. */
   deviceBind: string;
+  /** When true, the daemon runs `portal expose` against a Portal relay (HTTPS device surface). */
+  portalEnabled: boolean;
+  /** Portal relay URL, e.g. https://relay.example.com. Required to enable the portal (400 otherwise). */
+  relayUrl: string;
+  /** Stable short name requested from the relay (one DNS label); empty asks for a random one. */
+  portalName: string;
+  /** URL the relay reported ready. Discovered by the daemon: read-only here, round-tripped like tailcatAddress. */
+  portalUrl: string;
+  /** Extra origins the device surface admits, next to PI_COMPANION_ALLOWED_ORIGINS. */
+  allowedOrigins: string[];
+  /**
+   * When true, the daemon keeps an inverse SSH tunnel (`ssh -R`) to a host you own.
+   *
+   * The outward variant, and optional: `ssh -L` from your machine or a private network
+   * (`deviceBind`) reaches the device surface with none of this.
+   */
+  sshEnabled: boolean;
+  /** The public host whose sshd accepts the reverse forward, e.g. vps.example.com. */
+  sshHost: string;
+  /** The ssh user on that host. */
+  sshUser: string;
+  /** sshd port. 0 means the ssh default (22). */
+  sshPort: number;
+  /** Private key file on this machine; empty uses ssh's own defaults / ssh-agent. */
+  sshKeyPath: string;
+  /**
+   * Where sshd listens on the remote side: `[addr:]port`, e.g. 0.0.0.0:443 (needs
+   * `GatewayPorts yes`) or 127.0.0.1:43723 behind a reverse proxy on that host.
+   */
+  sshRemoteBind: string;
   /** Point the pairing QR at the HTTPS surface instead of the plain-HTTP address. */
   pairingHttps: boolean;
   /**
@@ -195,11 +225,46 @@ export type TailcatStatus = {
   error: string;
 };
 
+/**
+ * Live Portal tunnel state, from the daemon's `portal.update` frame (same shape as tailcat.update).
+ *
+ * The settings GET does not carry it: `portal.update` is the only producer, so a page that has not
+ * received one yet seeds its start state from `portalUrl` (see `portal-tunnel.ts`).
+ */
+export type PortalStatus = {
+  enabled: boolean;
+  running: boolean;
+  url: string;
+  relayUrl: string;
+  name: string;
+  error: string;
+};
+
+/**
+ * Live SSH tunnel state, from the daemon's `ssh.update` frame (same shape as tailcat.update).
+ *
+ * The settings GET does not carry it: `ssh.update` is the only producer, so a page that has not
+ * received one yet seeds its start state from the settings (see `ssh-tunnel.ts`). There is no
+ * discovered address either: ssh prints no URL, so the public address stays the operator's.
+ */
+export type SshStatus = {
+  enabled: boolean;
+  running: boolean;
+  host: string;
+  error: string;
+};
+
 export type SettingsResponse = {
   settings: Settings;
   effective: { publicUrl: string; publicUrlFromEnv: boolean };
   limits: { maxUploadMb: number };
   tailcatStatus: TailcatStatus;
+  /** Live SSH tunnel state, same pattern as tailcatStatus (CODY 207050c). */
+  sshStatus?: SshStatus;
+  /** Live portal tunnel state (8e7e76f): url is present only while the relay serves. */
+  portalStatus?: PortalStatus;
   tailcatQrSvg?: string;
+  /** Pairing QR (fresh invite) rendered for the portal address; null when the portal has no url. */
+  portalQrSvg?: string | null;
   about: { version: string; adminUrl: string; deviceUrl: string; dataDir: string; tempDir: string };
 };

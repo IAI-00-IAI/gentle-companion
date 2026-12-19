@@ -24,6 +24,12 @@ mod automation_tests;
 #[path = "bridge_tests.rs"]
 mod bridge_tests;
 
+#[path = "portal_tests.rs"]
+mod portal_tests;
+
+#[path = "ssh_tunnel_tests.rs"]
+mod ssh_tunnel_tests;
+
 #[path = "tailcat_tests.rs"]
 mod tailcat_tests;
 

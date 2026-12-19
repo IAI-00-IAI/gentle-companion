@@ -8,7 +8,9 @@
   import { theme, CATALOGUE_THEMES, DENSITIES, type ThemePreference, type CatalogueTheme } from '#lib/theme.svelte.ts';
   import { langStore, setLang, LOCALES, localeName, t } from '#lib/i18n.svelte.ts';
   import { errorMessage, toasts } from '#lib/toast.svelte.ts';
-  import type { Settings, SettingsResponse, TailcatStatus } from '#lib/types.ts';
+  import type { PortalStatus, Settings, SettingsResponse, SshStatus, TailcatStatus } from '#lib/types.ts';
+  import { portalLight, PORTAL_LIGHT_KEY, seedPortalStatus } from '#lib/portal-tunnel.ts';
+  import { sshLight, SSH_LIGHT_KEY, seedSshStatus } from '#lib/ssh-tunnel.ts';
   import { estimatedCost, providerSnapshots, reportedTime, snapshotStatus, sourceLabel, usagePercent, weeklyConsumption } from '#lib/usage.ts';
 
   let tab = $state<'general' | 'usage'>('general');
@@ -32,19 +34,40 @@
   }
 
   let data = $state<SettingsResponse | null>(null);
-  let draft = $state<Settings>({ publicUrl: '', pairingTtlMinutes: 5, maxUploadMb: 25, allowedUploadTypes: [], bridgeEnabled: true, tailcatEnabled: false, tailcatAddress: '', tailcatPort: 0, deviceBind: '', pairingHttps: false, tlsSelfSigned: false });
+  let draft = $state<Settings>({ publicUrl: '', pairingTtlMinutes: 5, maxUploadMb: 25, allowedUploadTypes: [], bridgeEnabled: true, tailcatEnabled: false, tailcatAddress: '', tailcatPort: 0, deviceBind: '', pairingHttps: false, tlsSelfSigned: false, portalEnabled: false, relayUrl: '', portalName: '', portalUrl: '', allowedOrigins: [], sshEnabled: false, sshHost: '', sshUser: '', sshPort: 0, sshKeyPath: '', sshRemoteBind: '' });
   /** Comma or newline separated MIME patterns, edited as text. */
   let typesText = $state('');
+  /** Comma or newline separated origins, edited as text like the upload types. */
+  let originsText = $state('');
   let saving = $state(false);
   let error = $state('');
   let loadError = $state('');
   /** Live tailcat tunnel state from the daemon (green/red/amber indicator). */
   let tailcatStatus = $state<TailcatStatus | null>(null);
+  /**
+   * Live portal tunnel state. The settings GET does not carry one (the daemon only broadcasts
+   * `portal.update` until 8e7e76f, which puts it in the settings GET like tailcatStatus: the page
+   * uses that when present and keeps `seedPortalStatus` as the fallback. Every frame replaces it.
+   */
+  let portalStatus = $state<PortalStatus | null>(null);
+  /**
+   * Live SSH tunnel state. Since CODY's 207050c the settings GET carries `sshStatus` (like
+   * `tailcatStatus`), so the page uses it when present; the seed stays as the fallback for a daemon
+   * that answers without it. Every `ssh.update` frame replaces it.
+   */
+  let sshStatus = $state<SshStatus | null>(null);
 
   const parseTypes = (text: string) =>
     text
       .split(/[\s,]+/)
       .map((value) => value.trim().toLowerCase())
+      .filter(Boolean);
+
+  /** Same shape as the upload types: origins carry no spaces, so both separators are safe here. */
+  const parseOrigins = (text: string) =>
+    text
+      .split(/[\s,]+/)
+      .map((value) => value.trim())
       .filter(Boolean);
 
   const dirty = $derived(
@@ -63,6 +86,24 @@
         draft.pairingHttps !== data!.settings.pairingHttps ||
         draft.deviceBind.trim() !== data!.settings.deviceBind ||
         draft.tailcatAddress.trim() !== data!.settings.tailcatAddress ||
+        // Portal tunnel. Every field save() sends is compared here: a field outside this
+        // check is a field whose edit never shows the save bar, which is how a switch gets
+        // dropped in silence.
+        draft.portalEnabled !== data!.settings.portalEnabled ||
+        draft.relayUrl.trim() !== data!.settings.relayUrl ||
+        draft.portalName.trim() !== data!.settings.portalName ||
+        // Discovered by the daemon, round-tripped like tailcatAddress, so a stale page cannot
+        // look "clean" while holding a URL the daemon no longer has.
+        draft.portalUrl.trim() !== data!.settings.portalUrl ||
+        parseOrigins(originsText).join(',') !== (data!.settings.allowedOrigins ?? []).join(',') ||
+        // SSH tunnel. Every field save() sends is compared here for the same reason: a field
+        // outside this check is a field whose edit never shows the save bar.
+        draft.sshEnabled !== data!.settings.sshEnabled ||
+        draft.sshHost.trim() !== data!.settings.sshHost ||
+        draft.sshUser.trim() !== data!.settings.sshUser ||
+        Number(draft.sshPort) !== Number(data!.settings.sshPort) ||
+        draft.sshKeyPath.trim() !== data!.settings.sshKeyPath ||
+        draft.sshRemoteBind.trim() !== data!.settings.sshRemoteBind ||
         parseTypes(typesText).join(',') !== (data!.settings.allowedUploadTypes ?? []).join(','))
   );
 
@@ -109,6 +150,19 @@
     return t('settings.tailcat.disabled');
   };
 
+  // The portal light shares the tailcat one's classes: same four colours, same rules. What it
+  // reports differs -- `portalLight` owns that order (off beats a stale error, an error beats
+  // "starting", green needs both a running child and a URL) and is asserted on its own.
+  const portalClass = (status: PortalStatus) => portalLight(status);
+
+  const portalText = (status: PortalStatus) => t(PORTAL_LIGHT_KEY[portalLight(status)]);
+
+  // Same four colours, same shared classes. `sshLight` owns the order (off beats a stale error,
+  // an error beats "starting", green needs a running child) and is asserted on its own.
+  const sshClass = (status: SshStatus) => sshLight(status);
+
+  const sshText = (status: SshStatus) => t(SSH_LIGHT_KEY[sshLight(status)]);
+
   function apply(response: SettingsResponse) {
     const settings: Settings = {
       publicUrl: response.settings?.publicUrl ?? '',
@@ -123,17 +177,35 @@
       tailcatPort: Number(response.settings?.tailcatPort ?? 0),
       deviceBind: response.settings?.deviceBind ?? '',
       pairingHttps: response.settings?.pairingHttps ?? false,
-      tlsSelfSigned: response.settings?.tlsSelfSigned ?? false
+      tlsSelfSigned: response.settings?.tlsSelfSigned ?? false,
+      portalEnabled: response.settings?.portalEnabled ?? false,
+      relayUrl: response.settings?.relayUrl ?? '',
+      portalName: response.settings?.portalName ?? '',
+      portalUrl: response.settings?.portalUrl ?? '',
+      allowedOrigins: Array.isArray(response.settings?.allowedOrigins)
+        ? response.settings.allowedOrigins
+        : [],
+      sshEnabled: response.settings?.sshEnabled ?? false,
+      sshHost: response.settings?.sshHost ?? '',
+      sshUser: response.settings?.sshUser ?? '',
+      sshPort: Number(response.settings?.sshPort ?? 0),
+      sshKeyPath: response.settings?.sshKeyPath ?? '',
+      sshRemoteBind: response.settings?.sshRemoteBind ?? ''
     };
     tailcatStatus = response.tailcatStatus ?? null;
+    portalStatus = response.portalStatus ?? seedPortalStatus(settings);
+    sshStatus = response.sshStatus ?? seedSshStatus(settings);
     data = { ...response, settings };
     draft = { ...settings };
     typesText = settings.allowedUploadTypes.join(', ');
+    originsText = settings.allowedOrigins.join(', ');
   }
 
   onMount(() => {
     if (!companion.isAdmin) return;
     companion.onTailcatUpdate = (status) => { tailcatStatus = status; };
+    companion.onPortalUpdate = (status) => { portalStatus = status; };
+    companion.onSshUpdate = (status) => { sshStatus = status; };
     void (async () => {
       try {
         apply(await companion.getSettings());
@@ -143,6 +215,8 @@
     })();
     return () => {
       companion.onTailcatUpdate = undefined;
+      companion.onPortalUpdate = undefined;
+      companion.onSshUpdate = undefined;
     };
   });
 
@@ -162,7 +236,20 @@
           tailcatPort: Number(draft.tailcatPort),
           deviceBind: draft.deviceBind.trim(),
           pairingHttps: draft.pairingHttps,
-          tlsSelfSigned: draft.tlsSelfSigned
+          tlsSelfSigned: draft.tlsSelfSigned,
+          portalEnabled: draft.portalEnabled,
+          relayUrl: draft.relayUrl.trim(),
+          portalName: draft.portalName.trim(),
+          // Round-tripped like tailcatAddress: the daemon keeps its own value while the portal
+          // runs, so a stale page echoing an older URL cannot wipe it.
+          portalUrl: draft.portalUrl.trim(),
+          allowedOrigins: parseOrigins(originsText),
+          sshEnabled: draft.sshEnabled,
+          sshHost: draft.sshHost.trim(),
+          sshUser: draft.sshUser.trim(),
+          sshPort: Number(draft.sshPort),
+          sshKeyPath: draft.sshKeyPath.trim(),
+          sshRemoteBind: draft.sshRemoteBind.trim()
         })
       );
       toasts.show(t('settings.toast.saved'), 'success');
@@ -396,6 +483,138 @@
             </div>
           {:else}
             <span class="hint">{t('settings.tailcat.disabled.hint')}</span>
+          {/if}
+        </div>
+      </section>
+
+      <section class="card tile section" aria-labelledby="portal">
+        <div class="section-copy">
+          <h2 id="portal">{t('settings.portal.title')}</h2>
+          <p class="muted">{t('settings.portal.hint')}</p>
+          {#if portalStatus}
+            <p class="tailcat-status {portalClass(portalStatus)}" aria-live="polite">
+              <span class="dot" aria-hidden="true"></span>
+              <span class="tailcat-status-text">{portalText(portalStatus)}</span>
+            </p>
+          {/if}
+          <p class="muted tailcat-status-hint">{t('settings.portal.status.hint')}</p>
+          <p class="muted tailcat-status-hint">{t('settings.portal.install.hint')}</p>
+        </div>
+        <div class="fields">
+          <label class="check-field">
+            <input id="portal-enabled" type="checkbox" bind:checked={draft.portalEnabled} aria-describedby="portal-hint" />
+            <span>{t('settings.portal.label')}</span>
+          </label>
+          <div class="field">
+            <label for="relay-url">{t('settings.portal.relay.label')}</label>
+            <input id="relay-url" class="input" type="url" inputmode="url" placeholder={t('settings.portal.relay.placeholder')}
+              bind:value={draft.relayUrl} autocomplete="off" spellcheck="false" aria-describedby="relay-url-hint" />
+            <span class="hint" id="relay-url-hint">{t('settings.portal.relay.hint')}</span>
+          </div>
+          <div class="field">
+            <label for="portal-name">{t('settings.portal.name.label')}</label>
+            <input id="portal-name" class="input" type="text" placeholder={t('settings.portal.name.placeholder')}
+              bind:value={draft.portalName} autocomplete="off" spellcheck="false" aria-describedby="portal-name-hint" />
+            <span class="hint" id="portal-name-hint">{t('settings.portal.name.hint')}</span>
+          </div>
+          <div class="field">
+            <label for="portal-origins">{t('settings.portal.origins.label')}</label>
+            <input id="portal-origins" class="input" type="text" placeholder={t('settings.portal.origins.placeholder')}
+              bind:value={originsText} autocomplete="off" spellcheck="false" aria-describedby="portal-origins-hint" />
+            <span class="hint" id="portal-origins-hint">{t('settings.portal.origins.hint')}</span>
+          </div>
+          {#if portalStatus && portalStatus.running && portalStatus.url}
+            <div class="field">
+              <label for="portal-url">{t('settings.portal.url.label')}</label>
+              <div class="unit">
+                <input id="portal-url" class="input" type="text" readonly value={portalStatus.url} />
+                <button type="button" class="btn copy" id="portal-copy" onclick={() => { if (portalStatus) navigator.clipboard.writeText(portalStatus.url); }}><Icon name="copy" size={14} /></button>
+              </div>
+              <span class="hint" id="portal-hint">{t('settings.portal.url.hint')}</span>
+              {#if data?.portalQrSvg}
+                <div class="qr portal-qr">{@html data.portalQrSvg}</div>
+                <span class="hint">{t('settings.portal.qr.hint')}</span>
+              {/if}
+            </div>
+          {:else if portalStatus && portalStatus.error}
+            <div class="field field-error">
+              <span class="hint" id="portal-hint" role="alert">{t('settings.portal.error')}: {portalStatus.error}</span>
+            </div>
+          {:else if draft.portalEnabled}
+            <div class="field">
+              <span class="hint" id="portal-hint">{t('settings.portal.starting')}</span>
+            </div>
+          {:else}
+            <span class="hint" id="portal-hint">{t('settings.portal.disabled.hint')}</span>
+          {/if}
+        </div>
+      </section>
+
+      <!-- The outward variant, and optional: the hint below says so before any field is read. -->
+      <section class="card tile section" aria-labelledby="ssh">
+        <div class="section-copy">
+          <h2 id="ssh">{t('settings.ssh.title')}</h2>
+          <p class="muted">{t('settings.ssh.hint')}</p>
+          {#if sshStatus}
+            <p class="tailcat-status {sshClass(sshStatus)}" aria-live="polite">
+              <span class="dot" aria-hidden="true"></span>
+              <span class="tailcat-status-text">{sshText(sshStatus)}</span>
+            </p>
+          {/if}
+          <p class="muted tailcat-status-hint">{t('settings.ssh.status.hint')}</p>
+          <p class="muted tailcat-status-hint">{t('settings.ssh.optional.hint')}</p>
+          <p class="muted tailcat-status-hint">{t('settings.ssh.publicurl.hint')}</p>
+        </div>
+        <div class="fields">
+          <label class="check-field">
+            <input id="ssh-enabled" type="checkbox" bind:checked={draft.sshEnabled} aria-describedby="ssh-hint" />
+            <span>{t('settings.ssh.label')}</span>
+          </label>
+          <div class="field">
+            <label for="ssh-host">{t('settings.ssh.host.label')}</label>
+            <input id="ssh-host" class="input" type="text" placeholder={t('settings.ssh.host.placeholder')}
+              bind:value={draft.sshHost} autocomplete="off" spellcheck="false" aria-describedby="ssh-host-hint" />
+            <span class="hint" id="ssh-host-hint">{t('settings.ssh.host.hint')}</span>
+          </div>
+          <div class="field">
+            <label for="ssh-user">{t('settings.ssh.user.label')}</label>
+            <input id="ssh-user" class="input" type="text" placeholder={t('settings.ssh.user.placeholder')}
+              bind:value={draft.sshUser} autocomplete="off" spellcheck="false" aria-describedby="ssh-user-hint" />
+            <span class="hint" id="ssh-user-hint">{t('settings.ssh.user.hint')}</span>
+          </div>
+          <div class="field short">
+            <label for="ssh-port">{t('settings.ssh.port.label')}</label>
+            <div class="unit">
+              <!-- 0 means the ssh default (22), which is what the daemon stores, so 0 is allowed. -->
+              <input id="ssh-port" class="input" type="number" min="0" max="65535" inputmode="numeric" bind:value={draft.sshPort} aria-describedby="ssh-port-hint" />
+            </div>
+            <span class="hint" id="ssh-port-hint">{t('settings.ssh.port.hint')}</span>
+          </div>
+          <div class="field">
+            <label for="ssh-key">{t('settings.ssh.key.label')}</label>
+            <input id="ssh-key" class="input" type="text" placeholder={t('settings.ssh.key.placeholder')}
+              bind:value={draft.sshKeyPath} autocomplete="off" spellcheck="false" aria-describedby="ssh-key-hint" />
+            <span class="hint" id="ssh-key-hint">{t('settings.ssh.key.hint')}</span>
+          </div>
+          <div class="field">
+            <label for="ssh-remote-bind">{t('settings.ssh.bind.label')}</label>
+            <input id="ssh-remote-bind" class="input" type="text" placeholder={t('settings.ssh.bind.placeholder')}
+              bind:value={draft.sshRemoteBind} autocomplete="off" spellcheck="false" aria-describedby="ssh-bind-hint" />
+            <span class="hint" id="ssh-bind-hint">{t('settings.ssh.bind.hint')}</span>
+          </div>
+          <!-- No URL to copy and no QR: ssh discovers no address, so the QR keeps carrying the public
+               address the operator typed. The error field is gated by the light's own rule, not by
+               `error` alone: off beats a stale error, so a stopped tunnel shows grey and no red. -->
+          {#if sshStatus && sshLight(sshStatus) === 'error'}
+            <div class="field field-error">
+              <span class="hint" id="ssh-hint" role="alert">{t('settings.ssh.error')}: {sshStatus.error}</span>
+            </div>
+          {:else if draft.sshEnabled}
+            <div class="field">
+              <span class="hint" id="ssh-hint">{t('settings.ssh.starting')}</span>
+            </div>
+          {:else}
+            <span class="hint" id="ssh-hint">{t('settings.ssh.disabled.hint')}</span>
           {/if}
         </div>
       </section>
@@ -819,11 +1038,13 @@
     }
   }
 
-  .tailcat-qr {
+  .tailcat-qr,
+  .portal-qr {
     width: 180px;
     margin: calc(10px * var(--dens)) 0 calc(6px * var(--dens));
   }
-  .tailcat-qr :global(svg) {
+  .tailcat-qr :global(svg),
+  .portal-qr :global(svg) {
     width: 100%;
     height: auto;
     display: block;
