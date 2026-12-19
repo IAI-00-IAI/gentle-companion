@@ -6,6 +6,7 @@
   import { companion } from '#lib/companion.svelte.ts';
   import DevicePermissions from '#lib/DevicePermissions.svelte';
   import { theme, CATALOGUE_THEMES, DENSITIES, type ThemePreference, type CatalogueTheme } from '#lib/theme.svelte.ts';
+  import { CUSTOM_PALETTE_FIELDS, type PaletteMode } from '#lib/custom-palette.ts';
   import { langStore, setLang, LOCALES, localeName, t } from '#lib/i18n.svelte.ts';
   import { errorMessage, toasts } from '#lib/toast.svelte.ts';
   import type { PortalStatus, Settings, SettingsResponse, SshStatus, TailcatStatus } from '#lib/types.ts';
@@ -122,6 +123,53 @@
       label: t(`settings.catalogue.${value}.label`),
       hint: t(`settings.catalogue.${value}.hint`)
     }))
+  );
+
+  // The custom palette's editable tokens. The token list comes from lib/custom-palette.ts,
+  // which is also what the store applies and app.html paints, so adding a token there
+  // cannot leave a colour nobody can edit. The labels are written out as literal keys (not
+  // built from the token) so test/i18n-keys.test.ts still sees them: a label that resolves
+  // to its own name is the bug that test exists for.
+  const paletteLabels = $derived<Record<string, string>>({
+    '--bg': t('settings.palette.bg.label'),
+    '--surface': t('settings.palette.surface.label'),
+    '--border': t('settings.palette.border.label'),
+    '--text': t('settings.palette.text.label'),
+    '--text-2': t('settings.palette.text-2.label'),
+    '--text-3': t('settings.palette.text-3.label'),
+    '--accent': t('settings.palette.accent.label'),
+    '--accent-ink': t('settings.palette.accent-ink.label'),
+    '--danger': t('settings.palette.danger.label'),
+    '--ok': t('settings.palette.ok.label')
+  });
+
+  const paletteFields = $derived(
+    CUSTOM_PALETTE_FIELDS.map((field) => ({
+      token: field.token,
+      // `--text-2` -> `palette-text-2`: an input id someone can point a label at.
+      id: `palette-${field.token.slice(2)}`,
+      label: paletteLabels[field.token],
+      // What the input shows: the colour the palette holds -- the seed captured from the palette
+      // in force when it was first selected, then whatever the person picks -- and the Companion
+      // dark value when it holds none, which is what clearing the palette falls back to.
+      value: theme.customPalette[field.token] ?? field.base
+    }))
+  );
+
+  // Ricardo: "Falta la opción de poder nombrar y añadir la paleta que se personaliza". The
+  // store owns the library; the page reads the active one to show its name, and the list to
+  // let another be applied or deleted.
+  const activePalette = $derived(theme.palettes.find((palette) => palette.id === theme.activePaletteId));
+
+  // The theme a palette is for, in both the badge and the mode control. Literal keys, not a key
+  // built from the mode, so test/i18n-keys.test.ts still sees them: a label that resolves to its
+  // own name is the bug that test exists for.
+  const paletteModes: readonly PaletteMode[] = ['dark', 'light'];
+  const paletteModeLabel = (mode: PaletteMode): string =>
+    mode === 'dark' ? t('settings.palette.mode.dark') : t('settings.palette.mode.light');
+  /** True when the active palette is for the other theme, so nothing it holds is painted. */
+  const paletteModeMismatch = $derived(
+    activePalette !== undefined && (activePalette.mode === 'dark') !== (theme.resolved === 'dark')
   );
 
   // Compact vs comfortable spacing. Ricardo: "se desaprovecha mucho el espacio,
@@ -299,9 +347,14 @@
           class="theme-option"
           role="radio"
           aria-checked={theme.catalogue === option.value}
-          disabled={theme.resolved !== 'dark'}
+          disabled={option.value === 'custom' ? undefined : theme.resolved !== 'dark'}
           onclick={() => theme.setCatalogue(option.value)}>
-          <span class="swatch catalogue-{option.value}" aria-hidden="true"><Icon name="sparkle" /></span>
+          <span
+            class="swatch catalogue-{option.value}"
+            aria-hidden="true"
+            style:--swatch-bg={theme.customPalette['--bg']}
+            style:--swatch-border={theme.customPalette['--border']}
+            style:--swatch-accent={theme.customPalette['--accent']}><Icon name="sparkle" /></span>
           <strong>{option.label}</strong>
           <span class="subtle">{option.hint}</span>
         </button>
@@ -309,6 +362,101 @@
     </div>
     {#if theme.resolved !== 'dark'}
       <p class="muted catalogue-note">{t('settings.catalogue.darkonly')}</p>
+    {/if}
+    {#if theme.catalogue === 'custom'}
+      <div class="palette-editor">
+        <p class="muted palette-hint">{t('settings.palette.hint')}</p>
+        <!-- The name of the palette in force. Renaming keeps the id, so the document keeps
+             painting this palette and the selection survives the edit. -->
+        <div class="palette-name">
+          <label for="palette-name">{t('settings.palette.name.label')}</label>
+          <input
+            id="palette-name"
+            class="input"
+            type="text"
+            value={activePalette?.name ?? ''}
+            onchange={(event) => theme.renameCustomPalette(theme.activePaletteId, event.currentTarget.value)} />
+        </div>
+        <!-- The theme the active palette is for. A palette only paints in its own theme, so
+             this has to be changeable: a palette created in the dark theme can be moved to the
+             light one instead of being retyped. -->
+        <div class="palette-mode" role="group" aria-label={t('settings.palette.mode.label')}>
+          <span class="palette-mode-label">{t('settings.palette.mode.label')}</span>
+          {#each paletteModes as mode (mode)}
+            <button
+              type="button"
+              class="btn btn-sm"
+              aria-pressed={activePalette?.mode === mode}
+              onclick={() => theme.setCustomPaletteMode(theme.activePaletteId, mode)}>
+              {paletteModeLabel(mode)}
+            </button>
+          {/each}
+        </div>
+        {#if paletteModeMismatch && activePalette}
+          <!-- Why the colours below are not on screen: the palette is for the other theme. -->
+          <p class="muted palette-mode-note">
+            {t('settings.palette.mode.mismatch', { mode: paletteModeLabel(activePalette.mode) })}
+          </p>
+        {/if}
+        <!-- The saved palettes. A button per row applies it and says which theme it is for; the
+             row's own delete button removes it, and is disabled while it is the only one left. -->
+        <div class="palette-list" role="group" aria-label={t('settings.palette.list.aria')}>
+          {#each theme.palettes as palette (palette.id)}
+            <div class="palette-row">
+              <button
+                type="button"
+                class="btn btn-sm palette-apply"
+                aria-pressed={palette.id === theme.activePaletteId}
+                onclick={() => theme.selectCustomPalette(palette.id)}>
+                {palette.name}
+                <span class="palette-mode-badge">{paletteModeLabel(palette.mode)}</span>
+              </button>
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm palette-delete"
+                disabled={theme.palettes.length === 1}
+                aria-label={t('settings.palette.delete.aria', { name: palette.name })}
+                title={theme.palettes.length === 1
+                  ? t('settings.palette.delete.last')
+                  : t('settings.palette.delete.aria', { name: palette.name })}
+                onclick={() => theme.deleteCustomPalette(palette.id)}>
+                <Icon name="trash" size={14} />
+              </button>
+            </div>
+          {/each}
+          <button type="button" class="btn btn-sm palette-add" onclick={() => theme.addCustomPalette()}>
+            <Icon name="plus" size={14} />
+            {t('settings.palette.add')}
+          </button>
+        </div>
+        <div class="palette-colors" role="group" aria-label={t('settings.palette.group.aria')}>
+          {#each paletteFields as field (field.token)}
+            <!-- A div rather than a label wrapping the input: the reset button inside a label
+                 would also open the colour picker when it is pressed. -->
+            <div class="palette-color">
+              <label for={field.id}>{field.label}</label>
+              <input
+                id={field.id}
+                type="color"
+                value={field.value}
+                oninput={(event) => theme.setCustomToken(field.token, event.currentTarget.value)} />
+              <!-- One token only: this is the undo for a colour that was changed by mistake,
+                   without throwing away the rest of the palette. -->
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm palette-token-reset"
+                aria-label={t('settings.palette.token.reset', { token: field.label })}
+                title={t('settings.palette.token.reset', { token: field.label })}
+                onclick={() => theme.resetCustomToken(field.token)}>
+                <Icon name="refresh" size={14} />
+              </button>
+            </div>
+          {/each}
+        </div>
+        <button type="button" class="btn palette-reset" onclick={() => theme.resetCustomPalette()}>
+          {t('settings.palette.reset')}
+        </button>
+      </div>
     {/if}
   </section>
 
@@ -914,10 +1062,10 @@
     color: #F095C8;
   }
 
-  /* The catalogue has four options, not three: copying .themes verbatim would
-   * put four cards in a three-column grid. */
+  /* The catalogue has five options, not three: copying .themes verbatim would
+   * put five cards in a three-column grid. */
   .themes.catalogue {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(5, minmax(0, 1fr));
   }
 
   /* Two options, not three: same grid, one column fewer. */
@@ -950,6 +1098,138 @@
   .swatch.catalogue-sexy {
     background: #060407;
     color: #F43888;
+  }
+
+  /* The custom swatch is the person's own palette, so it reads the live values the page
+   * passes in; the fallbacks are the Companion dark ones, which is what a fresh custom
+   * palette starts as. */
+  .swatch.catalogue-custom {
+    background: var(--swatch-bg, #1a1218);
+    border-color: var(--swatch-border, #342230);
+    color: var(--swatch-accent, #F095C8);
+  }
+
+  .palette-editor {
+    margin-top: calc(14px * var(--dens));
+    padding-top: calc(14px * var(--dens));
+    border-top: 1px solid var(--border-soft);
+    display: grid;
+    gap: calc(12px * var(--dens));
+  }
+
+  .palette-hint {
+    margin: 0;
+    font-size: 0.82rem;
+  }
+
+  .palette-name {
+    display: grid;
+    gap: calc(6px * var(--dens));
+    font-size: 0.85rem;
+    color: var(--text-2);
+  }
+
+  /* The saved palettes wrap: one row per palette, with the add action last. */
+  .palette-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: calc(8px * var(--dens));
+  }
+
+  /* Which theme the active palette is for, and the control that changes it. */
+  .palette-mode {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: calc(8px * var(--dens));
+  }
+
+  .palette-mode-label {
+    font-size: 0.85rem;
+    color: var(--text-2);
+  }
+
+  .palette-mode [aria-pressed='true'] {
+    border-color: var(--accent);
+    color: var(--accent-text);
+  }
+
+  .palette-mode-note {
+    margin: 0;
+    font-size: 0.82rem;
+  }
+
+  /* The mode inside a row: readable, small, and not a second thing to press. */
+  .palette-mode-badge {
+    margin-left: calc(6px * var(--dens));
+    font-size: 0.72rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-2);
+  }
+
+  .palette-row {
+    display: inline-flex;
+    align-items: center;
+    gap: calc(2px * var(--dens));
+  }
+
+  /* The active palette reads as chosen without becoming a different kind of control. */
+  .palette-apply[aria-pressed='true'] {
+    border-color: var(--accent);
+    color: var(--accent-text);
+  }
+
+  .palette-delete {
+    flex: none;
+    min-height: calc(30px * var(--dens));
+    color: var(--text-2);
+  }
+
+  .palette-colors {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+    gap: calc(10px * var(--dens));
+  }
+
+  .palette-color {
+    display: flex;
+    align-items: center;
+    gap: calc(10px * var(--dens));
+    padding: calc(8px * var(--dens)) calc(10px * var(--dens));
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    font-size: 0.85rem;
+    color: var(--text-2);
+  }
+
+  .palette-color label {
+    flex: 1;
+    min-width: 0;
+    cursor: pointer;
+  }
+
+  .palette-color input[type='color'] {
+    width: calc(34px * var(--dens));
+    height: calc(26px * var(--dens));
+    padding: 0;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: none;
+    cursor: pointer;
+  }
+
+  /* Small enough to sit beside a swatch without becoming the thing you press by accident. */
+  .palette-token-reset {
+    flex: none;
+    min-height: calc(26px * var(--dens));
+    padding: calc(2px * var(--dens)) calc(6px * var(--dens));
+    color: var(--text-2);
+  }
+
+  .palette-reset {
+    justify-self: start;
   }
 
   .catalogue-note {
@@ -1012,6 +1292,10 @@
 
     .themes {
       gap: calc(8px * var(--dens));
+    }
+
+    .themes.catalogue {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
     }
 
     .short {

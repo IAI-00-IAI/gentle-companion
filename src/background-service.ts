@@ -26,13 +26,24 @@ export async function startBackgroundService(binary: string): Promise<void> {
   await writeFile(config + '.tmp', JSON.stringify({ binary, env }), { mode: 0o600 });
   await rename(config + '.tmp', config);
   await writeFile(script, `import { spawn } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { closeSync, openSync, readFileSync, renameSync, statSync } from 'node:fs';
 let child; let stopping = false;
+// The daemon's output goes to <companion home>/daemon.log instead of /dev/null: the
+// supervisor used to discard it, so a listener that failed to start left no trace anywhere.
+function openLog() {
+  try {
+    const logPath = new URL('../daemon.log', import.meta.url);
+    try { if (statSync(logPath).size > 2 * 1024 * 1024) renameSync(logPath, new URL('../daemon.log.1', import.meta.url)); } catch {}
+    return openSync(logPath, 'a');
+  } catch { return 'ignore'; }
+}
 function run() {
   if (stopping) return;
   try {
     const { binary, env } = JSON.parse(readFileSync(new URL('./daemon.json', import.meta.url), 'utf8'));
-    child = spawn(binary, [], { env: { ...process.env, ...env }, stdio: 'ignore', windowsHide: true });
+    const log = openLog();
+    child = spawn(binary, [], { env: { ...process.env, ...env }, stdio: ['ignore', log, log], windowsHide: true });
+    if (typeof log === 'number') { try { closeSync(log); } catch {} }
     let scheduled = false;
     const retry = () => { if (!scheduled && !stopping) { scheduled = true; setTimeout(run, 3000); } };
     child.once('error', retry); child.once('exit', retry);

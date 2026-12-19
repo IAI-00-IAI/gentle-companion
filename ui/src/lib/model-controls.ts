@@ -44,15 +44,70 @@ export function modelIdentifier(model: { provider?: string | null; id: string })
   return model.provider ? model.provider + '/' + model.id : model.id;
 }
 
+/** One provider's models: the unit the picker draws and collapses. */
+export type ModelGroup = { provider: string; models: AvailableModel[] };
+
+/** The model a session reports, as far as the list can name it (`mainModelProvider` may be absent). */
+export type CurrentModel = { provider?: string | null; id?: string | null };
+
 /** Models grouped for a labelled picker, in the order the registry listed their providers. */
-export function groupModelsByProvider(models: AvailableModel[]): { provider: string; models: AvailableModel[] }[] {
-  const groups: { provider: string; models: AvailableModel[] }[] = [];
+export function groupModelsByProvider(models: AvailableModel[]): ModelGroup[] {
+  const groups: ModelGroup[] = [];
   for (const model of models) {
     const existing = groups.find((group) => group.provider === model.provider);
     if (existing) existing.models.push(model);
     else groups.push({ provider: model.provider, models: [model] });
   }
   return groups;
+}
+
+/**
+ * Lowercase without diacritics: «mas» must find «Más» and «OLlama» must find «ollama».
+ *
+ * NFD splits an accented letter into base + combining mark, and the mark is what gets dropped;
+ * folding by locale instead would leave «á» unmatched against «a».
+ */
+function fold(value: string): string {
+  return value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+}
+
+/**
+ * The groups that still offer a model matching `query`, each holding only its matching models.
+ *
+ * A model matches by name, by id, or by its provider's name — typing «anthropic» is a request for
+ * that provider's models, not for the one model that happens to be called that. An empty query
+ * returns every group unchanged, and no match returns nothing, so the picker can say so instead of
+ * drawing an empty list.
+ */
+export function filterModelGroups(groups: ModelGroup[], query: string): ModelGroup[] {
+  const needle = fold(query.trim());
+  if (!needle) return groups;
+  const matches: ModelGroup[] = [];
+  for (const group of groups) {
+    const providerMatches = fold(group.provider).includes(needle);
+    const models = providerMatches
+      ? group.models
+      : group.models.filter((model) => fold(model.name).includes(needle) || fold(model.id).includes(needle));
+    if (models.length) matches.push({ provider: group.provider, models });
+  }
+  return matches;
+}
+
+/**
+ * The providers the picker expands on open: the one holding the model in use, and no other.
+ *
+ * The list is 500 models long (`src/bridge.ts`), so expanding all of it buries the current one. A
+ * session with no model reports opens nothing — the picker stays collapsed rather than guessing
+ * which provider is in use. When the host does not name the provider, an id found in exactly one
+ * group still names it; an id in several groups names none of them.
+ */
+export function defaultOpenProviders(groups: ModelGroup[], current: CurrentModel): string[] {
+  const provider = current.provider;
+  if (provider && groups.some((group) => group.provider === provider)) return [provider];
+  const id = current.id;
+  if (!id) return [];
+  const holders = groups.filter((group) => group.models.some((model) => model.id === id));
+  return holders.length === 1 ? [holders[0].provider] : [];
 }
 
 export function modelSelectCommand(model: { provider?: string | null; id: string }) {

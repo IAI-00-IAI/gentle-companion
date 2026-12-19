@@ -14,11 +14,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { CUSTOM_PALETTE_FIELDS, CUSTOM_PALETTE_KEY } from '../ui/src/lib/custom-palette.ts';
+import { setLang, t } from '../ui/src/lib/i18n.svelte.ts';
 
 const store = readFileSync(new URL('../ui/src/lib/theme.svelte.ts', import.meta.url), 'utf8');
 const page = readFileSync(new URL('../ui/src/routes/settings/+page.svelte', import.meta.url), 'utf8');
 const appCss = readFileSync(new URL('../ui/src/app.css', import.meta.url), 'utf8');
 const catalogue = readFileSync(new URL('../ui/src/catalogue.css', import.meta.url), 'utf8');
+const appHtml = readFileSync(new URL('../ui/src/app.html', import.meta.url), 'utf8');
 
 test('the catalogue blocks are loaded once, from app.css', () => {
 	// SHELLY moved the import out of the component so there is a single path and
@@ -62,7 +65,197 @@ test('the selector reuses the store rather than redefining it', () => {
 	assert.match(page, /theme\.setCatalogue\(option\.value\)/, 'selection must go through the store');
 });
 
-test('the catalogue control is disabled outside the dark theme, and says why', () => {
-	assert.match(page, /disabled=\{theme\.resolved !== 'dark'\}/, 'the control must be disabled in light, not silently ineffective');
-	assert.match(page, /settings\.catalogue\.darkonly/, 'and it must explain the reason');
+test('the built-in catalogue palettes are disabled outside the dark theme, and say why', () => {
+	assert.match(
+		page,
+		/disabled=\{option\.value === 'custom' \? undefined : theme\.resolved !== 'dark'\}/,
+		'the built-ins are dark-only, but the custom palette carries its own mode, so it must stay selectable in light',
+	);
+	assert.match(page, /settings\.catalogue\.darkonly/, 'and the built-ins must explain the reason');
+});
+
+// Ricardo: "Personalizada". A custom palette is data, not a catalogue block: the store
+// holds it, the page edits it and app.html paints it before the first frame. These pin
+// the three places, because a missed one is a palette that flashes, forgets or never
+// reaches the document.
+test('the selector offers a custom palette alongside the catalogue ones', () => {
+	assert.match(store, /export type CatalogueTheme = [^;]*'custom'/, 'the type must admit the custom selection');
+	assert.match(store, /CATALOGUE_THEMES: readonly CatalogueTheme\[\] = \[[^\]]*'custom'/, 'and the exported list, which the page maps over');
+});
+
+test('the custom palette is painted only in its own theme and removed when another palette is chosen', () => {
+	// One call writes the variables and, given no palette, removes exactly those it wrote: switching
+	// away cannot leave an override over a built-in palette. And a palette only applies in the
+	// theme it declares, so a dark palette selected while light is on paints nothing at all.
+	assert.match(
+		store,
+		/this\.catalogue === 'custom' && paletteAppliesIn\(palette, dark\) \? palette\.tokens : \{\}/,
+		'the inline variables must be gated on the custom selection and on the palette mode',
+	);
+	assert.match(store, /applyCustomPalette\(\s*document\.documentElement,/, 'the module paints the document');
+});
+
+test('the named library is stored, and the pre-library key is migrated away', () => {
+	// One writer, like density: every mutation lands in persistCustomPalettes, which writes both
+	// new keys. The single-palette key is removed there because it has been migrated by then --
+	// two sources of truth for the same colours is how they drift.
+	assert.match(store, /localStorage\.setItem\(CUSTOM_PALETTES_KEY, stored\.palettes\)/, 'the library is stored');
+	assert.match(store, /localStorage\.setItem\(CUSTOM_PALETTE_ACTIVE_KEY, stored\.active\)/, 'and which palette is in force');
+	assert.match(store, /localStorage\.removeItem\(CUSTOM_PALETTE_KEY\)/, 'the pre-library key must not outlive the migration');
+	assert.match(store, /resolvePaletteLibrary\(/, 'a stored library must be validated before it is applied');
+	assert.match(store, /legacy: localStorage\.getItem\(CUSTOM_PALETTE_KEY\)/, 'and the old single palette must be offered to the migration, or it is lost');
+});
+
+test('the page edits every custom token the store can apply', () => {
+	for (const field of CUSTOM_PALETTE_FIELDS) {
+		assert.match(
+			page,
+			new RegExp(`'${field.token}': t\\(`),
+			`${field.token} needs a label wired to its own i18n key, or it is a field nobody can name`,
+		);
+	}
+	assert.match(page, /<input[^>]*type="color"/, 'the colours are edited with colour inputs');
+	assert.match(page, /theme\.setCustomToken\(/, 'editing must go through the store, the single writer');
+	assert.match(page, /theme\.resetCustomPalette\(\)/, 'and there must be a restore action');
+});
+
+test('the saved palette is applied before the first paint, so it cannot flash', () => {
+	assert.ok(appHtml.includes(CUSTOM_PALETTE_KEY), 'the pre-paint script reads the same storage key');
+	assert.match(appHtml, /document\.documentElement\.style\.setProperty\(/, 'it must set the inline variables, not wait for the store');
+	assert.match(appHtml, /catalogue'\) === 'custom'/, 'and only when the selection is custom');
+});
+
+// Ricardo, on the custom palette we shipped: "le falta poder personalizar los botones" and
+// "un botoncito para hacer reset solo del token seleccionado". The derived tokens and the two
+// button colours belong to lib/custom-palette.ts; what these pin is the wiring, which is the
+// part that can silently go missing.
+test('one token can be reset without throwing away the rest of the palette', () => {
+	const start = store.indexOf('resetCustomToken(');
+	const method = store.slice(start, store.indexOf('resetCustomPalette()', start));
+	// The rule lives in lib/custom-palette.ts, which ui/tests/custom-palette.test.ts exercises
+	// directly; what this pins is that the store does not grow a second copy of it.
+	assert.match(method, /resetPaletteToken\(this\.customPaletteLibrary, token\)/, 'it must reset exactly the token it is given');
+	assert.match(method, /commitCustomPalettes\(/, 'and persist + repaint through the single writer');
+	assert.doesNotMatch(method, /delete /, 'the token rules belong to the module, not to the store');
+});
+
+test('every colour input has its own reset button, wired to that token only', () => {
+	const editor = page.slice(page.indexOf('{#each paletteFields as field'), page.indexOf('theme.resetCustomPalette()'));
+	assert.match(editor, /theme\.setCustomToken\(field\.token/, 'the inputs still go through the store');
+	assert.match(
+		editor,
+		/onclick=\{\(\) => theme\.resetCustomToken\(field\.token\)\}/,
+		'the per-token reset must pass the token it belongs to, or it resets the wrong colour',
+	);
+	assert.match(editor, /aria-label=\{t\('settings\.palette\.token\.reset', \{ token: field\.label \}\)\}/, 'an icon button needs a name a screen reader can read');
+});
+
+test('the per-token reset is labelled in both languages', () => {
+	setLang('en');
+	assert.equal(t('settings.palette.token.reset', { token: 'Accent' }), 'Reset Accent');
+	setLang('es');
+	assert.equal(t('settings.palette.token.reset', { token: 'Acento' }), 'Restablecer Acento');
+	// The two button colours got their own labels, and the hint counts them.
+	assert.notEqual(t('settings.palette.danger.label'), 'settings.palette.danger.label');
+	assert.notEqual(t('settings.palette.ok.label'), 'settings.palette.ok.label');
+	setLang('en');
+	assert.notEqual(t('settings.palette.danger.label'), 'settings.palette.danger.label');
+	assert.notEqual(t('settings.palette.ok.label'), 'settings.palette.ok.label');
+});
+
+// Ricardo: "Falta la opción de poder nombrar y añadir la paleta que se personaliza", and each
+// palette is for a theme ("Mi paleta oscura" / "Mi paleta clara"). The shape and the rules live in
+// lib/custom-palette.ts (ui/tests/custom-palette.test.ts exercises them); these pin the wiring in
+// the page, which is the part that can silently go missing.
+test('the page names, lists, adds and deletes the saved palettes', () => {
+	assert.match(page, /id="palette-name"/, 'the active palette has a name field');
+	assert.match(page, /theme\.renameCustomPalette\(theme\.activePaletteId/, 'and renaming goes through the store');
+	assert.match(page, /{#each theme\.palettes as palette \(palette\.id\)}/, 'every saved palette is listed');
+	assert.match(page, /theme\.selectCustomPalette\(palette\.id\)/, 'a row applies its palette');
+	assert.match(page, /theme\.addCustomPalette\(\)/, 'there is an add action');
+	assert.match(page, /theme\.deleteCustomPalette\(palette\.id\)/, 'and a delete action per row');
+	assert.match(
+		page,
+		/disabled=\{theme\.palettes\.length === 1\}/,
+		'the last palette cannot be deleted: Settings would have nothing to paint',
+	);
+	assert.match(page, /settings\.palette\.delete\.last/, 'and the disabled delete says why');
+});
+
+test('each palette says which theme it is for, and the active one can be moved', () => {
+	// Without the mode on screen, a palette that paints nothing looks broken: the badge and the
+	// mismatch note are what say "this one is for the other theme".
+	assert.match(page, /theme\.setCustomPaletteMode\(theme\.activePaletteId, mode\)/, 'the mode is changeable');
+	assert.match(page, /paletteModeLabel\(palette\.mode\)/, 'every row shows its mode');
+	assert.match(page, /settings\.palette\.mode\.mismatch/, 'and the page explains a palette that does not apply');
+	assert.match(store, /setCustomPaletteMode\(id: string, mode: PaletteMode\)/, 'the store owns it');
+	assert.match(store, /addPalette\(this\.customPaletteLibrary, chosen, this\.darkNow \? 'dark' : 'light'\)/, 'a new palette takes the theme on screen');
+});
+
+test('the pre-paint script respects the palette mode too', () => {
+	// The store and the first frame must agree, or the palette flashes on every reload.
+	assert.match(appHtml, /chosen\.mode === mode/, 'the script paints only a palette that is for this theme');
+	assert.match(appHtml, /var mode = dark \? 'dark' : 'light'/, 'and it resolves the mode from the same preference it paints');
+});
+
+test('the named-palette controls are labelled in both languages', () => {
+	for (const lang of ['en', 'es'] as const) {
+		setLang(lang);
+		for (const key of [
+			'settings.palette.default.name',
+			'settings.palette.name.label',
+			'settings.palette.list.aria',
+			'settings.palette.add',
+			'settings.palette.delete.last',
+			'settings.palette.mode.label',
+			'settings.palette.mode.dark',
+			'settings.palette.mode.light',
+			'settings.palette.mode.mismatch',
+		]) {
+			assert.notEqual(t(key), key, `${lang}: ${key} must be in the catalogue`);
+		}
+		assert.match(t('settings.palette.delete.aria', { name: 'Night' }), /Night/, `${lang}: the delete button names its palette`);
+		assert.match(
+			t('settings.palette.mode.mismatch', { mode: t('settings.palette.mode.dark') }),
+			new RegExp(t('settings.palette.mode.dark')),
+			`${lang}: the mismatch note names the theme`,
+		);
+	}
+	// The mode words are the ones Ricardo asked for, not a catalogue key.
+	setLang('es');
+	assert.equal(t('settings.palette.mode.dark'), 'Oscura');
+	assert.equal(t('settings.palette.mode.light'), 'Clara');
+	assert.equal(t('settings.palette.default.name'), 'Personalizada');
+	setLang('en');
+	assert.equal(t('settings.palette.mode.dark'), 'Dark');
+	assert.equal(t('settings.palette.mode.light'), 'Light');
+	assert.equal(t('settings.palette.default.name'), 'Custom');
+});
+
+// Ricardo: "cuando seleccionamos personalizada los valores por defecto que se muestran fueran los
+// de la paleta que está en uso". Choosing "Personalizada" is the selector: the store reads the
+// ten computed colours while the built-in palette is still on the element, stores them in the
+// empty active palette, and remembers them as the palette's starting point. The rules live in
+// lib/custom-palette.ts (ui/tests/custom-palette.test.ts exercises them directly); what these pin
+// is the wiring, which is the part that can silently go missing.
+test('choosing the custom palette seeds it from the palette in force, before it is applied', () => {
+	const method = store.slice(store.indexOf('setCatalogue('), store.indexOf('setDensity('));
+	assert.match(method, /seedActivePalette\(\)/, 'the colours on screen are offered as the starting point');
+	assert.ok(
+		method.indexOf('seedActivePalette()') < method.indexOf('this.catalogue = catalogue'),
+		'read before the choice is written, while the built-in palette is still on the element',
+	);
+	assert.match(method, /commitCustomPalettes\(seeded\)/, 'the seed is persisted and repainted by the single writer');
+	assert.match(
+		store,
+		/getComputedStyle\(document\.documentElement\)/,
+		'the palette in force is read from the document, not from the custom palette',
+	);
+	assert.match(store, /paletteInForce\(\s*\(token\) => styles\.getPropertyValue\(token\)\.trim\(\),/, 'one computed value per token');
+	assert.match(store, /seedPalette\(this\.customPaletteLibrary, coloursInForce\(\)\)/, 'the module owns what is stored');
+	// Ricardo, 19 dic: the store used to bail out when the palette already had tokens, so the
+	// first seed (Gentle) stuck forever. The pristine/edited decision lives in seedPalette now.
+	assert.doesNotMatch(store, /if \(!palette \|\| Object\.keys\(palette\.tokens\)\.length > 0\) return undefined;/, 'the store must not decide on its own that a non-empty palette is final');
+	assert.match(store, /paletteAppliesIn\(palette, this\.darkNow\)/, 'a palette for the other theme is not seeded with colours it never paints');
+	assert.match(store, /resetPalette\(this\.customPaletteLibrary\)/, 'and restore defaults goes back to it, through the module');
 });

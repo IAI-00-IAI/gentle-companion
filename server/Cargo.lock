@@ -925,7 +925,7 @@ dependencies = [
 
 [[package]]
 name = "pi-companion-server"
-version = "0.9.16"
+version = "0.9.17"
 dependencies = [
  "axum",
  "axum-server",

@@ -26,9 +26,9 @@
   import { attachmentPrompt, canPreviewAttachment, validateAttachment } from '#lib/attachments.ts';
   import { filterChangedFiles, splitChangedFiles, diffLineClass as lineClass } from '#lib/diff.ts';
   import {
-    PERMISSION_LABELS, PERMISSION_MODES, THINKING_LEVELS, groupModelsByProvider, modelIdentifier,
-    modelSelectCommand, newRequestId, permissionDisplay, permissionModeCommand, receiptOutcome,
-    thinkingLevelCommand, type PermissionMode, type ThinkingLevel
+    PERMISSION_LABELS, PERMISSION_MODES, THINKING_LEVELS, defaultOpenProviders, filterModelGroups,
+    groupModelsByProvider, modelIdentifier, modelSelectCommand, newRequestId, permissionDisplay,
+    permissionModeCommand, receiptOutcome, thinkingLevelCommand, type PermissionMode, type ThinkingLevel
   } from '#lib/model-controls.ts';
 
   /** A tool entry's body is its arguments, then "\n→ " and the result once it finishes. */
@@ -202,6 +202,40 @@
   let pendingCommand = $state('');
   let commandError = $state('');
   let permissionMenu = $state<HTMLDetailsElement | null>(null);
+  let modelMenu = $state<HTMLDetailsElement | null>(null);
+  let modelSearch = $state<HTMLInputElement | null>(null);
+  /** What the model picker's search box holds. Cleared every time the picker opens. */
+  let modelQuery = $state('');
+  /** The providers whose group is expanded. The one in use starts open; the rest stay shut. */
+  let openProviders = $state<string[]>([]);
+  const defaultOpen = $derived(
+    defaultOpenProviders(modelGroups, { provider: session?.mainModelProvider, id: session?.mainModel })
+  );
+  const visibleGroups = $derived(filterModelGroups(modelGroups, modelQuery));
+  /** What the chip says: the choice while one is pending, the snapshot's name otherwise. */
+  const pickedModelName = $derived(
+    models.find((model) => modelIdentifier(model) === pickedModel)?.name ?? session?.mainModel ?? ''
+  );
+
+  /**
+   * Opening the picker resets it: no leftover query, and only the provider in use expanded — the
+   * list can hold 500 models, so every group open would bury the model the session is running.
+   */
+  function openModelMenu(open: boolean) {
+    if (!open) return;
+    modelQuery = '';
+    openProviders = [...defaultOpen];
+    void tick().then(() => modelSearch?.focus());
+  }
+
+  /** A group the user opened or closed by hand. While searching the groups follow the matches. */
+  function toggleProvider(provider: string, open: boolean) {
+    if (modelQuery.trim()) return;
+    openProviders = open
+      ? [...openProviders.filter((name) => name !== provider), provider]
+      : openProviders.filter((name) => name !== provider);
+  }
+
   const controlsBlocked = $derived(Boolean(pendingCommand) || readOnly || ended || companion.connection !== 'online');
   $effect(() => { pickedModel = sessionModelValue; });
   $effect(() => { pickedEffort = sessionEffortValue; });
@@ -226,6 +260,7 @@
     pickedModel = value;
     const model = models.find(candidate => modelIdentifier(candidate) === value);
     if (!model) return;
+    modelMenu?.removeAttribute('open');
     sendControlCommand(modelSelectCommand(model));
   }
 
@@ -383,6 +418,8 @@
     pendingCommand = '';
     commandError = '';
     permissionMenu?.removeAttribute('open');
+    modelMenu?.removeAttribute('open');
+    modelQuery = '';
     backgroundDialog?.close();
     taskDialog?.close();
     infoOpen = false;
@@ -601,6 +638,12 @@
 
   function menuKey(event: KeyboardEvent) {
     if (event.key !== 'Escape') return;
+    if (modelMenu?.open) {
+      event.preventDefault();
+      modelMenu.open = false;
+      modelMenu.querySelector<HTMLElement>('summary')?.focus();
+      return;
+    }
     if (permissionMenu?.open) {
       event.preventDefault();
       permissionMenu.open = false;
@@ -617,6 +660,7 @@
     const target = event.target as Node | null;
     if (menuEl?.open && !menuEl.contains(target)) menuEl.open = false;
     if (permissionMenu?.open && !permissionMenu.contains(target)) permissionMenu.open = false;
+    if (modelMenu?.open && !modelMenu.contains(target)) modelMenu.open = false;
   }
 
   // Reflow an existing draft on rotation or when returning from an accessory panel.
@@ -889,17 +933,44 @@ $effect(() => { $langStore; });
       <span class="chip"><span class="dot {session.status}" aria-hidden="true"></span><span>{t('session.detail.status')} {statusLabel(session.status)}</span></span>
       <span class="chip mono" title={session.cwd}><Icon name="folder" size={13} /><span>{prettyPath(session.cwd)}</span></span>
       {#if modelGroups.length}
-        <span class="chip" title={t('session.detail.model.aria')}>
-          <Icon name="sparkle" size={13} />
-          <select class="chip-select" aria-label={t('session.detail.model.aria')} bind:value={pickedModel} disabled={controlsBlocked} onchange={(event) => chooseModel(event.currentTarget.value)}>
-            {#if !sessionModelValue}<option value="">{t('session.detail.model.pick')}</option>{/if}
-            {#each modelGroups as group (group.provider)}
-              <optgroup label={group.provider}>
-                {#each group.models as model (modelIdentifier(model))}<option value={modelIdentifier(model)}>{model.name}</option>{/each}
-              </optgroup>
+        <details class="chip-menu model-menu" bind:this={modelMenu} ontoggle={(event) => openModelMenu(event.currentTarget.open)}>
+          <summary class="chip" title={t('session.detail.model.aria')} aria-label={pickedModelName ? t('session.detail.model.current', { model: pickedModelName }) : t('session.detail.model.pick')}>
+            <Icon name="sparkle" size={13} />
+            <span>{pickedModelName || t('session.detail.model.pick')}</span>
+          </summary>
+          <div class="chip-menu-body model-menu-body" role="group" aria-label={t('session.detail.model.list')}>
+            <input class="model-search" type="search" bind:this={modelSearch} bind:value={modelQuery} placeholder={t('session.detail.model.search')} aria-label={t('session.detail.model.search')} />
+            {#each visibleGroups as group (group.provider)}
+              <details
+                class="model-group"
+                open={modelQuery.trim() ? true : openProviders.includes(group.provider)}
+                ontoggle={(event) => toggleProvider(group.provider, event.currentTarget.open)}
+              >
+                <summary aria-label={t('session.detail.model.provider', { provider: group.provider, count: group.models.length })}>
+                  <span class="model-provider">{group.provider}</span>
+                  <span class="model-count">{group.models.length}</span>
+                </summary>
+                <div class="model-group-body" role="group" aria-label={group.provider}>
+                  {#each group.models as model (modelIdentifier(model))}
+                    <button
+                      type="button"
+                      aria-pressed={modelIdentifier(model) === pickedModel}
+                      aria-label={t('session.detail.model.select', { model: model.name, provider: group.provider })}
+                      disabled={controlsBlocked}
+                      onclick={() => chooseModel(modelIdentifier(model))}
+                    >
+                      <span>{model.name}</span>
+                      <span class="model-id">{model.id}</span>
+                      {#if modelIdentifier(model) === pickedModel}<Icon name="check" size={14} />{/if}
+                    </button>
+                  {/each}
+                </div>
+              </details>
+            {:else}
+              <p class="model-none" role="status">{t('session.detail.model.none')}</p>
             {/each}
-          </select>
-        </span>
+          </div>
+        </details>
       {:else if session.mainModel}
         <span class="chip"><Icon name="sparkle" size={13} /><span>{session.mainModel}</span></span>
       {/if}
@@ -1425,6 +1496,18 @@ $effect(() => { $langStore; });
   .chip-menu-body button:hover { background: var(--surface-2); }
   .chip-menu-body button[aria-pressed='true'] { border-color: var(--accent-line); background: var(--accent-soft); color: var(--accent-text); }
   .chip-menu-body button:disabled { color: var(--text-3); cursor: not-allowed; }
+  /* The model list is long, so its popover is taller and scrolls instead of running off-screen. */
+  .model-menu-body { width: min(340px, calc(100vw - 28px)); max-height: min(60vh, 460px); overflow-y: auto; }
+  .model-search { width: 100%; min-height: calc(34px * var(--dens)); padding: 0 calc(8px * var(--dens)); border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2); color: var(--text); font: inherit; font-size: 0.82rem; }
+  .model-search:focus-visible { border-color: var(--accent-line); }
+  .model-group > summary { display: flex; align-items: center; gap: calc(8px * var(--dens)); min-height: calc(34px * var(--dens)); padding: 0 calc(8px * var(--dens)); border-radius: 8px; color: var(--text-2); font-size: 0.78rem; list-style: none; cursor: pointer; }
+  .model-group > summary::-webkit-details-marker { display: none; }
+  .model-group > summary:hover { background: var(--surface-2); }
+  .model-group-body { display: grid; gap: calc(2px * var(--dens)); padding-left: calc(6px * var(--dens)); }
+  .model-provider { flex: 1; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .model-count { color: var(--text-3); font-variant-numeric: tabular-nums; }
+  .model-menu-body button .model-id { flex: none; color: var(--text-3); font-size: 0.72rem; }
+  .model-none { margin: calc(6px * var(--dens)); color: var(--text-3); font-size: 0.8rem; }
   .control-error { flex-basis: 100%; margin: calc(2px * var(--dens)); color: var(--danger); font-size: 0.78rem; overflow-wrap: anywhere; }
 
   .title span {

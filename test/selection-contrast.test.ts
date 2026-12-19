@@ -31,6 +31,24 @@ const ratio = (a: string, b: string): number => {
   return (high + 0.05) / (low + 0.05);
 };
 
+/**
+ * The colour a declaration paints, as a hex: a plain `#hex`, or a `color-mix` of two hexes
+ * flattened the way a browser composites it.
+ *
+ * The generated catalogue derives a surface with `color-mix` when a theme gives its panel and its
+ * page the same colour (tools/theme-catalogue.mjs, SURFACE_STEPS), and a declaration this file
+ * cannot resolve to a colour is a pair it would silently stop measuring.
+ */
+const resolveColour = (value: string): string => {
+  const mixed = /^color-mix\(in srgb,\s*(#[0-9a-fA-F]{6})\s+([\d.]+)%,\s*(#[0-9a-fA-F]{6})\)$/.exec(value);
+  if (!mixed) return value;
+  const [, from, weight, to] = mixed;
+  const share = Number(weight) / 100;
+  const channels = (hex: string): number[] => [0, 2, 4].map((i) => parseInt(hex.slice(1 + i, 3 + i), 16));
+  const [a, b] = [channels(from), channels(to)];
+  return `#${a.map((channel, i) => Math.round(channel * share + b[i] * (1 - share)).toString(16).padStart(2, '0')).join('')}`;
+};
+
 /** The last declaration of `token` inside `block`, which is the one that wins. */
 const tokenIn = (css: string, block: string, token: string): string => {
   const start = css.indexOf(block);
@@ -77,9 +95,9 @@ test('every catalogue keeps a selection that clears both thresholds on its own s
   assert.ok(blocks.length >= 3, `expected the catalogue blocks, found ${blocks.length}`);
   for (const [, name, body] of blocks) {
     const read = (token: string): string => {
-      const match = [...body.matchAll(new RegExp(`--${token}:\\s*(#[0-9a-fA-F]{3,8})`, 'g'))].pop();
+      const match = [...body.matchAll(new RegExp(`--${token}:\\s*([^;]+);`, 'g'))].pop();
       assert.ok(match, `${name} must declare --${token}`);
-      return match[1];
+      return resolveColour(match[1].trim());
     };
     const selection = read('selection');
     const surface = read('surface');

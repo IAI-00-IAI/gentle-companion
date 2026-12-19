@@ -28,6 +28,102 @@
           if (localStorage.getItem('pi-companion-density') === 'comfortable') density = 'comfortable';
         } catch (e) {}
         document.documentElement.dataset.density = density;
+        // A custom palette is inline properties rather than a stylesheet block, so it has to
+        // be painted here too: without this the saved colours flash the Companion defaults
+        // first. Same shape rules as lib/custom-palette.ts: a token that module declares, short
+        // or long hex, and only in the theme the palette is for -- a palette only paints in its
+        // own theme (PaletteMode), so a light palette is painted when the light theme is on.
+        //
+        // The derived table below repeats CUSTOM_PALETTE_DERIVED in lib/custom-palette.ts and
+        // the fields repeat CUSTOM_PALETTE_FIELDS: this script runs before any module loads, so
+        // it cannot import them. Change both together -- ui/tests/custom-palette.test.ts runs
+        // this script and fails when the two disagree.
+        try {
+          if (localStorage.getItem('pi-companion-catalogue') === 'custom') {
+            var mode = dark ? 'dark' : 'light';
+            // The named library: an array of { id, name, mode, tokens } plus the id in force.
+            // Shape rules as lib/custom-palette.ts (resolvePaletteLibrary): the active id names
+            // the palette, the first one is the fallback for a stale id, and the entry is only
+            // painted when its mode matches the theme in force.
+            var tokens = null;
+            var hasLibrary = false;
+            try {
+              var library = JSON.parse(localStorage.getItem('pi-companion-custom-palettes') || 'null');
+              var activeId = localStorage.getItem('pi-companion-custom-palette-active');
+              if (library && library.length) {
+                hasLibrary = true;
+                var chosen = null;
+                for (var j = 0; j < library.length; j++) {
+                  if (library[j] && library[j].id === activeId) chosen = library[j];
+                }
+                if (!chosen) chosen = library[0];
+                if (chosen && chosen.mode === mode) tokens = chosen.tokens;
+              }
+            } catch (e) {}
+            // Before the library existed there was a single palette under this key, and it was
+            // only ever painted in the dark theme. So it still paints the first dark frame after
+            // an upgrade -- the store then migrates it into a named palette of mode dark -- and
+            // never in the light theme, where it was never valid. Once a library exists this key
+            // is stale and ignored, the same way resolvePaletteLibrary ignores it.
+            if (!tokens && !hasLibrary && mode === 'dark') {
+              tokens = JSON.parse(localStorage.getItem('pi-companion-custom-palette') || '{}');
+            }
+            var palette = tokens && typeof tokens === 'object' && !Array.isArray(tokens) ? tokens : {};
+            var hex = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
+            // CUSTOM_PALETTE_FIELDS, token then its Companion dark base value.
+            var fields = [
+              ['--bg', '#1a1218'],
+              ['--surface', '#20161e'],
+              ['--border', '#342230'],
+              ['--text', '#F6EFF3'],
+              ['--text-2', '#A78E9B'],
+              ['--text-3', '#76616B'],
+              ['--accent', '#F095C8'],
+              ['--accent-ink', '#28121E'],
+              ['--danger', '#FF718F'],
+              ['--ok', '#b4e7c7']
+            ];
+            var base = {};
+            var set = {};
+            var i;
+            for (i = 0; i < fields.length; i++) base[fields[i][0]] = fields[i][1];
+            for (i = 0; i < fields.length; i++) {
+              var token = fields[i][0];
+              var value = palette && typeof palette[token] === 'string' && hex.test(palette[token]) ? palette[token] : null;
+              if (!value) continue;
+              set[token] = value;
+              document.documentElement.style.setProperty(token, value);
+            }
+            var inForce = function (name) { return set[name] || base[name]; };
+            var tint = function (colour, percent, toward) {
+              return 'color-mix(in srgb, ' + colour + ' ' + percent + '%, ' + toward + ')';
+            };
+            // CUSTOM_PALETTE_DERIVED: derived token, source token, formula.
+            var derived = [
+              ['--accent-soft', '--accent', function (c) { return tint(c, 12, 'transparent'); }],
+              ['--accent-line', '--accent', function (c) { return tint(c, 38, 'transparent'); }],
+              ['--accent-text', '--accent', function (c) { return c; }],
+              ['--dot-color', '--accent', function (c) { return c; }],
+              ['--glow', '--accent', function (c) { return '0 10px 30px ' + tint(c, 30, 'transparent'); }],
+              ['--selection', '--accent', function (c) { return c; }],
+              ['--surface-2', '--surface', function (c) { return tint(c, 94, inForce('--text')); }],
+              ['--surface-3', '--surface', function (c) { return tint(c, 88, inForce('--text')); }],
+              ['--field-bg', '--surface', function (c) { return tint(c, 62, '#000000'); }],
+              ['--bg-sunken', '--bg', function (c) { return tint(c, 72, '#000000'); }],
+              ['--code-bg', '--bg', function (c) { return tint(c, 85, '#000000'); }],
+              ['--border-strong', '--border', function (c) { return tint(c, 60, inForce('--text')); }],
+              ['--border-soft', '--border', function (c) { return tint(c, 40, 'transparent'); }],
+              ['--danger-soft', '--danger', function (c) { return tint(c, 12, 'transparent'); }],
+              ['--diff-del', '--danger', function (c) { return tint(c, 12, 'transparent'); }],
+              ['--ok-soft', '--ok', function (c) { return tint(c, 14, 'transparent'); }],
+              ['--diff-add', '--ok', function (c) { return tint(c, 12, 'transparent'); }]
+            ];
+            for (i = 0; i < derived.length; i++) {
+              if (!set[derived[i][1]]) continue;
+              document.documentElement.style.setProperty(derived[i][0], derived[i][2](set[derived[i][1]]));
+            }
+          }
+        } catch (e) {}
       })();
     </script>
     %sveltekit.head%

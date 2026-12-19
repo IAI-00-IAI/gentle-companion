@@ -19,6 +19,8 @@ import {
   PERMISSION_MODES,
   THINKING_LEVELS,
   commandReceipt,
+  defaultOpenProviders,
+  filterModelGroups,
   groupModelsByProvider,
   modelIdentifier,
   modelSelectCommand,
@@ -194,4 +196,103 @@ test('the model selector exists only when the session lists models', () => {
     'without a list the read-only chip stays; the info panel must not lose the model it knows'
   );
   assert.match(page, /\{#if session\.effort\}/, 'a session reporting no effort gets no effort control');
+});
+
+// The model picker: one search box over collapsible per-provider groups. The filtering and the
+// default collapse rule are pure, so they are asserted by calling them; the markup is read.
+
+const MODELS = [
+  { id: 'claude-sonnet-4', provider: 'anthropic', name: 'Claude Sonnet 4' },
+  { id: 'claude-haiku', provider: 'anthropic', name: 'Claude Haiku' },
+  { id: 'gemma-3', provider: 'ollama', name: 'Gemma 3' },
+  { id: 'mas-modelo', provider: 'ollama', name: 'Más modelo' }
+];
+const GROUPS = groupModelsByProvider(MODELS);
+
+/** The providers a filtered result still offers, and their model ids. */
+const shape = (groups: { provider: string; models: { id: string }[] }[]) =>
+  groups.map((group) => [group.provider, group.models.map((model) => model.id)]);
+
+test('the model search filters by name, id or provider, ignoring case', () => {
+  assert.deepEqual(
+    shape(filterModelGroups(GROUPS, 'sonnet')),
+    [['anthropic', ['claude-sonnet-4']]],
+    'a name match keeps only the matching model'
+  );
+  assert.deepEqual(shape(filterModelGroups(GROUPS, 'HAIKU')), [['anthropic', ['claude-haiku']]], 'case does not matter');
+  assert.deepEqual(
+    shape(filterModelGroups(GROUPS, 'gemma-3')),
+    [['ollama', ['gemma-3']]],
+    'an id match works too'
+  );
+  assert.deepEqual(
+    shape(filterModelGroups(GROUPS, 'anthropic')),
+    [['anthropic', ['claude-sonnet-4', 'claude-haiku']]],
+    'typing a provider offers every model of that provider'
+  );
+  assert.deepEqual(
+    shape(filterModelGroups(GROUPS, 'mas')),
+    [['ollama', ['mas-modelo']]],
+    'accents are folded, so «mas» finds «Más modelo»'
+  );
+  assert.deepEqual(filterModelGroups(GROUPS, 'nothing-like-this'), [], 'no match is an empty list, not everything');
+  assert.deepEqual(
+    filterModelGroups(GROUPS, '  '),
+    GROUPS,
+    'an empty query keeps the whole list: opening the picker shows every model'
+  );
+  assert.deepEqual(filterModelGroups([], 'query'), [], 'an empty list stays empty');
+});
+
+test('only the provider of the model in use starts open', () => {
+  assert.deepEqual(
+    defaultOpenProviders(GROUPS, { provider: 'ollama', id: 'gemma-3' }),
+    ['ollama'],
+    'the current provider is the one group already expanded'
+  );
+  assert.deepEqual(
+    defaultOpenProviders(GROUPS, { id: 'claude-haiku' }),
+    ['anthropic'],
+    'without a reported provider an unambiguous id still finds its group'
+  );
+  assert.deepEqual(defaultOpenProviders(GROUPS, { id: null }), [], 'no current model opens nothing');
+  assert.deepEqual(defaultOpenProviders(GROUPS, {}), [], 'an empty snapshot opens nothing');
+  assert.deepEqual(
+    defaultOpenProviders(GROUPS, { provider: 'gone', id: 'x' }),
+    [],
+    'a provider the list does not offer opens nothing rather than a random group'
+  );
+});
+
+test('the model chip opens a searchable, collapsible picker instead of a native select', () => {
+  assert.match(page, /type="search"/, 'the picker needs a search box');
+  assert.match(page, /filterModelGroups\(modelGroups, modelQuery\)/, 'the search must use the tested filter');
+  assert.match(page, /defaultOpenProviders\(/, 'the default collapse rule must be the tested one');
+  assert.doesNotMatch(
+    page,
+    /bind:value=\{pickedModel\}/,
+    'the model is chosen from the picker now; a bound native select would shadow it'
+  );
+  assert.match(page, /<details class="chip-menu model-menu"/, 'the chip opens its own popover');
+  assert.match(
+    page,
+    /<details\s+class="model-group"[^>]*open=\{/,
+    'each provider is a collapsible group whose open state comes from the default rule'
+  );
+  assert.match(page, /onclick=\{\(\) => chooseModel\(modelIdentifier\(model\)\)\}/, 'a model button sends model_select');
+  assert.match(page, /t\('session\.detail\.model\.none'\)/, 'an empty filter says so instead of an empty popover');
+  assert.match(page, /modelMenu\?\.removeAttribute\('open'\)/, 'choosing a model closes the popover');
+  assert.match(page, /modelMenu\?\.open/, 'Escape and outside clicks close the popover');
+});
+
+// PRESERVE: the effort chip sits beside the model chip, shares `.chip-select`, `controlsBlocked`
+// and the same command path, and nothing in this change was meant to touch it.
+test('the thinking effort chip is still the native select it was', () => {
+  assert.match(
+    page,
+    /<select class="chip-select" aria-label=\{t\('session\.detail\.effort\.aria'\)\} bind:value=\{pickedEffort\} disabled=\{controlsBlocked\} onchange=\{\(event\) => chooseEffort\(event\.currentTarget\.value\)\}>/,
+    'the effort selector keeps its binding, its block and its command'
+  );
+  assert.match(page, /\{#each THINKING_LEVELS as level \(level\)\}/, 'every level is still offered');
+  assert.ok(page.includes('thinkingLevelCommand('), 'the effort command still goes through the tested builder');
 });

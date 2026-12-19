@@ -45,6 +45,26 @@ const blockTokens = (css: string, marker: string): Record<string, string> => {
   return out;
 };
 
+/**
+ * The colour a declaration paints, as a hex: a plain `#hex`, or a `color-mix` of two hexes
+ * flattened the way a browser composites it.
+ *
+ * Needed because the generated catalogue now derives a surface with `color-mix` when the theme
+ * gives its panel and its page the same colour (tools/theme-catalogue.mjs, SURFACE_STEPS): a
+ * declaration this suite cannot resolve to a colour is a pair it would silently stop measuring.
+ * Anything else is returned unchanged, so a token that stops being a colour still fails below
+ * instead of passing as an unmeasurable string.
+ */
+const resolveColour = (value: string): string => {
+  const mixed = /^color-mix\(in srgb,\s*(#[0-9a-fA-F]{6})\s+([\d.]+)%,\s*(#[0-9a-fA-F]{6})\)$/.exec(value);
+  if (!mixed) return value;
+  const [, from, weight, to] = mixed;
+  const share = Number(weight) / 100;
+  const channels = (hex: string): number[] => [0, 2, 4].map((i) => parseInt(hex.slice(1 + i, 3 + i), 16));
+  const [a, b] = [channels(from), channels(to)];
+  return `#${a.map((channel, i) => Math.round(channel * share + b[i] * (1 - share)).toString(16).padStart(2, '0')).join('')}`;
+};
+
 const root = blockTokens(app, ':root,');
 const dark = { ...root, ...blockTokens(app, "[data-theme='dark']") };
 const light = blockTokens(app, "[data-theme='light']");
@@ -251,9 +271,9 @@ test('every catalogue keeps body and secondary text readable on its own surface'
   const failures: string[] = [];
   for (const [, name, body] of blocks) {
     const read = (token: string): string => {
-      const match = [...body.matchAll(new RegExp(`--${token}:\\s*(#[0-9a-fA-F]{3,8})`, 'g'))].pop();
+      const match = [...body.matchAll(new RegExp(`--${token}:\\s*([^;]+);`, 'g'))].pop();
       assert.ok(match, `${name} must declare --${token}`);
-      return match[1];
+      return resolveColour(match[1].trim());
     };
     for (const tier of ['text', 'text-2'] as const) {
       const measured = ratio(read(tier), read('surface'));

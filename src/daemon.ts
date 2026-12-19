@@ -1,6 +1,6 @@
 import { spawn, execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, renameSync, statSync } from "node:fs";
 import { chmod, mkdir, open, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
@@ -286,6 +286,22 @@ async function stopDaemonForUpgrade(context: DaemonContext, log: DaemonLog) {
  * Make sure a daemon is reachable. Returns true when one answers.
  * Never spawns when a daemon (manual `cargo run`, another session's daemon, …) is already up.
  */
+/**
+ * Opens `<companion home>/daemon.log` for appending (rotating past 2 MB), so the daemon's
+ * stdout/stderr — which the supervisor used to discard with `stdio: "ignore"` — lands where
+ * `tools/daemon-logs.mjs` reads it. A listener or startup failure that prints there stops
+ * being invisible.
+ */
+function openDaemonLog(): number | "ignore" {
+  try {
+    const path = join(resolveCompanionHome(), "daemon.log");
+    try { if (statSync(path).size > 2 * 1024 * 1024) renameSync(path, path + ".1"); } catch { /* first run */ }
+    return openSync(path, "a");
+  } catch {
+    return "ignore";
+  }
+}
+
 export async function ensureDaemon(log: DaemonLog) {
   const expectedVersion = packageVersion();
   const running = await daemonContext();
@@ -326,7 +342,9 @@ export async function ensureDaemon(log: DaemonLog) {
       return await waitForDaemon(15_000, expectedVersion);
     }
     await new Promise<void>((resolve, reject) => {
-      const child = spawn(binary, [], { detached: true, stdio: "ignore", windowsHide: true });
+      const log = openDaemonLog();
+      const child = spawn(binary, [], { detached: true, stdio: ["ignore", log, log], windowsHide: true });
+      if (typeof log === "number") { try { closeSync(log); } catch { /* the child holds its own copy */ } }
       child.once("error", reject);
       child.once("spawn", () => { child.unref(); resolve(); });
     });
