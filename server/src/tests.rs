@@ -89,6 +89,16 @@ impl Drop for EnvGuard {
     }
 }
 
+/// Serialises tests that reserve a port by probing `:0` and bind it a moment later. Two of
+/// them running together can be handed the same free port — the probe is dropped before the
+/// real bind — and the second binder loses with AddrInUse. That was a 1-in-3 red in the
+/// parallel suite. Order when both locks are needed: patch the environment first, then this.
+pub(crate) static PORT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn serialise_port_reservation() -> std::sync::MutexGuard<'static, ()> {
+    PORT_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn scratch(label: &str) -> PathBuf {
     std::env::temp_dir().join(format!("pi-companion-test-{label}-{}", Uuid::new_v4().simple()))
 }
@@ -1783,9 +1793,12 @@ async fn free_test_port() -> u16 {
 async fn tailcat_tunnel_serves_the_device_surface_on_loopback() {
     let state = test_state();
     state.settings.write().await.tailcat_enabled = true;
+    // Environment lock, then port lock: nothing else mutates the variable or can be handed
+    // the same free port between the probe and the bind below.
+    let _env = EnvGuard::lock(&["PI_COMPANION_DEVICE_ADDR"]);
+    let _port = serialise_port_reservation();
     let port = free_test_port().await;
     // A non-loopback primary bind, as remote_bind_addr produces for an IP public_url.
-    let _env = EnvGuard::lock(&["PI_COMPANION_DEVICE_ADDR"]);
     unsafe { std::env::set_var("PI_COMPANION_DEVICE_ADDR", format!("192.168.1.10:{port}")); }
     start_tunnel_listener(&state).await;
     unsafe { std::env::remove_var("PI_COMPANION_DEVICE_ADDR"); }
@@ -1854,6 +1867,11 @@ async fn bridge_vendor_assets_are_not_served_without_an_allowed_origin() {
 
 #[tokio::test]
 async fn tunnel_listener_is_skipped_when_the_primary_bind_is_already_loopback() {
+    // Serialised with the tests that patch PI_COMPANION_DEVICE_ADDR: reading the variable
+    // while one of them had it set made this test start a mirror on their port instead of
+    // seeing a loopback primary bind.
+    let _env = EnvGuard::lock(&["PI_COMPANION_DEVICE_ADDR"]);
+    unsafe { std::env::remove_var("PI_COMPANION_DEVICE_ADDR"); }
     let state = test_state();
     state.settings.write().await.tailcat_enabled = true;
     start_tunnel_listener(&state).await;
@@ -1864,9 +1882,10 @@ async fn tunnel_listener_is_skipped_when_the_primary_bind_is_already_loopback() 
 async fn tunnel_listener_skips_a_taken_loopback_port_instead_of_failing() {
     let state = test_state();
     state.settings.write().await.tailcat_enabled = true;
+    let _env = EnvGuard::lock(&["PI_COMPANION_DEVICE_ADDR"]);
+    let _port = serialise_port_reservation();
     let port = free_test_port().await;
     let occupied = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
-    let _env = EnvGuard::lock(&["PI_COMPANION_DEVICE_ADDR"]);
     unsafe { std::env::set_var("PI_COMPANION_DEVICE_ADDR", format!("192.168.1.10:{port}")); }
     start_tunnel_listener(&state).await;
     unsafe { std::env::remove_var("PI_COMPANION_DEVICE_ADDR"); }
@@ -9330,6 +9349,7 @@ async fn a_broken_tls_configuration_is_recorded_not_swallowed() {
         std::env::remove_var("PI_COMPANION_TLS_KEY");
         std::env::remove_var("PI_COMPANION_TLS_SELF_SIGNED");
     }
+    let _port = serialise_port_reservation();
     let state = test_state();
     start_tls_from_settings(&state).await;
     let error = state.tls_error.lock().unwrap().clone();
@@ -9363,6 +9383,7 @@ async fn a_broken_tls_configuration_is_recorded_not_swallowed() {
 /// listener retries for a moment instead of giving up on the first AddrInUse.
 #[tokio::test]
 async fn https_listener_retries_a_port_held_by_the_previous_process() {
+    let _port = serialise_port_reservation();
     let state = test_state();
     let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = holder.local_addr().unwrap().port();
