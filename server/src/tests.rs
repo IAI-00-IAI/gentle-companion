@@ -9303,3 +9303,85 @@ async fn a_bridge_patch_carries_the_federated_ask_list_into_the_snapshot() {
     assert_eq!(snapshot["federatedAsks"], json!([]));
     assert_eq!(snapshot["federatedAsksStale"], true);
 }
+
+#[tokio::test]
+async fn settings_report_an_https_listener_error_and_the_listening_state() {
+    let state = test_state();
+    let router = local_router(state.clone());
+    let (_, body) = call(&router, get("/api/settings", Some(CONSOLE_ORIGIN), None)).await;
+    let value: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["tlsStatus"]["listening"], false, "{body}");
+    assert_eq!(value["tlsStatus"]["error"], "");
+
+    record_tls_error(&state, "PI_COMPANION_TLS_CERT points at /nowhere/cert-missing".into());
+    let (_, body) = call(&router, get("/api/settings", Some(CONSOLE_ORIGIN), None)).await;
+    let value: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["tlsStatus"]["listening"], false);
+    assert!(value["tlsStatus"]["error"].as_str().unwrap().contains("PI_COMPANION_TLS_CERT"), "{body}");
+}
+
+/// A broken TLS configuration used to be swallowed by `if let Ok(mode)`: nothing listened and
+/// nothing said why. It is recorded where /api/settings reports it.
+#[tokio::test]
+async fn a_broken_tls_configuration_is_recorded_not_swallowed() {
+    let _env = EnvGuard::lock(&["PI_COMPANION_TLS_CERT", "PI_COMPANION_TLS_KEY", "PI_COMPANION_TLS_SELF_SIGNED", "PI_COMPANION_TLS_PORT"]);
+    unsafe {
+        std::env::set_var("PI_COMPANION_TLS_CERT", "/nowhere/cert-missing");
+        std::env::remove_var("PI_COMPANION_TLS_KEY");
+        std::env::remove_var("PI_COMPANION_TLS_SELF_SIGNED");
+    }
+    let state = test_state();
+    start_tls_from_settings(&state).await;
+    let error = state.tls_error.lock().unwrap().clone();
+    assert!(error.contains("PI_COMPANION_TLS"), "the recorded reason names the variable: {error}");
+    assert_eq!(state.tls_port.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+    // A complete, valid configuration clears it: a generated pair on a free port.
+    let dir = scratch("tls-resolve-ok");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (cert, key, _) = crate::tls::ensure_self_signed(&dir, &["127.0.0.1".to_string()]).expect("a generated pair");
+    let free_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    unsafe {
+        std::env::set_var("PI_COMPANION_TLS_CERT", &cert);
+        std::env::set_var("PI_COMPANION_TLS_KEY", &key);
+        std::env::set_var("PI_COMPANION_TLS_PORT", free_port.to_string());
+    }
+    start_tls_from_settings(&state).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if state.tls_port.load(std::sync::atomic::Ordering::Relaxed) == free_port {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "the HTTPS listener never came up: {:?}", state.tls_error.lock().unwrap());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(state.tls_error.lock().unwrap().as_str(), "", "a serving listener clears the error");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The port can still be held by the daemon being replaced when the new one starts: the HTTPS
+/// listener retries for a moment instead of giving up on the first AddrInUse.
+#[tokio::test]
+async fn https_listener_retries_a_port_held_by_the_previous_process() {
+    let state = test_state();
+    let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = holder.local_addr().unwrap().port();
+    let dir = scratch("tls-retry");
+    let task_state = state.clone();
+    let task = tokio::spawn(async move {
+        start_tls_listener(task_state, crate::tls::TlsMode::SelfSigned { dir }, port).await;
+    });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(state.tls_port.load(std::sync::atomic::Ordering::Relaxed), 0, "the port is still taken");
+    drop(holder);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if state.tls_port.load(std::sync::atomic::Ordering::Relaxed) == port {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "the listener never came up after the port was released");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(state.tls_error.lock().unwrap().as_str(), "", "the successful bind clears the error");
+    task.abort();
+}

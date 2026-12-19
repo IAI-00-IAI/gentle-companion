@@ -8,7 +8,7 @@
 // precedence of src/home.ts, without depending on TypeScript at runtime.
 
 import { spawn, execFile } from "node:child_process";
-import { existsSync, readFileSync, readlinkSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, readlinkSync, renameSync, statSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -100,6 +100,16 @@ function onPath() {
  * 3. cached release download: <companion home>/cache/<version>/
  * 4. gentle-companion-server on PATH
  */
+function openDaemonLog() {
+  try {
+    const path = join(resolveCompanionHome(), "daemon.log");
+    try { if (statSync(path).size > 2 * 1024 * 1024) renameSync(path, path + ".1"); } catch { /* first run */ }
+    return openSync(path, "a");
+  } catch {
+    return "ignore";
+  }
+}
+
 export function resolveDaemonBinary(root = PACKAGE_ROOT) {
   if (process.env.PI_COMPANION_SERVER) return process.env.PI_COMPANION_SERVER;
 
@@ -116,11 +126,13 @@ export function resolveDaemonBinary(root = PACKAGE_ROOT) {
 
 function spawnDetached(binary) {
   return new Promise((resolveSpawn, reject) => {
+    const log = openDaemonLog();
     const child = spawn(binary, [], {
       detached: true,
-      stdio: "ignore",
+      stdio: ["ignore", log, log],
       windowsHide: true
     });
+    if (typeof log === "number") { try { closeSync(log); } catch { /* the child holds its own copy */ } }
     child.once("error", reject);
     child.once("spawn", () => {
       child.unref();
