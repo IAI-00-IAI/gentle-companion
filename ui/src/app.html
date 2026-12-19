@@ -28,6 +28,21 @@
           if (localStorage.getItem('pi-companion-density') === 'comfortable') density = 'comfortable';
         } catch (e) {}
         document.documentElement.dataset.density = density;
+        // A custom palette is inline properties rather than a stylesheet block, so it has to
+        // be painted here too: without this the saved colours flash the Companion defaults
+        // first. Same shape rules as lib/custom-palette.ts: known-looking token, short or long
+        // hex, and only in the dark theme, which is the only one the palettes apply to.
+        try {
+          if (dark && localStorage.getItem('pi-companion-catalogue') === 'custom') {
+            var palette = JSON.parse(localStorage.getItem('pi-companion-custom-palette') || '{}');
+            var hex = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
+            for (var token in palette) {
+              if (/^--[a-z][a-z0-9-]*$/.test(token) && typeof palette[token] === 'string' && hex.test(palette[token])) {
+                document.documentElement.style.setProperty(token, palette[token]);
+              }
+            }
+          }
+        } catch (e) {}
       })();
     </script>
     %sveltekit.head%

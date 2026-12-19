@@ -6,6 +6,7 @@
   import { companion } from '#lib/companion.svelte.ts';
   import DevicePermissions from '#lib/DevicePermissions.svelte';
   import { theme, CATALOGUE_THEMES, DENSITIES, type ThemePreference, type CatalogueTheme } from '#lib/theme.svelte.ts';
+  import { CUSTOM_PALETTE_FIELDS } from '#lib/custom-palette.ts';
   import { langStore, setLang, LOCALES, localeName, t } from '#lib/i18n.svelte.ts';
   import { errorMessage, toasts } from '#lib/toast.svelte.ts';
   import type { PortalStatus, Settings, SettingsResponse, SshStatus, TailcatStatus } from '#lib/types.ts';
@@ -121,6 +122,31 @@
       value,
       label: t(`settings.catalogue.${value}.label`),
       hint: t(`settings.catalogue.${value}.hint`)
+    }))
+  );
+
+  // The custom palette's editable tokens. The token list comes from lib/custom-palette.ts,
+  // which is also what the store applies and app.html paints, so adding a token there
+  // cannot leave a colour nobody can edit. The labels are written out as literal keys (not
+  // built from the token) so test/i18n-keys.test.ts still sees them: a label that resolves
+  // to its own name is the bug that test exists for.
+  const paletteLabels = $derived<Record<string, string>>({
+    '--bg': t('settings.palette.bg.label'),
+    '--surface': t('settings.palette.surface.label'),
+    '--border': t('settings.palette.border.label'),
+    '--text': t('settings.palette.text.label'),
+    '--text-2': t('settings.palette.text-2.label'),
+    '--accent': t('settings.palette.accent.label'),
+    '--accent-ink': t('settings.palette.accent-ink.label')
+  });
+
+  const paletteFields = $derived(
+    CUSTOM_PALETTE_FIELDS.map((field) => ({
+      token: field.token,
+      label: paletteLabels[field.token],
+      // What the input shows before the person picks a colour: the Companion dark value,
+      // which is what clearing the palette falls back to.
+      value: theme.customPalette[field.token] ?? field.base
     }))
   );
 
@@ -301,7 +327,12 @@
           aria-checked={theme.catalogue === option.value}
           disabled={theme.resolved !== 'dark'}
           onclick={() => theme.setCatalogue(option.value)}>
-          <span class="swatch catalogue-{option.value}" aria-hidden="true"><Icon name="sparkle" /></span>
+          <span
+            class="swatch catalogue-{option.value}"
+            aria-hidden="true"
+            style:--swatch-bg={theme.customPalette['--bg']}
+            style:--swatch-border={theme.customPalette['--border']}
+            style:--swatch-accent={theme.customPalette['--accent']}><Icon name="sparkle" /></span>
           <strong>{option.label}</strong>
           <span class="subtle">{option.hint}</span>
         </button>
@@ -309,6 +340,25 @@
     </div>
     {#if theme.resolved !== 'dark'}
       <p class="muted catalogue-note">{t('settings.catalogue.darkonly')}</p>
+    {/if}
+    {#if theme.catalogue === 'custom'}
+      <div class="palette-editor">
+        <p class="muted palette-hint">{t('settings.palette.hint')}</p>
+        <div class="palette-colors" role="group" aria-label={t('settings.palette.group.aria')}>
+          {#each paletteFields as field (field.token)}
+            <label class="palette-color">
+              <span>{field.label}</span>
+              <input
+                type="color"
+                value={field.value}
+                oninput={(event) => theme.setCustomToken(field.token, event.currentTarget.value)} />
+            </label>
+          {/each}
+        </div>
+        <button type="button" class="btn palette-reset" onclick={() => theme.resetCustomPalette()}>
+          {t('settings.palette.reset')}
+        </button>
+      </div>
     {/if}
   </section>
 
@@ -914,10 +964,10 @@
     color: #F095C8;
   }
 
-  /* The catalogue has four options, not three: copying .themes verbatim would
-   * put four cards in a three-column grid. */
+  /* The catalogue has five options, not three: copying .themes verbatim would
+   * put five cards in a three-column grid. */
   .themes.catalogue {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(5, minmax(0, 1fr));
   }
 
   /* Two options, not three: same grid, one column fewer. */
@@ -950,6 +1000,61 @@
   .swatch.catalogue-sexy {
     background: #060407;
     color: #F43888;
+  }
+
+  /* The custom swatch is the person's own palette, so it reads the live values the page
+   * passes in; the fallbacks are the Companion dark ones, which is what a fresh custom
+   * palette starts as. */
+  .swatch.catalogue-custom {
+    background: var(--swatch-bg, #1a1218);
+    border-color: var(--swatch-border, #342230);
+    color: var(--swatch-accent, #F095C8);
+  }
+
+  .palette-editor {
+    margin-top: calc(14px * var(--dens));
+    padding-top: calc(14px * var(--dens));
+    border-top: 1px solid var(--border-soft);
+    display: grid;
+    gap: calc(12px * var(--dens));
+  }
+
+  .palette-hint {
+    margin: 0;
+    font-size: 0.82rem;
+  }
+
+  .palette-colors {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+    gap: calc(10px * var(--dens));
+  }
+
+  .palette-color {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: calc(10px * var(--dens));
+    padding: calc(8px * var(--dens)) calc(10px * var(--dens));
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    font-size: 0.85rem;
+    color: var(--text-2);
+  }
+
+  .palette-color input[type='color'] {
+    width: calc(34px * var(--dens));
+    height: calc(26px * var(--dens));
+    padding: 0;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: none;
+    cursor: pointer;
+  }
+
+  .palette-reset {
+    justify-self: start;
   }
 
   .catalogue-note {
@@ -1012,6 +1117,10 @@
 
     .themes {
       gap: calc(8px * var(--dens));
+    }
+
+    .themes.catalogue {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
     }
 
     .short {

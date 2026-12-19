@@ -22,10 +22,14 @@ function catalogue(files: Record<string, string>): string {
 }
 
 const FULL_VARS = {
-  bg: '#060407', bgElement: '#100A0F', border: '#563040', text: '#F6EFF3',
+  bg: '#060407', bgPanel: '#100A0F', bgElement: '#100A0F', bgSubtle: '#100A0F',
+  userMessageBg: '#2A1523', border: '#563040', text: '#F6EFF3',
   muted: '#A78E9B', dim: '#76616B', accent: '#F095C8', activePink: '#FFB1DD',
   selection: '#28121E', deepPink: '#C96AA2', warning: '#F2B86D', error: '#FF718F',
-  toolPendingBg: '#100A0F',
+  green: '#7AA05A', blue: '#A9C7EE', toolPendingBg: '#100A0F',
+  // Gentle names the var its --text-2 is read from (see SOURCE_OVERRIDES), so a fixture
+  // for a theme called "Gentle" has to carry it.
+  brightBlack: '#8394A3',
 };
 const ALL = {
   'Gentleman-Cute': theme('Gentleman-Cute', FULL_VARS),
@@ -55,8 +59,90 @@ test('the generated file says it is generated, so nobody edits it by hand', () =
   assert.match(css, /do not edit by hand/);
 });
 
+/** Gentle's own vars, which is the theme whose Companion defaults did not match. */
+const GENTLE_VARS = {
+  bg: '#06080f', bgPanel: '#06080f', bgElement: '#06080f', userMessageBg: '#161D2E',
+  bgSubtle: '#0d0f14', border: '#313342', borderSubtle: '#232A40',
+  text: '#F3F6F9', muted: '#5C6170', dim: '#5C6170', accent: '#E0C15A',
+  brightBlack: '#8394A3', green: '#B7CC85', blue: '#7FB4CA', red: '#CB7C94',
+  warning: '#DEBA87', selection: '#232A40', toolPendingBg: '#0d0f14',
+  activePink: '#FFB1DD', deepPink: '#BF0F50',
+};
+
+/** The body of the block for `selector` in a rendered stylesheet. */
+function block(css: string, selector: string): string {
+  const start = css.indexOf(`[data-catalogue='${selector}']`);
+  assert.ok(start > -1, `block ${selector} must exist`);
+  return css.slice(start, css.indexOf('\n}', start));
+}
+
+test('the tokens the Companion used to leave on its own defaults are derived from the theme', () => {
+  // Before this, only 14 tokens came from the catalogue and the rest kept app.css's
+  // pink/Companion values, so a catalogue palette was only half applied.
+  const css = renderCatalogue(catalogue({ ...ALL, Gentle: theme('Gentle', GENTLE_VARS) }));
+  const gentle = block(css, 'gentle');
+  const declared: Record<string, string> = {
+    '--surface-2': '#06080f', // bgPanel
+    '--surface-3': '#161D2E', // userMessageBg
+    '--bg-sunken': '#0d0f14',
+    '--field-bg': '#0d0f14',
+    '--code-bg': '#0d0f14',
+    '--border-strong': 'color-mix(in srgb, #313342 60%, #F3F6F9)',
+    '--border-soft': 'color-mix(in srgb, #313342 40%, transparent)',
+    '--accent-text': '#E0C15A',
+    '--accent-soft': 'color-mix(in srgb, #E0C15A 12%, transparent)',
+    '--accent-line': 'color-mix(in srgb, #E0C15A 38%, transparent)',
+    '--dot-color': '#E0C15A',
+    '--glow': '0 10px 30px color-mix(in srgb, #E0C15A 30%, transparent)',
+    '--ok': '#B7CC85',
+    '--ok-soft': 'color-mix(in srgb, #B7CC85 14%, transparent)',
+    '--info': '#7FB4CA',
+    '--info-soft': 'color-mix(in srgb, #7FB4CA 14%, transparent)',
+    '--danger': '#CB7C94',
+    '--danger-soft': 'color-mix(in srgb, #CB7C94 12%, transparent)',
+    '--warning-soft': 'color-mix(in srgb, #DEBA87 14%, transparent)',
+    '--diff-add': 'color-mix(in srgb, #B7CC85 12%, transparent)',
+    '--diff-del': 'color-mix(in srgb, #CB7C94 12%, transparent)',
+  };
+  for (const [token, value] of Object.entries(declared)) {
+    assert.ok(gentle.includes(`  ${token}: ${value};`), `${token} should be ${value}`);
+  }
+});
+
+test('a semantic colour is read through the ref the theme names, not a hardcoded var', () => {
+  // Gentleman-Cute has no `green`: its success colour is `mint`, and `colors.success`
+  // is the map that says so (the fixture's `green` is a different colour, so this only
+  // passes when the map is read). Reading the map is what lets every catalogue theme get
+  // its own status colours instead of the Companion pinks-of-last-resort.
+  const vars = { ...FULL_VARS, mint: '#B4E7C7', error: '#FF718F' };
+  const dir = catalogue({ ...ALL, 'Gentleman-Cute': JSON.stringify({ name: 'Gentleman-Cute', vars, colors: { success: 'mint', error: 'error' }, export: {} }) });
+  const cute = block(renderCatalogue(dir), 'cute');
+  assert.ok(cute.includes('  --ok: #B4E7C7;'), 'success must resolve through colors.success to mint');
+  assert.ok(cute.includes('  --ok-soft: color-mix(in srgb, #B4E7C7 14%, transparent);'));
+  assert.ok(cute.includes('  --danger-soft: color-mix(in srgb, #FF718F 12%, transparent);'));
+});
+
+test("the secondary text tier comes from a var that clears the readable floor", () => {
+  // Gentle's `muted` is #5C6170: 3.24:1 on its own #06080f surface, which is why the
+  // generated file was hand-fixed once. The override is a var, not a hex, so the value
+  // still comes from the catalogue.
+  const gentle = block(renderCatalogue(catalogue({ ...ALL, Gentle: theme('Gentle', GENTLE_VARS) })), 'gentle');
+  assert.ok(gentle.includes('  --text-2: #8394A3;'), 'text-2 must come from brightBlack');
+  assert.ok(!gentle.includes('--text-2: #5C6170'), 'the 3.24:1 muted grey must not be emitted');
+  assert.match(gentle, /\/\* --text-2 from brightBlack, not muted: .+\*\//, 'the override must say what it skipped and why');
+});
+
+test('a source override whose var the theme no longer defines fails loudly', () => {
+  const { brightBlack, ...withoutBrightBlack } = GENTLE_VARS;
+  const dir = catalogue({ ...ALL, Gentle: theme('Gentle', withoutBrightBlack) });
+  assert.throws(() => renderCatalogue(dir), /--text-2 source override names "brightBlack"/);
+});
+
 test('a var the theme omits is skipped and named, so the Companion value stays explicable', () => {
-  // Gentle really does lack activePink, deepPink and error in the catalogue.
+  // The catalogue's Gentle lacks activePink and deepPink, and the real file's --danger now
+  // comes from `red` (its colors.error). This fixture removes `error` and carries no `red`,
+  // so --danger is the case that has no source at all. Assertion unchanged from before the
+  // derivation existed: a skipped token must still be named in the block.
   const { activePink, deepPink, error, ...gentleVars } = FULL_VARS;
   const dir = catalogue({ ...ALL, Gentle: theme('Gentle', gentleVars) });
   const css = renderCatalogue(dir);

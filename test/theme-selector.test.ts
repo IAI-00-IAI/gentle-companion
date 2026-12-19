@@ -14,11 +14,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { CUSTOM_PALETTE_FIELDS, CUSTOM_PALETTE_KEY } from '../ui/src/lib/custom-palette.ts';
 
 const store = readFileSync(new URL('../ui/src/lib/theme.svelte.ts', import.meta.url), 'utf8');
 const page = readFileSync(new URL('../ui/src/routes/settings/+page.svelte', import.meta.url), 'utf8');
 const appCss = readFileSync(new URL('../ui/src/app.css', import.meta.url), 'utf8');
 const catalogue = readFileSync(new URL('../ui/src/catalogue.css', import.meta.url), 'utf8');
+const appHtml = readFileSync(new URL('../ui/src/app.html', import.meta.url), 'utf8');
 
 test('the catalogue blocks are loaded once, from app.css', () => {
 	// SHELLY moved the import out of the component so there is a single path and
@@ -65,4 +67,48 @@ test('the selector reuses the store rather than redefining it', () => {
 test('the catalogue control is disabled outside the dark theme, and says why', () => {
 	assert.match(page, /disabled=\{theme\.resolved !== 'dark'\}/, 'the control must be disabled in light, not silently ineffective');
 	assert.match(page, /settings\.catalogue\.darkonly/, 'and it must explain the reason');
+});
+
+// Ricardo: "Personalizada". A custom palette is data, not a catalogue block: the store
+// holds it, the page edits it and app.html paints it before the first frame. These pin
+// the three places, because a missed one is a palette that flashes, forgets or never
+// reaches the document.
+test('the selector offers a custom palette alongside the catalogue ones', () => {
+	assert.match(store, /export type CatalogueTheme = [^;]*'custom'/, 'the type must admit the custom selection');
+	assert.match(store, /CATALOGUE_THEMES: readonly CatalogueTheme\[\] = \[[^\]]*'custom'/, 'and the exported list, which the page maps over');
+});
+
+test('the custom palette is painted in dark only and removed when another palette is chosen', () => {
+	// One call writes the variables and, given no palette, removes exactly those it
+	// wrote: switching away cannot leave an override over a built-in palette.
+	assert.match(
+		store,
+		/applyCustomPalette\(document\.documentElement, dark && this\.catalogue === 'custom' \? this\.customPalette : \{\}\)/,
+		'the inline variables must be gated on the dark theme and the custom selection',
+	);
+});
+
+test('the custom palette is stored, and cleared by the restore action', () => {
+	assert.match(store, /localStorage\.setItem\(CUSTOM_PALETTE_KEY, JSON\.stringify\(this\.customPalette\)\)/, 'one writer, like density');
+	assert.match(store, /localStorage\.removeItem\(CUSTOM_PALETTE_KEY\)/, 'restoring the defaults must clear the stored palette');
+	assert.match(store, /parseCustomPalette\(localStorage\.getItem\(CUSTOM_PALETTE_KEY\)\)/, 'a stored palette must be validated before it is applied');
+});
+
+test('the page edits every custom token the store can apply', () => {
+	for (const field of CUSTOM_PALETTE_FIELDS) {
+		assert.match(
+			page,
+			new RegExp(`'${field.token}': t\\(`),
+			`${field.token} needs a label wired to its own i18n key, or it is a field nobody can name`,
+		);
+	}
+	assert.match(page, /<input[^>]*type="color"/, 'the colours are edited with colour inputs');
+	assert.match(page, /theme\.setCustomToken\(/, 'editing must go through the store, the single writer');
+	assert.match(page, /theme\.resetCustomPalette\(\)/, 'and there must be a restore action');
+});
+
+test('the saved palette is applied before the first paint, so it cannot flash', () => {
+	assert.ok(appHtml.includes(CUSTOM_PALETTE_KEY), 'the pre-paint script reads the same storage key');
+	assert.match(appHtml, /document\.documentElement\.style\.setProperty\(/, 'it must set the inline variables, not wait for the store');
+	assert.match(appHtml, /catalogue'\) === 'custom'/, 'and only when the selection is custom');
 });
