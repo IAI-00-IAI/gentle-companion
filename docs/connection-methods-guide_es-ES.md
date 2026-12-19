@@ -330,8 +330,10 @@ bloques 6 y 3 no necesitan VPS.**
 la URL contesta `200` con certificado de confianza; el teléfono la abre (PWA, avisos).
 
 **Medido en local (sin VPS):** con TLS configurado en el daemon, el destino del `-R` es el
-listener HTTPS (`43723`); una comprobación contra loopback con `curl -k
-https://127.0.0.1:43723/api/context` contesta `200` (el `-k` por el certificado local).
+listener HTTPS (`43723`), y la URL que se abre es el **bind remoto** que elijas — p. ej.
+`ssh -R 127.0.0.1:43740:127.0.0.1:43723 …` lo publica en `localhost:43740`, y `curl -k
+https://127.0.0.1:43740/api/context` contesta `200` (el `-k` por el certificado local).
+El `43723` interno es el destino, no la dirección a la que se hace curl.
 
 **Límites:** sin TLS configurado en el daemon el `-R` reenvía al puerto de dispositivo en
 plano — entonces pon un proxy inverso con el certificado en el VPS y ata el lado remoto a
@@ -404,8 +406,9 @@ añadiste ahí).
 - **`ssh -L` (bloque 6):** la superficie de dispositivo contestó `200` por el reenvío con
   `http://127.0.0.1:8443` en `allowedOrigins`, y `403` sin él; añadir el origen lo dejó en
   `200`.
-- **`ssh -R` con TLS en el daemon (bloque 7):** el `-R` apunta al listener HTTPS (`43723`);
-  `curl -k https://127.0.0.1:43723/api/context` → `200`.
+- **`ssh -R` con TLS en el daemon (bloque 7):** el `-R` apuntó al listener HTTPS (`43723`)
+  a través del bind remoto `127.0.0.1:43740`; `curl -k https://127.0.0.1:43740/api/context`
+  → `200`.
 
 Nada más de esta guía se presenta como medido: los bloques describen el comportamiento
 instalado, y cuando un paso depende de tu infraestructura (DNS, certificados, una clave SSH)

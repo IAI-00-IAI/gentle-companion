@@ -328,8 +328,10 @@ VPS.**
 the URL answers `200` with a trusted certificate; the phone opens it (PWA, notifications).
 
 **Measured locally (no VPS):** with TLS configured on the daemon, the `-R` target is the
-HTTPS listener (`43723`); a check against loopback with `curl -k
-https://127.0.0.1:43723/api/context` answers `200` (`-k` because of the local certificate).
+HTTPS listener (`43723`), and the URL to open is the **remote bind** you chose — e.g.
+`ssh -R 127.0.0.1:43740:127.0.0.1:43723 …` publishes it on `localhost:43740`, and `curl -k
+https://127.0.0.1:43740/api/context` answers `200` (`-k` because of the local certificate).
+The internal `43723` is the target, not the address you curl.
 
 **Limits:** without TLS configured on the daemon the `-R` forwards to the plain device port —
 then put a reverse proxy with the certificate on the VPS and bind the remote side to loopback
@@ -402,8 +404,9 @@ you added it there).
 - **`ssh -L` (block 6):** the device surface answered `200` through the forward with
   `http://127.0.0.1:8443` in `allowedOrigins`, and `403` without it; adding the origin made
   it `200`.
-- **`ssh -R` with TLS in the daemon (block 7):** the `-R` targets the HTTPS listener
-  (`43723`); `curl -k https://127.0.0.1:43723/api/context` → `200`.
+- **`ssh -R` with TLS in the daemon (block 7):** the `-R` targeted the HTTPS listener
+  (`43723`) through the remote bind `127.0.0.1:43740`; `curl -k
+  https://127.0.0.1:43740/api/context` → `200`.
 
 Nothing else in this guide is claimed as measured: the blocks describe the shipped
 behaviour, and where a step depends on your infrastructure (DNS, certificates, an SSH key)
