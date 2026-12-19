@@ -3,6 +3,7 @@
    Source: GENTLE_PI_THEMES (defaults to a sibling gentle-shell checkout). */
 
 [data-theme='dark'][data-catalogue='cute'] {
+  /* not in this theme, Companion value kept: --info, --info-soft */
   --bg: #060407;
   --surface: #100A0F;
   --border: #563040;
@@ -14,27 +15,68 @@
   --accent-ink: #28121E;
   --deep-pink: #C96AA2;
   --warning: #F2B86D;
-  --danger: #FF718F;
-  --selection: #F095C8;
   --tool-pending-bg: #100A0F;
+  --surface-2: #100A0F;
+  --surface-3: #2A1523;
+  --bg-sunken: #100A0F;
+  --field-bg: #100A0F;
+  --code-bg: #100A0F;
+  --border-strong: color-mix(in srgb, #563040 60%, #F6EFF3);
+  --border-soft: color-mix(in srgb, #563040 40%, transparent);
+  --accent-text: #F095C8;
+  --accent-soft: color-mix(in srgb, #F095C8 12%, transparent);
+  --accent-line: color-mix(in srgb, #F095C8 38%, transparent);
+  --dot-color: #F095C8;
+  --selection: #F095C8;
+  --glow: 0 10px 30px color-mix(in srgb, #F095C8 30%, transparent);
+  --danger: #FF718F;
+  --ok: #B4E7C7;
+  --ok-soft: color-mix(in srgb, #B4E7C7 14%, transparent);
+  --danger-soft: color-mix(in srgb, #FF718F 12%, transparent);
+  --warning-soft: color-mix(in srgb, #F2B86D 14%, transparent);
+  --diff-add: color-mix(in srgb, #B4E7C7 12%, transparent);
+  --diff-del: color-mix(in srgb, #FF718F 12%, transparent);
 }
 
 [data-theme='dark'][data-catalogue='gentle'] {
-  /* not in this theme, Companion value kept: --accent-hover (activePink), --deep-pink (deepPink), --danger (error) */
+  /* not in this theme, Companion value kept: --accent-hover (activePink), --deep-pink (deepPink) */
   --bg: #06080f;
   --surface: #06080f;
   --border: #313342;
   --text: #F3F6F9;
-  --text-2: #8C91A1;
+  /* --text-2 from brightBlack, not muted: muted #5C6170 measures 3.24:1 on this theme's own --surface; brightBlack #8394A3 is the theme's de-emphasised foreground and clears 4.5:1 */
+  --text-2: #8394A3;
   --text-3: #5C6170;
   --accent: #E0C15A;
   --accent-ink: #232A40;
   --warning: #DEBA87;
-  --selection: #E0C15A;
   --tool-pending-bg: #0d0f14;
+  --surface-2: #06080f;
+  --surface-3: #161D2E;
+  --bg-sunken: #0d0f14;
+  --field-bg: #0d0f14;
+  --code-bg: #0d0f14;
+  --border-strong: color-mix(in srgb, #313342 60%, #F3F6F9);
+  --border-soft: color-mix(in srgb, #313342 40%, transparent);
+  --accent-text: #E0C15A;
+  --accent-soft: color-mix(in srgb, #E0C15A 12%, transparent);
+  --accent-line: color-mix(in srgb, #E0C15A 38%, transparent);
+  --dot-color: #E0C15A;
+  --selection: #E0C15A;
+  --glow: 0 10px 30px color-mix(in srgb, #E0C15A 30%, transparent);
+  --danger: #CB7C94;
+  --ok: #B7CC85;
+  --ok-soft: color-mix(in srgb, #B7CC85 14%, transparent);
+  --info: #7FB4CA;
+  --info-soft: color-mix(in srgb, #7FB4CA 14%, transparent);
+  --danger-soft: color-mix(in srgb, #CB7C94 12%, transparent);
+  --warning-soft: color-mix(in srgb, #DEBA87 14%, transparent);
+  --diff-add: color-mix(in srgb, #B7CC85 12%, transparent);
+  --diff-del: color-mix(in srgb, #CB7C94 12%, transparent);
 }
 
 [data-theme='dark'][data-catalogue='sexy'] {
+  /* not in this theme, Companion value kept: --info, --info-soft */
   --bg: #060407;
   --surface: #100A0F;
   --border: #563040;
@@ -46,7 +88,25 @@
   --accent-ink: #28121E;
   --deep-pink: #BF0F50;
   --warning: #F2B86D;
-  --danger: #FF718F;
-  --selection: #F43888;
   --tool-pending-bg: #100A0F;
+  --surface-2: #100A0F;
+  --surface-3: #2E0F1F;
+  --bg-sunken: #100A0F;
+  --field-bg: #100A0F;
+  --code-bg: #100A0F;
+  --border-strong: color-mix(in srgb, #563040 60%, #F6EFF3);
+  --border-soft: color-mix(in srgb, #563040 40%, transparent);
+  --accent-text: #F43888;
+  --accent-soft: color-mix(in srgb, #F43888 12%, transparent);
+  --accent-line: color-mix(in srgb, #F43888 38%, transparent);
+  --dot-color: #F43888;
+  --selection: #F43888;
+  --glow: 0 10px 30px color-mix(in srgb, #F43888 30%, transparent);
+  --danger: #FF718F;
+  --ok: #D2CBD0;
+  --ok-soft: color-mix(in srgb, #D2CBD0 14%, transparent);
+  --danger-soft: color-mix(in srgb, #FF718F 12%, transparent);
+  --warning-soft: color-mix(in srgb, #F2B86D 14%, transparent);
+  --diff-add: color-mix(in srgb, #D2CBD0 12%, transparent);
+  --diff-del: color-mix(in srgb, #FF718F 12%, transparent);
 }
