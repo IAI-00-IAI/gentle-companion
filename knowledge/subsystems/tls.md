@@ -33,8 +33,8 @@ TLS surface exists to fix exactly that, and it is opt-in because most people nev
 | Mode | Trigger | Behaviour |
 | --- | --- | --- |
 | `Off` | Nothing set | No HTTPS listener at all |
-| `Files { cert, key }` | `PI_COMPANION_TLS_CERT` **and** `PI_COMPANION_TLS_KEY` | Uses your certificate |
-| `SelfSigned { dir }` | The persisted switch on, or `PI_COMPANION_TLS_SELF_SIGNED` truthy (`1`, `true`, `yes`, `on`) | Generates one on first start |
+| `Files { cert, key }` | `GENTLE_COMPANION_TLS_CERT` **and** `GENTLE_COMPANION_TLS_KEY` | Uses your certificate |
+| `SelfSigned { dir }` | The persisted switch on, or `GENTLE_COMPANION_TLS_SELF_SIGNED` truthy (`1`, `true`, `yes`, `on`) | Generates one on first start |
 
 The cert and key are **both or neither**; setting one names the missing file in the error
 (`server/src/tls.rs:69–79`). A half-configured TLS surface that silently fell back to plain
@@ -42,9 +42,9 @@ HTTP would be worse than refusing to start it.
 
 Precedence — stated exactly, because it is documented in the source (`:37–40`):
 
-1. An explicit `PI_COMPANION_TLS_CERT` + `PI_COMPANION_TLS_KEY` pair wins.
+1. An explicit `GENTLE_COMPANION_TLS_CERT` + `GENTLE_COMPANION_TLS_KEY` pair wins.
 2. Then the persisted `Settings.tlsSelfSigned` switch.
-3. Then the `PI_COMPANION_TLS_SELF_SIGNED` environment variable.
+3. Then the `GENTLE_COMPANION_TLS_SELF_SIGNED` environment variable.
 
 The setting comes **before** the env var deliberately, because the supervisor rewrites the
 service environment on every upgrade — see [why this is a setting](#why-this-is-a-setting).
@@ -56,10 +56,10 @@ service environment on every upgrade — see [why this is a setting](#why-this-i
 
 The reason is the supervisor, and it has bitten this project twice, silently:
 `src/background-service.ts:18` builds `daemon.json` from Pi's own environment
-(`Object.entries(process.env).filter(... key.startsWith('PI_COMPANION_') || key === 'PATH')`)
-and the supervisor spawns the daemon from exactly that environment. Any `PI_COMPANION_*`
+(`Object.entries(process.env).filter(... key.startsWith('GENTLE_COMPANION_') || key === 'PATH')`)
+and the supervisor spawns the daemon from exactly that environment. Any `GENTLE_COMPANION_*`
 variable configured only in `daemon.json` is erased the next time the extension is
-reinstalled — and `PI_COMPANION_TLS_SELF_SIGNED=1` disappeared with it twice, switching the
+reinstalled — and `GENTLE_COMPANION_TLS_SELF_SIGNED=1` disappeared with it twice, switching the
 HTTPS port off silently for anyone who had opted in. The same reasoning already motivated
 `Settings.deviceBind` (`server/src/config.rs:46–51`). A switch the user has opted into has
 to outlive the supervisor rewrite, so it lives in `state.json`, not only in the
@@ -115,7 +115,7 @@ asserts both the DER `basicConstraints CA:TRUE` marker and the keyUsage extensio
 
 ## The dedicated port
 
-`start_tls_listener` (`server/src/main.rs:530`) binds `PI_COMPANION_TLS_PORT`, defaulting to
+`start_tls_listener` (`server/src/main.rs:530`) binds `GENTLE_COMPANION_TLS_PORT`, defaulting to
 **device port + 1** (`tls_port`, `server/src/main.rs:735`).
 
 This is not a preference. `tailcat serve` forwards to `127.0.0.1:<device port>` as plain
@@ -159,7 +159,7 @@ the HTTPS surface directly — see [Pairing](../flows/pairing.md).
 
 **Costs:** a self-signed certificate means a browser warning on first visit, and on
 Firefox on Android the extra step of **Use Android CA store**. That is why
-`PI_COMPANION_TLS_CERT`/`_KEY` exist — with a real certificate there is no warning at all.
+`GENTLE_COMPANION_TLS_CERT`/`_KEY` exist — with a real certificate there is no warning at all.
 
 ## Verification
 

@@ -4,7 +4,7 @@
 //!  -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=10
 //!  [-p <port>] [-i <key>] -R <remoteBind>:127.0.0.1:<local target> <user>@<host>`
 //!
-//! **Where the TLS ends**: in the daemon's own HTTPS listener (`tls.rs`, `PI_COMPANION_TLS_CERT/KEY`)
+//! **Where the TLS ends**: in the daemon's own HTTPS listener (`tls.rs`, `GENTLE_COMPANION_TLS_CERT/KEY`)
 //! when one is configured — the remote host only forwards TCP, so its sshd sees ciphertext. The
 //! remote bind decides how it is reached: `0.0.0.0:443` needs `GatewayPorts yes` and a free 443
 //! on that host; `127.0.0.1:<port>` sits behind a reverse proxy on that host, and there TLS ends

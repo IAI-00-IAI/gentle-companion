@@ -23,7 +23,7 @@ limpio.
 - **Actualizado: [Estado](architecture/state_es-ES.md).** `tlsSelfSigned` y
   `pairingHttps` son ahora settings persistidos, mismo patrón que `deviceBind`: el
   supervisor reescribe `daemon.json` desde el entorno propio de Pi, borrando cualquier
-  `PI_COMPANION_*` configurado solo ahí (el puerto HTTPS se apagó dos veces así).
+  `GENTLE_COMPANION_*` configurado solo ahí (el puerto HTTPS se apagó dos veces así).
 - **Actualizado: [Emparejamiento](flows/pairing_es-ES.md).** El QR puede apuntar a HTTPS
   cuando `pairingHttps` y el puerto TLS están ambos activos (`pairing_base`); el gemelo
   HTTPS de un origen permitido es aceptado.
@@ -36,7 +36,7 @@ limpio.
   `gentle-shell` para que la sesión sea visible para la UI de Companion.
 - **Actualizado: [Despliegue](operations/deployment_es-ES.md).** La ruta de host estático
   — `tools/publish-client.mjs`, `.nojekyll`, `BASE_PATH`, y el requerimiento de
-  `PI_COMPANION_ALLOWED_ORIGINS`.
+  `GENTLE_COMPANION_ALLOWED_ORIGINS`.
 - **Registrado, no resuelto:** un dispositivo revocado no re-renderiza su página sin un
   reload (verificado en un teléfono: inputs 0 antes, 2 después); la regla en
   `pairing-state.ts` es correcta, el renderizado está vencido.

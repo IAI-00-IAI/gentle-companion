@@ -92,7 +92,7 @@ session data, no activity.
 
 ## Data directory resolution
 
-`config.rs:146–175` resolves in order: `PI_COMPANION_HOME`, then
+`config.rs:146–175` resolves in order: `GENTLE_COMPANION_HOME`, then
 `GENTLE_PI_AGENT_HOME|PI_CODING_AGENT_DIR` plus `/pi-companion`, then
 `~/.pi/agent/pi-companion`. The extension resolves the same directory through
 `resolveCompanionHome` (`src/home.ts`), which is how the supervisor and the daemon agree on

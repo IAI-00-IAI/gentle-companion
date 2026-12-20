@@ -11,8 +11,8 @@ const definition: AutomationDefinition = {
 
 test('automation tool maps every action to the admin API and preserves argv', async () => {
   const originalFetch = globalThis.fetch;
-  const originalUrl = process.env.PI_COMPANION_URL;
-  process.env.PI_COMPANION_URL = 'ws://127.0.0.1:43721';
+  const originalUrl = process.env.GENTLE_COMPANION_URL;
+  process.env.GENTLE_COMPANION_URL = 'ws://127.0.0.1:43721';
   const calls: Array<{ url: string; method: string; body: unknown }> = [];
   globalThis.fetch = async (input, init) => {
     calls.push({ url: String(input), method: init?.method ?? 'GET', body: init?.body ? JSON.parse(String(init.body)) : undefined });
@@ -39,12 +39,12 @@ test('automation tool maps every action to the admin API and preserves argv', as
     await assert.rejects(executeAutomation({ action: 'update', id: 'id' }), /complete automation/);
     await assert.rejects(executeAutomation({ action: 'get' }), /requires id/);
     assert.equal(calls.length, count);
-    process.env.PI_COMPANION_URL = 'wss://example.com';
+    process.env.GENTLE_COMPANION_URL = 'wss://example.com';
     await assert.rejects(executeAutomation({ action: 'list' }), /local Companion admin/);
     assert.equal(calls.length, count);
   } finally {
     globalThis.fetch = originalFetch;
-    if (originalUrl === undefined) delete process.env.PI_COMPANION_URL; else process.env.PI_COMPANION_URL = originalUrl;
+    if (originalUrl === undefined) delete process.env.GENTLE_COMPANION_URL; else process.env.GENTLE_COMPANION_URL = originalUrl;
   }
 });
 
@@ -60,7 +60,7 @@ test('API failures and no-content responses are explicit', async () => {
 
 test('stdio MCP initializes and exposes the same tool without contacting or launching daemon', async () => {
   const child = spawn(process.execPath, ['--no-warnings', new URL('../src/automation-mcp.ts', import.meta.url).pathname], {
-    stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, PI_COMPANION_URL: 'ws://127.0.0.1:1' }
+    stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, GENTLE_COMPANION_URL: 'ws://127.0.0.1:1' }
   });
   let stdout = '', stderr = '';
   child.stdout.on('data', chunk => { stdout += chunk; });

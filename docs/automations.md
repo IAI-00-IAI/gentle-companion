@@ -89,7 +89,7 @@ Node >=22.17 can run the shipped stdio MCP server, without an MCP SDK dependency
 gentle-shell mcp add companion-automations -- node --experimental-strip-types --no-warnings /absolute/path/to/gentle-companion/src/automation-mcp.ts
 ```
 
-Other MCP clients can configure the same executable and arguments. The server exposes `companion_automation` with the same schema as the native extension tool. Configure only one surface if you want to avoid duplicate tools. It uses the default local admin address, overridable with `PI_COMPANION_URL=ws://127.0.0.1:PORT`; non-loopback management targets are rejected.
+Other MCP clients can configure the same executable and arguments. The server exposes `companion_automation` with the same schema as the native extension tool. Configure only one surface if you want to avoid duplicate tools. It uses the default local admin address, overridable with `GENTLE_COMPANION_URL=ws://127.0.0.1:PORT`; non-loopback management targets are rejected.
 
 ## HTTP API
 
@@ -102,6 +102,8 @@ Admin console:
 - `GET /api/automations/{id}/runs/{runId}` → run details including result.
 
 The paired-device surface requires valid device authentication and allowed Origin, and exposes only GET/start/stop. Mobile layout is a UI restriction, not a separate authentication role; local console API callers remain administrators.
+
+**Automations that run commands need a confirmation token.** The local console is loopback and carries no credential — any process on the machine can reach `127.0.0.1:43721` — so creating, changing or starting an automation that contains a `command` action (directly or as a precondition) requires a token the operator sets on the daemon: `GENTLE_COMPANION_AUTOMATION_TOKEN`. Requests send it in the `X-Companion-Automation-Token` header. Without the variable configured the door is closed: the console answers `403` naming the variable. Automations that only drive a `gentle-shell` turn are not gated, and neither is the paired-device surface (it already authenticates with the device token).
 
 ## Automatic archiving
 

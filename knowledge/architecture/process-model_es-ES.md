@@ -33,7 +33,7 @@ sequenceDiagram
   M->>M: tracing init (warn, pi_companion_server=info)
   M->>M: temp root, chmod 0700
   M->>C: load(data_dir) → state.json
-  M->>M: read PI_COMPANION_PUBLIC_URL, PI_COMPANION_ALLOWED_ORIGINS
+  M->>M: read GENTLE_COMPANION_PUBLIC_URL, GENTLE_COMPANION_ALLOWED_ORIGINS
   M->>S: AppState::new
   M->>L: build local_router + remote_router
   M->>L: bind admin 127.0.0.1:43721
@@ -68,10 +68,10 @@ extensión usa para comparar versiones sin arrancar un daemon.
 
 `remote_bind_addr()` (`:118–143`) resuelve la superficie de dispositivos en este orden:
 
-1. `PI_COMPANION_DEVICE_ADDR` — un host:port explícito, gana sobre todo lo demás.
+1. `GENTLE_COMPANION_DEVICE_ADDR` — un host:port explícito, gana sobre todo lo demás.
 2. `settings.device_bind` de `state.json` — validado al escribirse, así que un valor malo
    nunca llega al bind.
-3. El literal IP de `PI_COMPANION_PUBLIC_URL`, si lo tiene.
+3. El literal IP de `GENTLE_COMPANION_PUBLIC_URL`, si lo tiene.
 4. `127.0.0.1:43722` — el default seguro.
 
 El settings le gana al entorno a propósito: el supervisor reescribe el entorno del servicio

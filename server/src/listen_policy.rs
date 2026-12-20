@@ -6,7 +6,7 @@
 //! - **refused**: not used, replaced by the loopback default, and *said out loud*.
 //! - **needing resolution**: a name, resolved before it is judged.
 //!
-//! Previously all three were silent, so `PI_COMPANION_ADMIN_ADDR=localhost:44921` fell
+//! Previously all three were silent, so `GENTLE_COMPANION_ADMIN_ADDR=localhost:44921` fell
 //! back to `127.0.0.1:43721` and the only symptom was "already running" -- a message
 //! naming a cause that was not the cause.
 //!

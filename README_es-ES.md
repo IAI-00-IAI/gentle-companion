@@ -51,7 +51,7 @@ Gentle Shell usa el comando de paquete nativo, por lo que se aplica la misma car
 
 Usa `/remote-control` en cualquier sesión para alternar el compartir; `/remote-control on` y `/remote-control off` son alternativas explícitas. No se requiere `/companion` como prerequisito. `/companion` y `/companion off` permanecen como alias de compatibilidad.
 
-No es necesario ejecutar `gentle-companion-server` manualmente para una instalación normal de npm. El inicio manual del daemon es principalmente para desarrollo local, depuración o cuando se establece `PI_COMPANION_AUTOSTART=0`.
+No es necesario ejecutar `gentle-companion-server` manualmente para una instalación normal de npm. El inicio manual del daemon es principalmente para desarrollo local, depuración o cuando se establece `GENTLE_COMPANION_AUTOSTART=0`.
 
 ### Ejecutar el daemon por tu cuenta
 
@@ -69,7 +69,7 @@ Las mismas acciones están disponibles vía `npm run`:
     npm run daemon:stop       npm run daemon:restart
     npm run daemon:service:install    npm run daemon:service:uninstall    npm run daemon:service:status
 
-Orden de resolución del binario (en los tres scripts): `PI_COMPANION_SERVER` → `server/target/release/` → `server/target/debug/` → la descarga cacheada en el home de Companion → `PATH`. Una instalación npm normal no tiene `server/target/`, así que usá el binario cacheado o definí `PI_COMPANION_SERVER`.
+Orden de resolución del binario (en los tres scripts): `GENTLE_COMPANION_SERVER` → `server/target/release/` → `server/target/debug/` → la descarga cacheada en el home de Companion → `PATH`. Una instalación npm normal no tiene `server/target/`, así que usá el binario cacheado o definí `GENTLE_COMPANION_SERVER`.
 
 El daemon se niega a arrancar dos veces (sale cuando el puerto de administración está tomado), así que un arranque manual con el servicio ya corriendo es inofensivo: informa que otro daemon tiene el puerto.
 
@@ -143,7 +143,7 @@ El binario del daemon se resuelve en este orden:
 
 | Orden | Origen |
 |---|---|
-| 1 | PI_COMPANION_SERVER (sustitución explícita de ruta) |
+| 1 | GENTLE_COMPANION_SERVER (sustitución explícita de ruta) |
 | 2 | una compilación cargo dentro del checkout del paquete: la más reciente de server/target/release y server/target/debug |
 | 3 | descarga en caché: <companion home>/bin/<version>/ |
 | 4 | gentle-companion-server en PATH |
@@ -153,30 +153,38 @@ El binario del daemon se resuelve en este orden:
 
 Companion guarda su estado, ajustes, el registro de asociación y la caché del daemon bajo un directorio de Companion. El directorio se resuelve en este orden:
 
-1. `PI_COMPANION_HOME`, cuando está establecido (la sustitución completa, comportamiento sin cambios)
+1. `GENTLE_COMPANION_HOME`, cuando está establecido (la sustitución completa, comportamiento sin cambios)
 2. `<agent home>/pi-companion`, donde `<agent home>` proviene de:
    - `GENTLE_PI_AGENT_HOME`, cuando está establecido (valor por defecto del iniciador de Gentle Shell)
    - `PI_CODING_AGENT_DIR`, cuando está establecido (directorio de agente de Gentle Shell)
    - `~/.pi/agent`, de otro modo
 
-Por lo tanto, bajo Gentle Shell, Companion por defecto usa `<GENTLE_PI_AGENT_HOME>/pi-companion` en lugar de `~/.pi/agent/pi-companion`, mientras que `PI_COMPANION_HOME` siempre gana. El estado de asociación, los ajustes, la carpeta del servicio y la caché del binario del daemon siguen todos el mismo directorio.
+Por lo tanto, bajo Gentle Shell, Companion por defecto usa `<GENTLE_PI_AGENT_HOME>/gentle-companion` en lugar de `~/.pi/agent/gentle-companion`, mientras que `GENTLE_COMPANION_HOME` siempre gana.
 
-Para detener el daemon y eliminar el servicio del SO, primero establece `PI_COMPANION_SERVICE=0` para Gentle Shell, luego deshabilita el servicio por usuario: macOS `launchctl bootout gui/$(id -u)/dev.pi-companion.daemon` y elimina `~/Library/LaunchAgents/dev.pi-companion.daemon.plist`; Linux `systemctl --user disable --now pi-companion.service` y elimina `~/.config/systemd/user/pi-companion.service`; Windows `schtasks /End /TN "Pi Companion"` y luego `schtasks /Delete /TN "Pi Companion" /F`. La eliminación del paquete por sí sola no desinstala un servicio del SO. El supervisor/configuración vive en la carpeta `service/` del directorio del daemon.
+El directorio de datos por defecto era `<agent home>/pi-companion`. En el primer arranque con el nombre nuevo se **mueve** a `<agent home>/gentle-companion` y el movimiento se anuncia en stderr — pero sólo si el directorio viejo parece el de esta extensión (`state.json` con settings y devices, o una de nuestras carpetas). Un directorio `pi-companion` que parezca de otro se deja intacto y se sigue usando, con un aviso: puede pertenecer a otra extensión.
+
+**El LaunchAgent de macOS y la tarea programada de Windows se han renombrado** (`dev.gentle-companion.daemon`, `Gentle Companion`); al instalar se retira la etiqueta/tarea vieja, y `/companion uninstall` borra ambos nombres. **Ese código de instalador se escribió sin ventana de prueba en macOS ni Windows** — el feedback de usuarios de esos sistemas es bienvenido. El estado de asociación, los ajustes, la carpeta del servicio y la caché del binario del daemon siguen todos el mismo directorio.
+
+**Instalar el servicio de fondo por usuario es una elección explícita**: con `GENTLE_COMPANION_SERVICE=1` la extensión escribe, lo anuncia antes y lo arranca: `<companion home>/service/supervisor.mjs`, `<companion home>/service/daemon.json` y la unidad de servicio por usuario — Linux `~/.config/systemd/user/gentle-companion.service`, macOS `~/Library/LaunchAgents/dev.pi-companion.daemon.plist`, Windows la tarea programada `Pi Companion`. Sin pedirlo (lo predeterminado), el daemon corre despegado, y ambos caminos dicen lo que van a hacer antes de hacerlo.
+
+**Para quitarlo: `/companion uninstall`** (o `/companion uninstall --purge`, o `node tools/daemon-service.mjs uninstall`). Detiene el daemon, deshabilita y elimina la unidad, y borra el supervisor y `daemon.json`. **El directorio de datos de Companion — ajustes, emparejamientos, datos — se conserva** salvo que se pase `--purge`. La eliminación del paquete por sí sola no desinstala un servicio del SO.
 
 Variables de entorno opcionales (ninguna es requerida):
 
 | Variable | Efecto |
 |---|---|
-| PI_COMPANION_SERVER | usar este binario del daemon |
-| PI_COMPANION_URL | URL WebSocket del daemon (por defecto ws://127.0.0.1:43721); el autostart solo ocurre para URLs de loopback |
-| PI_COMPANION_AUTOSTART=0 | deshabilitar inicios/actualizaciones automáticos y la supervisión del inicio (no desinstala un servicio previamente registrado) |
-| PI_COMPANION_SERVICE=0 | usar inicio despegado en lugar de registrar un servicio de fondo (no desinstala un servicio existente) |
-| PI_COMPANION_QUOTAS=0 | deshabilitar las peticiones de límite de suscripción OAuth de Companion |
-| PI_COMPANION_PUBLIC_URL | lado del daemon: URL pública incorporada en los códigos QR de asociación |
-| PI_COMPANION_ALLOWED_ORIGINS | lado del daemon: orígenes de navegador adicionales, separados por comas, aceptados además de las direcciones de loopback y la URL pública |
-| PI_COMPANION_ADMIN_ADDR, PI_COMPANION_DEVICE_ADDR | lado del daemon: direcciones de escucha de loopback (por defecto `127.0.0.1:43721` / `127.0.0.1:43722`), para ejecutar un segundo daemon junto al habitual, por ejemplo, para capturas de pantalla. La extensión sigue buscando 43721 a menos que `PI_COMPANION_URL` apunte a otra parte |
-| GENTLE_PI_AGENT_HOME | el directorio de datos de Companion se convierte en `<GENTLE_PI_AGENT_HOME>/pi-companion`; Gentle Shell lo establece. Lo sobrescribe `PI_COMPANION_HOME` |
-| PI_CODING_AGENT_DIR | el directorio de datos de Companion se convierte en `<PI_CODING_AGENT_DIR>/pi-companion`; directorio de agente de Gentle Shell. Lo sobrescriben `PI_COMPANION_HOME`, `GENTLE_PI_AGENT_HOME` |
+| GENTLE_COMPANION_SERVER | usar este binario del daemon |
+| GENTLE_COMPANION_URL | URL WebSocket del daemon (por defecto ws://127.0.0.1:43721); el autostart solo ocurre para URLs de loopback |
+| GENTLE_COMPANION_AUTOSTART=0 | deshabilitar inicios/actualizaciones automáticos y la supervisión del inicio (no desinstala un servicio previamente registrado) |
+| GENTLE_COMPANION_SERVICE=1 | instalar y arrancar el servicio de fondo por usuario (opt-in explícito; por defecto el daemon corre despegado). Se quita con `/companion uninstall` |
+| GENTLE_COMPANION_QUOTAS=1 | optar por las peticiones de límite de suscripción OAuth de Companion (**apagado salvo con 1**) |
+| GENTLE_COMPANION_AUTOMATION_TOKEN | token de confirmación que la consola local debe enviar como `X-Companion-Automation-Token` para crear, cambiar o arrancar una automatización que ejecuta comandos; sin él configurado, esas automatizaciones se rechazan |
+| GENTLE_COMPANION_PUBLIC_URL | lado del daemon: URL pública incorporada en los códigos QR de asociación |
+| GENTLE_COMPANION_ALLOWED_ORIGINS | lado del daemon: orígenes de navegador adicionales, separados por comas, aceptados además de las direcciones de loopback y la URL pública |
+| GENTLE_COMPANION_ADMIN_ADDR, GENTLE_COMPANION_DEVICE_ADDR | lado del daemon: direcciones de escucha de loopback (por defecto `127.0.0.1:43721` / `127.0.0.1:43722`), para ejecutar un segundo daemon junto al habitual, por ejemplo, para capturas de pantalla. La extensión sigue buscando 43721 a menos que `GENTLE_COMPANION_URL` apunte a otra parte |
+| GENTLE_PI_AGENT_HOME | el directorio de datos de Companion se convierte en `<GENTLE_PI_AGENT_HOME>/gentle-companion`; Gentle Shell lo establece. Lo sobrescribe `GENTLE_COMPANION_HOME` |
+| PI_CODING_AGENT_DIR | el directorio de datos de Companion se convierte en `<PI_CODING_AGENT_DIR>/pi-companion`; directorio de agente de Gentle Shell. Lo sobrescriben `GENTLE_COMPANION_HOME`, `GENTLE_PI_AGENT_HOME` |
+**Todas las variables se llamaban antes `PI_COMPANION_*`.** Gana el nombre `GENTLE_COMPANION_*`; el viejo se sigue leyendo con un aviso de una línea en stderr, así una unidad o un perfil sin actualizar sigue funcionando.
 
 Administración local:
 
@@ -190,7 +198,7 @@ El escuchador remoto sigue siendo solo de loopback. Usa un túnel HTTPS autentic
 
 Establece la URL de dispositivo asociado alcanzable externamente antes de iniciar el daemon:
 
-    PI_COMPANION_PUBLIC_URL=https://companion.example.com gentle-companion-server
+    GENTLE_COMPANION_PUBLIC_URL=https://companion.example.com gentle-companion-server
 
 La URL pública configurada se usa para construir las invitaciones de asociación y es el origen del navegador que la superficie de dispositivos asociados acepta (ver Límite de seguridad).
 
@@ -232,7 +240,7 @@ Adjuntar archivos usa HTTP plano, por lo que sigue funcionando mientras el socke
 
 ## Asociación y dispositivos
 
-Para un host solo de terminal, ejecuta `npm run --silent pair` desde el directorio del paquete de Companion (el daemon debe estar ya en ejecución). Imprime un código único de asociación de uso único, un enlace de asociación y la hora de expiración sin abrir un navegador. Abre el enlace en el dispositivo o ingresa el código en su página de Asociación. Trata la invitación impresa como un secreto; usa la misma expiración, revocación y permisos de dispositivo que las invitaciones creadas desde el navegador. `PI_COMPANION_URL` puede sobrescribir la dirección de administración local; los destinos de administración remotos se rechazan.
+Para un host solo de terminal, ejecuta `npm run --silent pair` desde el directorio del paquete de Companion (el daemon debe estar ya en ejecución). Imprime un código único de asociación de uso único, un enlace de asociación y la hora de expiración sin abrir un navegador. Abre el enlace en el dispositivo o ingresa el código en su página de Asociación. Trata la invitación impresa como un secreto; usa la misma expiración, revocación y permisos de dispositivo que las invitaciones creadas desde el navegador. `GENTLE_COMPANION_URL` puede sobrescribir la dirección de administración local; los destinos de administración remotos se rechazan.
 
 La asociación es a nivel del daemon y no específica por sesión. Todo vive en la página **Dispositivos** de la consola local (puerto 43721):
 
@@ -247,7 +255,7 @@ Cada dispositivo asociado muestra un estado en vivo de **Conectado** / **Descone
 - **Desconectar**: termina las conexiones en vivo del dispositivo (código de cierre de WebSocket 4001). Sigue asociado y puede reconectar cuando su usuario lo elija.
 - **Revocar**: elimina su credencial y corta sus conexiones (código de cierre 4003). El dispositivo limpia su credencial guardada y debe escanear un código nuevo.
 
-Los dispositivos asociados (nombre, agente de usuario del navegador, horas de asociación y última vista, hash de la credencial) y los ajustes sobreviven a los reinicios del daemon. Se guardan en `~/.pi/agent/pi-companion/state.json`, creados con modo 0600 dentro de un directorio 0700 y reemplazados de forma atómica; un modo más permisivo encontrado al inicio se restringe. Sobrescribe el directorio con `PI_COMPANION_HOME`.
+Los dispositivos asociados (nombre, agente de usuario del navegador, horas de asociación y última vista, hash de la credencial) y los ajustes sobreviven a los reinicios del daemon. Se guardan en `~/.pi/agent/pi-companion/state.json`, creados con modo 0600 dentro de un directorio 0700 y reemplazados de forma atómica; un modo más permisivo encontrado al inicio se restringe. Sobrescribe el directorio con `GENTLE_COMPANION_HOME`.
 
 Un teléfono se asocia una vez con el daemon. Las sesiones individuales de Gentle Shell hacen opt-in usando `/remote-control`. Esta elección se guarda en el historial de sesiones de Gentle Shell: reanudar esa misma sesión restaura el compartir a menos que hayas usado `/remote-control off`. Las sesiones nuevas y los forks no heredan el opt-in de otra sesión. Después de actualizar desde 0.3.6 o versiones anteriores, habilita el compartir una vez para guardar esta elección; las versiones más antiguas no la registraban.
 
@@ -333,7 +341,7 @@ Cuando está habilitado, el daemon:
 - Reinicia el túnel cuando el daemon se reinicia con la opción habilitada.
 - Detiene el proceso del túnel y limpia la dirección guardada cuando el túnel se deshabilita.
 
-El puerto expuesto es la configuración **Puerto del túnel**. Déjalo en 0 para usar el puerto de dispositivo del daemon (`PI_COMPANION_DEVICE_ADDR`, por defecto `127.0.0.1:43722`); cambiar el puerto con el túnel habilitado reinicia el túnel. El túnel no cambia el puerto de administración de Companion.
+El puerto expuesto es la configuración **Puerto del túnel**. Déjalo en 0 para usar el puerto de dispositivo del daemon (`GENTLE_COMPANION_DEVICE_ADDR`, por defecto `127.0.0.1:43722`); cambiar el puerto con el túnel habilitado reinicia el túnel. El túnel no cambia el puerto de administración de Companion.
 
 La dirección Tailcat es sensible. Trátala como un código de asociación: otorga acceso a través del túnel, por lo que no la compartas públicamente ni la guardes en un repositorio.
 
@@ -358,7 +366,7 @@ Hoy el cliente se sirve por HTTP simple, y por eso una recarga fuera de la red f
 
 **Opción B — alojar el cliente en un sitio estático público.** Publicar la UI compilada (`server/web-dist/`) junto con `bridge/vendor/` en cualquier host estático HTTPS (GitHub Pages, Netlify, Cloudflare Pages, un object store con CDN). El teléfono abre entonces esa URL pública con la configuración del túnel en el fragmento, por ejemplo `https://ejemplo.com/companion/#tunnel=tc…&port=43722`, y nunca necesita la red del daemon para cargar la app. Requisitos:
 
-- El daemon debe aceptar ese origen. Agregalo a `PI_COMPANION_ALLOWED_ORIGINS` (separados por coma), o el WebSocket y la API responderán `403 Origin not allowed`.
+- El daemon debe aceptar ese origen. Agregalo a `GENTLE_COMPANION_ALLOWED_ORIGINS` (separados por coma), o el WebSocket y la API responderán `403 Origin not allowed`.
 - El túnel debe estar corriendo y su dirección debe ser alcanzable desde el teléfono, porque todas las peticiones viajan por él.
 - La compilación publicada hay que refrescarla cuando cambie la UI del daemon; ambas se versionan por separado.
 - Los archivos de la página son públicos — nunca pongas tokens ni direcciones en los archivos publicados, solo en el fragmento de la URL, que los navegadores no envían a los servidores.
@@ -380,7 +388,7 @@ Se activa en **Ajustes → Túnel** con:
 
 - **URL del relay** — el relay Portal que se usa, por ejemplo `https://relay.example.com`. Obligatoria para activarlo; vacía mantiene el portal apagado.
 - **Nombre del portal** — una etiqueta DNS como `companion`. El relay concede `https://<nombre>.<dominio-relay>/` si el nombre está libre; un nombre fijo mantiene la dirección del QR entre reinicios. Vacío pide uno aleatorio.
-- **Orígenes extra** (Ajustes) — una lista aceptada junto a `PI_COMPANION_ALLOWED_ORIGINS` para orígenes que la superficie de dispositivo debe admitir, por ejemplo un túnel HTTPS propio.
+- **Orígenes extra** (Ajustes) — una lista aceptada junto a `GENTLE_COMPANION_ALLOWED_ORIGINS` para orígenes que la superficie de dispositivo debe admitir, por ejemplo un túnel HTTPS propio.
 
 Al activarlo, el daemon lanza `portal expose 127.0.0.1:<puerto de dispositivo> --relays <relayUrl> --discovery=false --name <nombre> --identity-path <directorio de datos>/portal/identity.json --log-format json` como proceso hijo, igual que tailcat. Cuando el hijo registra `event=relay_status state=ready` en la salida estándar, la URL anunciada (`alias_url` si el nombre fue concedido; si no `public_url`) se escribe en **Dirección pública**: el QR de emparejamiento y las invitaciones la usan y la superficie de dispositivo acepta su origen. Al apagar el portal se detiene el hijo y se limpia esa dirección pública si la había fijado el portal.
 
@@ -448,11 +456,11 @@ Desde la máquina donde quieres usar la consola (un portátil, o el mismo PC):
 ssh -L 8443:127.0.0.1:43722 user@la-maquina-del-companion
 ```
 
-y abre `http://127.0.0.1:8443`. La superficie de dispositivo responde **sólo si su origen está admitido**, así que añade ese origen en **Ajustes → Orígenes extra** (o `PI_COMPANION_ALLOWED_ORIGINS=http://127.0.0.1:8443`). En HTTP plano no hay service worker, ni instalación, ni notificaciones; para HTTPS pon un certificado real delante — o usa el propio listener TLS del daemon como destino del reenvío (`ssh -L 8443:127.0.0.1:43723 …` con `PI_COMPANION_TLS_CERT/KEY` configurado en el daemon) y abre `https://`.
+y abre `http://127.0.0.1:8443`. La superficie de dispositivo responde **sólo si su origen está admitido**, así que añade ese origen en **Ajustes → Orígenes extra** (o `GENTLE_COMPANION_ALLOWED_ORIGINS=http://127.0.0.1:8443`). En HTTP plano no hay service worker, ni instalación, ni notificaciones; para HTTPS pon un certificado real delante — o usa el propio listener TLS del daemon como destino del reenvío (`ssh -L 8443:127.0.0.1:43723 …` con `GENTLE_COMPANION_TLS_CERT/KEY` configurado en el daemon) y abre `https://`.
 
 ### 2. Ya tienes una red privada (Tailscale, WireGuard, LAN)
 
-No hace falta túnel alguno: pon `deviceBind` (Ajustes → Bind de dispositivo) a la dirección de esa interfaz y **Ajustes → Dirección pública** a la URL con la que llegas, por ejemplo `http://100.64.0.5:43722`. La superficie de dispositivo admite ese origen; Tailscale/WireGuard mantienen el tráfico privado. Es la misma receta que el plan de métodos de conexión (`odd/plans/connection-methods.md`) describe como Tailscale/red privada.
+No hace falta túnel alguno: pon `deviceBind` (Ajustes → Bind de dispositivo) a la dirección de esa interfaz y **Ajustes → Dirección pública** a la URL con la que llegas, por ejemplo `http://100.64.0.5:43722`. La superficie de dispositivo admite ese origen; Tailscale/WireGuard mantienen el tráfico privado. Es la misma receta que el [plan de métodos de conexión](docs/connection-methods_es-ES.md) describe como Tailscale/red privada.
 
 ### 3. Hacia fuera: el túnel SSH inverso (`ssh -R`) desde Ajustes → Túnel
 
@@ -474,7 +482,7 @@ ssh -N -T -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ExitOnForwardF
     [-p <sshPort>] [-i <sshKeyPath>] -R <sshRemoteBind>:127.0.0.1:<destino> <sshUser>@<sshHost>
 ```
 
-**Dónde termina el TLS:** en el propio listener HTTPS del daemon cuando hay `PI_COMPANION_TLS_CERT/KEY` (o el interruptor autofirmado) — el destino es entonces el puerto HTTPS (puerto de dispositivo + 1, o `PI_COMPANION_TLS_PORT`) y el `sshd` del VPS sólo reenvía bytes TCP: ve texto cifrado. Eso requiere `GatewayPorts yes` en el `sshd_config` del VPS y el puerto remoto libre (`0.0.0.0:443`). Si el 443 del VPS ya está ocupado, haz el bind en loopback (`127.0.0.1:43723`) y pon delante nginx/Caddy con el certificado en el VPS: ahí el TLS termina en ese proxy y el destino es el puerto de dispositivo en plano.
+**Dónde termina el TLS:** en el propio listener HTTPS del daemon cuando hay `GENTLE_COMPANION_TLS_CERT/KEY` (o el interruptor autofirmado) — el destino es entonces el puerto HTTPS (puerto de dispositivo + 1, o `GENTLE_COMPANION_TLS_PORT`) y el `sshd` del VPS sólo reenvía bytes TCP: ve texto cifrado. Eso requiere `GatewayPorts yes` en el `sshd_config` del VPS y el puerto remoto libre (`0.0.0.0:443`). Si el 443 del VPS ya está ocupado, haz el bind en loopback (`127.0.0.1:43723`) y pon delante nginx/Caddy con el certificado en el VPS: ahí el TLS termina en ese proxy y el destino es el puerto de dispositivo en plano.
 
 **Claves y comprobación de host**: `BatchMode=yes` significa que no hay pregunta de contraseña: hace falta una clave o `ssh-agent`. `StrictHostKeyChecking=accept-new` fija la clave del host al primer contacto y rechaza un cambio en el fichero known-hosts estándar; si lo prefieres, pré-siémbralo con `ssh-keyscan <host> >> ~/.ssh/known_hosts`.
 
@@ -513,7 +521,7 @@ La página **Configuración → General** proporciona apariencia y permisos de d
 | Ajuste | Por defecto | Notas |
 |---|---|---|
 | Tema | Sistema | Claro, oscuro o seguir al SO. Guardado por navegador. |
-| Dirección pública | vacío | La URL del túnel / proxy inverso incorporada en los códigos de asociación. `PI_COMPANION_PUBLIC_URL` lo sobrescribe y bloquea el campo. |
+| Dirección pública | vacío | La URL del túnel / proxy inverso incorporada en los códigos de asociación. `GENTLE_COMPANION_PUBLIC_URL` lo sobrescribe y bloquea el campo. |
 | Vida del código de asociación | 5 minutos | 1 a 60. |
 | Archivo más grande | 25 MB | 1 a 100 MB por subida. |
 | Tipos de archivo permitidos | cualquier | Lista blanca de MIME opcional como `image/*, application/pdf`. Las subidas fuera de ella reciben HTTP 415. |
@@ -784,7 +792,7 @@ El diseño sigue algunas reglas innegociables:
 - solo el escuchador remoto debería estar detrás de un túnel
 - las invitaciones de asociación son de uso único y caducan después de cinco minutos; los códigos cortos incorrectos se acotan
 - los secretos de los dispositivos asociados se guardan solo como hashes SHA-256, en un archivo de estado 0600
-- comprobaciones estrictas de Origin: la superficie de dispositivos asociados acepta actualizaciones de WebSocket y POST/DELETE solo desde su propia dirección de loopback, la URL pública o `PI_COMPANION_ALLOWED_ORIGINS`, y rechaza cualquier Origin extranjero; la consola acepta solo su propio origen de loopback, por lo que una página web no puede operar Gentle Shell a través de ella
+- comprobaciones estrictas de Origin: la superficie de dispositivos asociados acepta actualizaciones de WebSocket y POST/DELETE solo desde su propia dirección de loopback, la URL pública o `GENTLE_COMPANION_ALLOWED_ORIGINS`, y rechaza cualquier Origin extranjero; la consola acepta solo su propio origen de loopback, por lo que una página web no puede operar Gentle Shell a través de ella
 - los dispositivos remotos solo ven sesiones con remoteEnabled=true
 - las subidas se colocan solo en sandboxes de sesión creados por el daemon, dentro del límite de tamaño y la lista blanca de MIME opcional
 - la eliminación de archivos se basa en ID y se verifica el límite

@@ -1,11 +1,16 @@
 name: CI
 
-# Runs only for release tags (vX.Y.Z), not on every commit or pull request.
-# Use workflow_dispatch to run it manually.
+# Runs on every push to a branch and on pull requests, and on the release tags
+# (vX.Y.Z); workflow_dispatch runs it by hand. Publishing (binaries for the
+# three platforms, the GitHub release and npm) stays in release.yml, which
+# only runs for tags.
 on:
   push:
+    branches:
+      - "**"
     tags:
       - "v*.*.*"
+  pull_request:
   workflow_dispatch:
 
 jobs:

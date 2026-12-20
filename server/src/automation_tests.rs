@@ -1,4 +1,23 @@
 use super::*;
+
+/// The automation-token gate is on in production; the tests that do not exercise the gate run
+/// with a token configured once for the binary and send it through `with_token`.
+fn command_token() -> &'static str {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| unsafe {
+        std::env::set_var("GENTLE_COMPANION_AUTOMATION_TOKEN", "test-automation-token");
+    });
+    "test-automation-token"
+}
+
+fn with_token(mut request: HttpRequest<Body>) -> HttpRequest<Body> {
+    command_token();
+    request.headers_mut().insert(
+        "x-companion-automation-token",
+        axum::http::HeaderValue::from_static("test-automation-token"),
+    );
+    request
+}
 fn definition() -> Value {
     json!({"name":"Example","enabled":true,"actions":[{"type":"command","command":"echo","args":["hello"]}],"schedule":null})
 }
@@ -16,7 +35,7 @@ async fn automation_crud_persists_and_remote_is_read_start_stop_only() {
     let (_, token) = pair(&state).await;
     let (status, text) = call(
         &local,
-        post_json("/api/automations", Some(CONSOLE_ORIGIN), definition()),
+        with_token(post_json("/api/automations", Some(CONSOLE_ORIGIN), definition())),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{text}");
@@ -78,7 +97,7 @@ async fn automation_rejects_invalid_dsl() {
         assert_eq!(
             call(
                 &local,
-                post_json("/api/automations", Some(CONSOLE_ORIGIN), d)
+                with_token(post_json("/api/automations", Some(CONSOLE_ORIGIN), d))
             )
             .await
             .0,
@@ -159,29 +178,29 @@ async fn stopping_command_run_is_recorded() {
     let d = json!({"name":"Sleep","enabled":true,"actions":[{"type":"command","command":"sleep","args":["30"]}]});
     let (_, text) = call(
         &local,
-        post_json("/api/automations", Some(CONSOLE_ORIGIN), d),
+        with_token(post_json("/api/automations", Some(CONSOLE_ORIGIN), d)),
     )
     .await;
     let d: Value = serde_json::from_str(&text).unwrap();
     let id = d["id"].as_str().unwrap();
     let (_, text) = call(
         &local,
-        post_json(
+        with_token(post_json(
             &format!("/api/automations/{id}/start"),
             Some(CONSOLE_ORIGIN),
             json!({}),
-        ),
+        )),
     )
     .await;
     let run: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(
         call(
             &local,
-            post_json(
+            with_token(post_json(
                 &format!("/api/automations/{id}/start"),
                 Some(CONSOLE_ORIGIN),
                 json!({})
-            )
+            ))
         )
         .await
         .0,
@@ -190,11 +209,11 @@ async fn stopping_command_run_is_recorded() {
     assert_eq!(
         call(
             &local,
-            post_json(
+            with_token(post_json(
                 &format!("/api/automations/{id}/stop"),
                 Some(CONSOLE_ORIGIN),
                 json!({})
-            )
+            ))
         )
         .await
         .0,
@@ -223,7 +242,7 @@ async fn command_run_finishes_with_output() {
     let local = local_router(state.clone());
     let (status, text) = call(
         &local,
-        post_json("/api/automations", Some(CONSOLE_ORIGIN), definition()),
+        with_token(post_json("/api/automations", Some(CONSOLE_ORIGIN), definition())),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -231,11 +250,11 @@ async fn command_run_finishes_with_output() {
     let id = d["id"].as_str().unwrap();
     let (status, text) = call(
         &local,
-        post_json(
+        with_token(post_json(
             &format!("/api/automations/{id}/start"),
             Some(CONSOLE_ORIGIN),
             json!({}),
-        ),
+        )),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{text}");
@@ -268,7 +287,7 @@ async fn disabled_manual_run_skips_failed_precondition_but_finalizes() {
     let d = json!({"name":"Finalize", "enabled":false,"schedule":"* * * * *","preconditions":[{"type":"command","command":"false","args":[]}],"actions":[{"type":"command","command":"echo","args":["MUST_NOT_RUN"]}],"postActions":[{"type":"command","command":"echo","args":["CLEANUP_RAN"]}]});
     let (_, text) = call(
         &local,
-        post_json("/api/automations", Some(CONSOLE_ORIGIN), d),
+        with_token(post_json("/api/automations", Some(CONSOLE_ORIGIN), d)),
     )
     .await;
     let d: Value = serde_json::from_str(&text).unwrap();
@@ -342,7 +361,7 @@ async fn scheduler_deduplicates_and_restart_marks_unfinished_runs_failed() {
     let d = json!({"name":"Scheduled", "enabled":true,"schedule":"* * * * *","actions":[{"type":"command","command":"sleep","args":["30"]}]});
     let (_, text) = call(
         &local,
-        post_json("/api/automations", Some(CONSOLE_ORIGIN), d),
+        with_token(post_json("/api/automations", Some(CONSOLE_ORIGIN), d)),
     )
     .await;
     let d: Value = serde_json::from_str(&text).unwrap();
@@ -387,4 +406,78 @@ async fn scheduler_deduplicates_and_restart_marks_unfinished_runs_failed() {
     );
     automation::cancel_all(&state).await;
     fs::remove_dir_all(&state.data_dir).await.unwrap();
+}
+
+#[test]
+fn the_command_gate_refuses_without_a_configured_token_and_compares_in_constant_time_shape() {
+    let none = HeaderMap::new();
+    let error = crate::automation::confirm_command_automation_with(&none, None).expect_err("no token configured must refuse");
+    assert_eq!(error.0, StatusCode::FORBIDDEN);
+    assert!(error.1.contains("GENTLE_COMPANION_AUTOMATION_TOKEN"), "the refusal names the variable: {}", error.1);
+
+    let error = crate::automation::confirm_command_automation_with(&none, Some("s3cret".into())).expect_err("no header must refuse");
+    assert_eq!(error.0, StatusCode::FORBIDDEN);
+    let mut wrong = HeaderMap::new();
+    wrong.insert("x-companion-automation-token", axum::http::HeaderValue::from_static("wrong"));
+    assert_eq!(crate::automation::confirm_command_automation_with(&wrong, Some("s3cret".into())).unwrap_err().0, StatusCode::FORBIDDEN);
+    let mut right = HeaderMap::new();
+    right.insert("x-companion-automation-token", axum::http::HeaderValue::from_static("s3cret"));
+    assert!(crate::automation::confirm_command_automation_with(&right, Some("s3cret".into())).is_ok());
+}
+
+#[tokio::test]
+async fn an_automation_that_runs_commands_needs_the_token_but_a_shell_turn_does_not() {
+    command_token();
+    let state = test_state();
+    let local = local_router(state.clone());
+
+    // A command automation without the header: refused before anything is stored.
+    let (status, body) = call(&local, post_json("/api/automations", Some(CONSOLE_ORIGIN), definition())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("Automation token"), "{body}");
+    let (_, listed) = call(&local, get("/api/automations", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(serde_json::from_str::<Value>(&listed).unwrap()["automations"].as_array().unwrap().len(), 0, "nothing stored on refusal: {listed}");
+
+    // The same automation with the token: accepted.
+    let (status, body) = call(&local, with_token(post_json("/api/automations", Some(CONSOLE_ORIGIN), definition()))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let stored: Value = serde_json::from_str(&body).unwrap();
+    let id = stored["id"].as_str().unwrap();
+
+    // Starting it without the token is refused too: the stored definition still needs the gate.
+    let (status, body) = call(
+        &local,
+        post_json(&format!("/api/automations/{id}/start"), Some(CONSOLE_ORIGIN), json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (_, runs) = call(&local, get(&format!("/api/automations/{id}/runs"), Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(serde_json::from_str::<Value>(&runs).unwrap()["runs"].as_array().unwrap().len(), 0, "nothing launched on refusal: {runs}");
+
+    // A gentle-shell turn (no command) is not gated.
+    let turn = json!({"name":"Turn","enabled":false,"actions":[{"type":"gentle-shell","prompt":"Review changes","cwd":"/tmp"}],"schedule":null});
+    let (status, body) = call(&local, post_json("/api/automations", Some(CONSOLE_ORIGIN), turn)).await;
+    assert_eq!(status, StatusCode::OK, "a shell-turn automation needs no token: {body}");
+
+    fs::remove_dir_all(&state.data_dir).await.ok();
+}
+
+/// A `command` that only appears as a finalizer still runs commands: the gate covers it too.
+#[tokio::test]
+async fn a_command_in_post_actions_is_gated_like_the_others() {
+    command_token();
+    let state = test_state();
+    let local = local_router(state.clone());
+    let finalizer = json!({
+        "name": "Cleanup",
+        "enabled": false,
+        "actions": [{"type": "gentle-shell", "prompt": "Do the thing", "cwd": "/tmp"}],
+        "postActions": [{"type": "command", "command": "echo", "args": ["cleanup"]}],
+        "schedule": null
+    });
+    let (status, body) = call(&local, post_json("/api/automations", Some(CONSOLE_ORIGIN), finalizer.clone())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "a command finalizer needs the token: {body}");
+    let (status, body) = call(&local, with_token(post_json("/api/automations", Some(CONSOLE_ORIGIN), finalizer))).await;
+    assert_eq!(status, StatusCode::OK, "with the token it is accepted: {body}");
+    fs::remove_dir_all(&state.data_dir).await.ok();
 }

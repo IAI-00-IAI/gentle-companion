@@ -1,5 +1,96 @@
 import type { Automation, AutomationDraft, AutomationRun } from './types.ts';
 
+/**
+ * The console's half of the daemon's automation gate (`server/src/automation.rs:373-410`).
+ *
+ * The local console has no credential, so creating, changing or starting an automation that
+ * **runs a command** needs the token the operator configured on the daemon
+ * (`GENTLE_COMPANION_AUTOMATION_TOKEN`), sent in `X-Companion-Automation-Token` on
+ * `POST /api/automations`, `PUT /api/automations/{id}` and `POST /api/automations/{id}/start`.
+ */
+export const AUTOMATION_TOKEN_HEADER = 'X-Companion-Automation-Token';
+
+/**
+ * Where the console keeps the token: `sessionStorage`, because it lives in the tab that typed it
+ * and a reload there keeps it, while a new tab, a closed browser or another origin does not.
+ */
+export const AUTOMATION_TOKEN_KEY = 'gentle-companion-automation-token';
+
+/** The `Storage` members these helpers use, so a test can pass its own and never the browser's. */
+type TokenStore = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
+
+/** One step runs a command when it is a JSON object whose `type` is `command`. */
+function stepRunsCommand(value: unknown): boolean {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value) && (value as { type?: unknown }).type === 'command';
+}
+
+/**
+ * Whether the daemon will ask for the token for this draft: it chains `preconditions` and
+ * `actions` (`server/src/automation.rs:373`), and an automation that only drives a Gentle Shell
+ * turn is not gated. Finalizers are not part of that chain, so asking for a token the daemon
+ * never checks would be noise.
+ *
+ * Tolerant on purpose: steps arrive from a textarea, so a `null`, a string or an array still
+ * being edited is simply not a command yet.
+ */
+export function draftRunsCommands(draft: { preconditions?: unknown[]; actions?: unknown[]; postActions?: unknown[] } | null | undefined): boolean {
+  return [...(draft?.preconditions ?? []), ...(draft?.actions ?? []), ...(draft?.postActions ?? [])].some(stepRunsCommand);
+}
+
+/**
+ * The request headers for a token, or none. A blank token sends **no** header: an empty
+ * `X-Companion-Automation-Token` is not a credential, and sending one anyway would look like a
+ * configured console that keeps failing.
+ */
+export function automationTokenHeaders(token: string | null | undefined): Record<string, string> {
+  const value = (token ?? '').trim();
+  return value ? { [AUTOMATION_TOKEN_HEADER]: value } : {};
+}
+
+/** The stored token, or `''` when the tab has none or storage is blocked. */
+export function readAutomationToken(storage: Pick<TokenStore, 'getItem'> | null | undefined): string {
+  try {
+    return (storage?.getItem(AUTOMATION_TOKEN_KEY) ?? '').trim();
+  } catch {
+    // Private modes and blocked storage throw instead of returning null; a console that cannot
+    // remember the token must still be able to send it.
+    return '';
+  }
+}
+
+/** Remember the token for this tab; an emptied field forgets it rather than storing `''`. */
+export function rememberAutomationToken(storage: Pick<TokenStore, 'setItem' | 'removeItem'> | null | undefined, value: string): string {
+  const token = value.trim();
+  try {
+    if (token) storage?.setItem(AUTOMATION_TOKEN_KEY, token);
+    else storage?.removeItem(AUTOMATION_TOKEN_KEY);
+  } catch {
+    // Storage is a convenience: the field still holds the value for this submit.
+  }
+  return token;
+}
+
+/** The token this tab holds. */
+export function storedAutomationToken(): string {
+  return readAutomationToken(typeof sessionStorage === 'undefined' ? null : sessionStorage);
+}
+
+/** Remember the token in this tab and give back the value actually kept. */
+export function rememberAutomationTokenForTab(value: string): string {
+  return rememberAutomationToken(typeof sessionStorage === 'undefined' ? null : sessionStorage, value);
+}
+
+/**
+ * The daemon's own refusal sentence when this failure is the automation gate, `null` otherwise.
+ *
+ * Shown verbatim, never translated or paraphrased: the daemon's 403 is the truth, and only it
+ * knows whether the token was missing, wrong, or the variable was not configured at all.
+ */
+export function automationTokenRefusal(error: unknown): string | null {
+  if (!(error instanceof Error) || (error as { status?: unknown }).status !== 403) return null;
+  return error.message.trim() ? error.message : null;
+}
+
 export function automationTriggerState(automation: Pick<Automation, 'schedule' | 'enabled'> | null): { label: string; description: string } {
   if (!automation?.schedule) {
     return {

@@ -2,6 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Type } from "typebox";
 import { formatAnswers, toQuestions } from "./ask.js";
 import { CompanionBridge } from "./bridge.js";
+import { envRenamed } from "./env.ts";
 import { adminHttpUrl, ensureDaemon } from "./daemon.js";
 import { ProviderQuotaPoller, providerError } from "./provider-status.ts";
 import { DESKTOP_FEED_TOOL, desktopFeedPath, desktopFeedStamp, readDesktopFeed } from "./background-feed.ts";
@@ -83,7 +84,7 @@ export default function companionExtension(pi: ExtensionAPI) {
   let daemonMonitor: ReturnType<typeof setInterval> | undefined;
   let desktopFeedPoller: ReturnType<typeof setInterval> | undefined;
   const checkDaemon = (ctx: ExtensionContext) => {
-    if (process.env.PI_COMPANION_AUTOSTART === "0") return Promise.resolve(false);
+    if (envRenamed("GENTLE_COMPANION_AUTOSTART", "PI_COMPANION_AUTOSTART") === "0") return Promise.resolve(false);
     if (!daemonCheck) {
       daemonCheck = ensureDaemon((message, level = "info") => {
         // Background startup should not interrupt the user unless something fails.
@@ -270,7 +271,7 @@ export default function companionExtension(pi: ExtensionAPI) {
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       // Daemon-owned RPC runs relay supported extension UI dialogs, not a second bridge.
       // Normal sessions still require explicit /companion activation.
-      if (ctx?.mode === "rpc" && process.env.PI_COMPANION_AUTOMATION_RUN_ID) {
+      if (ctx?.mode === "rpc" && envRenamed("GENTLE_COMPANION_AUTOMATION_RUN_ID", "PI_COMPANION_AUTOMATION_RUN_ID")) {
         const items = params.questions?.length ? params.questions : params.question ? [{ question: params.question, options: params.options }] : [];
         if (!items.length) return { content: [{ type: "text", text: "Provide `question` or `questions`." }], details: { questions: [], answers: null } };
         const questions = toQuestions(items);
@@ -400,8 +401,21 @@ export default function companionExtension(pi: ExtensionAPI) {
   }
 
   pi.registerCommand("companion", {
-    description: "Enable Pi Companion for this session and show the dashboard address (`/companion off` to stop sharing)",
-    handler: async (args, ctx) => setSharing(args.trim().toLowerCase() !== "off", ctx)
+    description:
+      "Enable Companion for this session and show the dashboard address (`/companion off` to stop sharing, " +
+      "`/companion uninstall [--purge]` to remove the background service and daemon)",
+    handler: async (args, ctx) => {
+      const mode = args.trim().toLowerCase();
+      if (mode === "uninstall" || mode === "uninstall --purge") {
+        const { uninstallBackgroundService } = await import("./background-service.ts");
+        const result = await uninstallBackgroundService({ purge: mode.endsWith("--purge") });
+        const removed = result.removed.length ? result.removed.join(", ") : "nothing it could find";
+        const kept = result.kept.length ? " Kept: " + result.kept.join(", ") + "." : "";
+        ctx.ui.notify("Companion uninstall removed: " + removed + "." + kept, "info");
+        return;
+      }
+      await setSharing(mode !== "off", ctx);
+    }
   });
 
   pi.registerCommand("remote-control", {

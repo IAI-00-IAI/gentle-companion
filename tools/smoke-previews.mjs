@@ -27,7 +27,7 @@ let binary = 'server/target/debug/gentle-companion-server';
 if (process.platform === 'win32') binary += '.exe';
 if (process.env.COMPANION_BINARY) binary = process.env.COMPANION_BINARY;
 const daemon = spawn(binary, [], {
-  env: { ...process.env, PI_COMPANION_HOME: home, PI_COMPANION_ADMIN_ADDR: `127.0.0.1:${admin.port}`, PI_COMPANION_DEVICE_ADDR: `127.0.0.1:${device.port}` },
+  env: { ...process.env, GENTLE_COMPANION_HOME: home, GENTLE_COMPANION_ADMIN_ADDR: `127.0.0.1:${admin.port}`, GENTLE_COMPANION_DEVICE_ADDR: `127.0.0.1:${device.port}` },
   stdio: ['ignore', 'pipe', 'pipe']
 });
 let daemonLog = '';

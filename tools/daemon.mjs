@@ -8,6 +8,7 @@
 // precedence of src/home.ts, without depending on TypeScript at runtime.
 
 import { spawn, execFile } from "node:child_process";
+import { envRenamed } from "./env.mjs";
 import { closeSync, existsSync, openSync, readFileSync, readlinkSync, renameSync, statSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
@@ -29,18 +30,18 @@ function die(msg) {
 }
 
 export function adminHttpUrl() {
-  const ws = process.env.PI_COMPANION_URL ?? DEFAULT_URL;
+  const ws = envRenamed('GENTLE_COMPANION_URL', 'PI_COMPANION_URL') ?? DEFAULT_URL;
   return ws.replace(/^ws/, "http").replace(/\/$/, "");
 }
 
 export function resolveCompanionHome() {
-  const explicit = process.env.PI_COMPANION_HOME;
+  const explicit = envRenamed('GENTLE_COMPANION_HOME', 'PI_COMPANION_HOME');
   if (explicit) return resolve(explicit);
   const agentHome =
     process.env.GENTLE_PI_AGENT_HOME ||
     process.env.PI_CODING_AGENT_DIR ||
     join(homedir(), ".pi", "agent");
-  return join(agentHome, "pi-companion");
+  return join(agentHome, "gentle-companion");
 }
 
 export function packageVersion() {
@@ -95,7 +96,7 @@ function onPath() {
 
 /**
  * Binary resolution order (same precedence as resolveDaemonBinary in src/daemon.ts):
- * 1. PI_COMPANION_SERVER (explicit override)
+ * 1. GENTLE_COMPANION_SERVER (explicit override)
  * 2. local cargo build: release, then debug as a fallback (release wins regardless of mtime)
  * 3. cached release download: <companion home>/cache/<version>/
  * 4. gentle-companion-server on PATH
@@ -111,7 +112,7 @@ function openDaemonLog() {
 }
 
 export function resolveDaemonBinary(root = PACKAGE_ROOT) {
-  if (process.env.PI_COMPANION_SERVER) return process.env.PI_COMPANION_SERVER;
+  return envRenamed('GENTLE_COMPANION_SERVER', 'PI_COMPANION_SERVER') ?? undefined;
 
   for (const profile of ["release", "debug"]) {
     const candidate = join(root, "server", "target", profile, EXE);
@@ -281,7 +282,7 @@ async function actionStart() {
       binary: null,
       url: adminHttpUrl().replace(/^http/, "ws"),
       error:
-        "no daemon binary found. Set PI_COMPANION_SERVER, build server/target/release, or install gentle-companion-server on PATH"
+        "no daemon binary found. Set GENTLE_COMPANION_SERVER, build server/target/release, or install gentle-companion-server on PATH"
     };
   }
 

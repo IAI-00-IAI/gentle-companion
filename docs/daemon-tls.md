@@ -25,7 +25,7 @@ tunnel when the daemon is not reachable directly.
 
 ### Self-signed certificate (quickest)
 
-    PI_COMPANION_TLS_SELF_SIGNED=1 gentle-companion-server
+    GENTLE_COMPANION_TLS_SELF_SIGNED=1 gentle-companion-server
 
 The daemon generates `<companion home>/tls/cert.pem` and `key.pem` on first start
 (key mode `0600`), reuses them afterwards so the fingerprint stays stable, and prints:
@@ -37,7 +37,7 @@ The daemon generates `<companion home>/tls/cert.pem` and `key.pem` on first star
 
 ### Your own certificate
 
-    PI_COMPANION_TLS_CERT=/path/cert.pem PI_COMPANION_TLS_KEY=/path/key.pem gentle-companion-server
+    GENTLE_COMPANION_TLS_CERT=/path/cert.pem GENTLE_COMPANION_TLS_KEY=/path/key.pem gentle-companion-server
 
 Both variables are required: setting only one makes the daemon refuse to start and
 name the missing variable, rather than silently serving HTTP while the user believes
@@ -45,7 +45,7 @@ TLS is on.
 
 ### Port
 
-`PI_COMPANION_TLS_PORT` overrides the HTTPS port. It defaults to the device port plus
+`GENTLE_COMPANION_TLS_PORT` overrides the HTTPS port. It defaults to the device port plus
 one, so it never collides with the tunnel.
 
 ## What the certificate covers

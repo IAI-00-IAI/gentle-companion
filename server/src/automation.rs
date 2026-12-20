@@ -368,21 +368,66 @@ pub async fn initialize(state: &AppState) -> ApiResult<()> {
     }
     Ok(())
 }
+/// Whether this automation runs a **command** (directly, or as a precondition). An automation
+/// that only drives a gentle-shell turn is not gated; one that schedules commands is.
+fn runs_commands(d: &Definition) -> bool {
+    d.actions.iter().chain(d.preconditions.iter()).chain(d.post_actions.iter()).any(|a| matches!(a, Action::Command { .. }))
+}
+
+/// The local console has no credential: any process on the machine can reach `127.0.0.1:43721`.
+/// So creating, changing or starting an automation that runs commands needs a token the
+/// operator configured on the daemon (`GENTLE_COMPANION_AUTOMATION_TOKEN`), sent in the
+/// `X-Companion-Automation-Token` header. Without the variable configured the door is closed:
+/// failing open for a missing configuration is how a "security feature" protects nothing.
+fn confirm_command_automation(headers: &HeaderMap) -> ApiResult<()> {
+    let expected = crate::env_names::var("GENTLE_COMPANION_AUTOMATION_TOKEN")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    confirm_command_automation_with(headers, expected)
+}
+
+/// The gate itself, with the expected token passed in: testable without mutating the process
+/// environment of every other concurrent test.
+pub(crate) fn confirm_command_automation_with(headers: &HeaderMap, expected: Option<String>) -> ApiResult<()> {
+    let Some(expected) = expected else {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Automations that run commands need a confirmation token. Set GENTLE_COMPANION_AUTOMATION_TOKEN on the \
+             daemon and send it in the X-Companion-Automation-Token header."
+                .to_string(),
+        ));
+    };
+    let given = headers
+        .get("x-companion-automation-token")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    if ring::constant_time::verify_slices_are_equal(given.as_bytes(), expected.as_bytes()).is_ok() {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::FORBIDDEN,
+            "Automation token required to create, change or start an automation that runs commands.".to_string(),
+        ))
+    }
+}
+
 pub fn router(remote: bool) -> Router<AppState> {
     let router = Router::new()
         .route("/api/automations", get(list))
         .route("/api/automations/{id}", get(detail))
-        .route("/api/automations/{id}/start", post(start))
         .route("/api/automations/{id}/stop", post(stop))
         .route("/api/automations/{id}/runs", get(runs))
         .route("/api/automations/{id}/runs/{run}", get(run_detail));
     if remote {
-        router
+        // The paired-device surface is already authenticated by its bearer token; the command
+        // confirmation token guards the **console**, which is loopback and carries no credential.
+        router.route("/api/automations/{id}/start", post(start_remote))
     } else {
-        router.route("/api/automations", post(create)).route(
-            "/api/automations/{id}",
-            axum::routing::put(update).delete(remove),
-        )
+        router
+            .route("/api/automations", post(create))
+            .route("/api/automations/{id}", axum::routing::put(update).delete(remove))
+            .route("/api/automations/{id}/start", post(start))
     }
 }
 pub async fn authenticate(State(state): State<AppState>, request: Request, next: Next) -> Response {
@@ -416,9 +461,13 @@ async fn detail(
 }
 async fn create(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(mut d): Json<Definition>,
 ) -> ApiResult<Json<Value>> {
     validate(&d)?;
+    if runs_commands(&d) {
+        confirm_command_automation(&headers)?;
+    }
     d.id = Uuid::new_v4().to_string();
     d.created_at = now_secs();
     d.updated_at = d.created_at;
@@ -436,9 +485,13 @@ async fn create(
 async fn update(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(mut d): Json<Definition>,
 ) -> ApiResult<Json<Value>> {
     validate(&d)?;
+    if runs_commands(&d) {
+        confirm_command_automation(&headers)?;
+    }
     let mut store = state.automations.lock().await;
     let i = store
         .data
@@ -519,7 +572,22 @@ async fn run_detail(
         .map(Json)
         .ok_or((StatusCode::NOT_FOUND, "Run not found.".into()))
 }
-async fn start(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<Run>> {
+/// Start from the paired-device surface: authenticated by the device token, no command token.
+async fn start_remote(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<Run>> {
+    launch(state, id).await.map(Json)
+}
+
+/// Start from the loopback console: an automation that runs commands needs the confirmation token.
+async fn start(State(state): State<AppState>, Path(id): Path<String>, headers: HeaderMap) -> ApiResult<Json<Run>> {
+    // A stored automation may predate the token gate: starting one that runs commands goes
+    // through the same door as creating it.
+    let needs_token = {
+        let store = state.automations.lock().await;
+        store.data.definitions.iter().find(|d| d.id == id).is_some_and(runs_commands)
+    };
+    if needs_token {
+        confirm_command_automation(&headers)?;
+    }
     launch(state, id).await.map(Json)
 }
 async fn stop(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<StatusCode> {
@@ -765,9 +833,9 @@ async fn execute_action_program(
             let mut c = Command::new(pi_program);
             c.args(["--mode", "rpc", "--no-session"]);
             c.current_dir(cwd);
-            c.env("PI_COMPANION_AUTOMATION_ID", id)
-                .env("PI_COMPANION_AUTOMATION_RUN_ID", run)
-                .env("PI_COMPANION_ADMIN_ADDR", local_addr());
+            c.env("GENTLE_COMPANION_AUTOMATION_ID", id)
+                .env("GENTLE_COMPANION_AUTOMATION_RUN_ID", run)
+                .env("GENTLE_COMPANION_ADMIN_ADDR", local_addr());
             let _ = prompt;
             (c, timeout_seconds.unwrap_or(3600))
         }

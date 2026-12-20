@@ -46,7 +46,8 @@ const bridge = dataModule(transpile('../src/bridge.ts')
   // whichever test happened to load it first -- silently, as eleven unrelated failures.
   .replace('from "./federated-pending.js"', `from ${JSON.stringify(new URL('../src/federated-pending.ts', import.meta.url).href)}`)
   .replace('from "./permission-mode.js"', `from ${JSON.stringify(new URL('../src/permission-mode.ts', import.meta.url).href)}`)
-  .replace('from "./title.js"', `from ${JSON.stringify(new URL('../src/title.ts', import.meta.url).href)}`));
+  .replace('from "./title.js"', `from ${JSON.stringify(new URL('../src/title.ts', import.meta.url).href)}`)
+  .replace('from "./env.ts"', `from ${JSON.stringify(new URL('../src/env.ts', import.meta.url).href)}`));
 const extension = dataModule(transpile('../src/index.ts')
   .replace('from "typebox"', `from ${JSON.stringify(import.meta.resolve('typebox'))}`)
   .replace('from "./ask.js"', `from ${JSON.stringify(ask)}`)
@@ -54,7 +55,8 @@ const extension = dataModule(transpile('../src/index.ts')
   .replace('from "./daemon.js"', `from ${JSON.stringify(daemon)}`)
   .replace('from "./automation.ts"', `from ${JSON.stringify(new URL('../src/automation.ts', import.meta.url).href)}`)
   .replace('from "./provider-status.ts"', `from ${JSON.stringify(new URL('../src/provider-status.ts', import.meta.url).href)}`)
-  .replace('from "./background-feed.ts"', `from ${JSON.stringify(new URL('../src/background-feed.ts', import.meta.url).href)}`));
+  .replace('from "./background-feed.ts"', `from ${JSON.stringify(new URL('../src/background-feed.ts', import.meta.url).href)}`)
+  .replace('from "./env.ts"', `from ${JSON.stringify(new URL('../src/env.ts', import.meta.url).href)}`));
 
 const nextTurn = () => new Promise(resolve => setImmediate(resolve));
 
@@ -134,7 +136,7 @@ test('daemon-owned RPC automation can ask without activating a companion bridge'
   const { default: install } = await import(extension);
   const tools: Record<string, any> = {};
   install({ events: { on: () => {} }, on: () => {}, registerCommand: () => {}, registerTool: (tool: any) => { tools[tool.name] = tool; } });
-  const original = process.env.PI_COMPANION_AUTOMATION_RUN_ID;
+  const original = process.env.GENTLE_COMPANION_AUTOMATION_RUN_ID;
   const sockets = state.sockets.length, probes = state.probes;
   const dialogs: string[] = [];
   const ctx = { mode: 'rpc', ui: {
@@ -143,7 +145,7 @@ test('daemon-owned RPC automation can ask without activating a companion bridge'
     input: async (title: string) => { dialogs.push(title); return 'Custom'; }
   } };
   try {
-    process.env.PI_COMPANION_AUTOMATION_RUN_ID = 'run-123';
+    process.env.GENTLE_COMPANION_AUTOMATION_RUN_ID = 'run-123';
     const result = await tools.companion_ask_user.execute('tool', { questions: [
       { question: 'Release?', options: ['Ship', 'Wait'] },
       { question: 'Targets?', options: ['One', 'Two'], multiSelect: true, allowCustom: false },
@@ -152,11 +154,11 @@ test('daemon-owned RPC automation can ask without activating a companion bridge'
     assert.equal(Object.values(result.details.answers).flat().join(','), 'Ship,One,Custom');
     assert.equal(state.sockets.length, sockets);
     assert.equal(state.probes, probes);
-    delete process.env.PI_COMPANION_AUTOMATION_RUN_ID;
+    delete process.env.GENTLE_COMPANION_AUTOMATION_RUN_ID;
     const inactive = await tools.companion_ask_user.execute('tool', { question: 'Release?' }, undefined, undefined, ctx);
     assert.match(inactive.content[0].text, /not enabled/);
   } finally {
-    if (original === undefined) delete process.env.PI_COMPANION_AUTOMATION_RUN_ID; else process.env.PI_COMPANION_AUTOMATION_RUN_ID = original;
+    if (original === undefined) delete process.env.GENTLE_COMPANION_AUTOMATION_RUN_ID; else process.env.GENTLE_COMPANION_AUTOMATION_RUN_ID = original;
   }
 });
 

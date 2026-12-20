@@ -519,7 +519,7 @@
             <input id="public-url" class="input" type="url" inputmode="url" placeholder={t('settings.pairing.publicurl.placeholder')}
               bind:value={draft.publicUrl} disabled={data.effective.publicUrlFromEnv} autocomplete="off" spellcheck="false" />
             {#if data.effective.publicUrlFromEnv}
-              <span class="hint">{t('settings.pairing.publicurl.hint.env', { env: 'PI_COMPANION_PUBLIC_URL', url: data.effective.publicUrl })}</span>
+              <span class="hint">{t('settings.pairing.publicurl.hint.env', { env: 'GENTLE_COMPANION_PUBLIC_URL', url: data.effective.publicUrl })}</span>
             {:else}
               <span class="hint">{t('settings.pairing.publicurl.hint.default', { url: data.about.deviceUrl })}</span>
             {/if}

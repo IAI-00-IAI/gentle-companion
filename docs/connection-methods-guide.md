@@ -4,6 +4,9 @@ How to reach the companion's **device surface** from a browser, one block per me
 exact settings, commands and the result to expect. Every block ends with its limits and how to
 undo it.
 
+**Why these methods, and what every one of them must respect:** [connection-methods.md](connection-methods.md)
+([es-ES](connection-methods_es-ES.md)). This guide is the how; that plan is the why.
+
 **State of the code this guide describes** (main at `65f5e9f` and later):
 
 - There are **three independent tunnel switches**: `tailcatEnabled`, `portalEnabled`,
@@ -18,9 +21,9 @@ undo it.
 
 | Surface | Address | Note |
 | --- | --- | --- |
-| **Device surface** | `127.0.0.1:43722` (default; `deviceBind` or `PI_COMPANION_DEVICE_ADDR`) | This is what **every** method in this guide reaches. Pairs devices, carries the API and the UI. Requires a device token on every route and an allowed `Origin`. |
+| **Device surface** | `127.0.0.1:43722` (default; `deviceBind` or `GENTLE_COMPANION_DEVICE_ADDR`) | This is what **every** method in this guide reaches. Pairs devices, carries the API and the UI. Requires a device token on every route and an allowed `Origin`. |
 | **Admin console** | `127.0.0.1:43721` | Loopback-only, **never** exposed by any method here. |
-| **HTTPS device surface** (optional) | device port + 1 = `43723` (`PI_COMPANION_TLS_PORT`) | Enabled by `PI_COMPANION_TLS_CERT` / `PI_COMPANION_TLS_KEY` (or the self-signed switch). See [daemon-tls.md](daemon-tls.md). |
+| **HTTPS device surface** (optional) | device port + 1 = `43723` (`GENTLE_COMPANION_TLS_PORT`) | Enabled by `GENTLE_COMPANION_TLS_CERT` / `GENTLE_COMPANION_TLS_KEY` (or the self-signed switch). See [daemon-tls.md](daemon-tls.md). |
 
 Everything in this guide is configured from **Settings → Tunnel** and **Settings → Device**
 (or the same names through `PUT /api/settings`). Useful reads while following a block:
@@ -277,7 +280,7 @@ last resort, for disposable sessions. The list above changes: measure before rel
 
 **Limits:** plain HTTP — no service worker, no install, no notifications. For HTTPS, forward
 to the daemon's TLS listener instead (`ssh -N -L 8443:127.0.0.1:43723 …` with
-`PI_COMPANION_TLS_CERT/KEY` configured and a certificate matching the name you open) and open
+`GENTLE_COMPANION_TLS_CERT/KEY` configured and a certificate matching the name you open) and open
 `https://…`; a self-signed/local certificate triggers the browser warning and does not give
 the service worker without trusting it.
 
@@ -298,9 +301,9 @@ VPS.**
    ssh -i ~/.ssh/companion_tunnel -o BatchMode=yes deploy@vps.example.com true   # must exit 0
    ```
 2. **TLS ends in the daemon (preferred):** give it a real certificate for the hostname that
-   will point at the VPS (`PI_COMPANION_TLS_CERT` / `PI_COMPANION_TLS_KEY`, e.g. from a
+   will point at the VPS (`GENTLE_COMPANION_TLS_CERT` / `GENTLE_COMPANION_TLS_KEY`, e.g. from a
    Let's Encrypt DNS-01 certificate) and restart the daemon. The HTTPS listener is on the
-   device port + 1 (`43723`, or `PI_COMPANION_TLS_PORT`); the daemon's `-R` then forwards
+   device port + 1 (`43723`, or `GENTLE_COMPANION_TLS_PORT`); the daemon's `-R` then forwards
    there, so `sshd` only moves ciphertext.
 3. On the VPS: `GatewayPorts yes` in `sshd_config`, reload sshd, and the remote port free
    (`443`).

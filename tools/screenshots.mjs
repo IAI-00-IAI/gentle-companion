@@ -39,7 +39,7 @@ const demoRuns = Array.from({ length: 24 }, (_, i) => ({ id: 'demo-run-' + i, au
   finishedAt: now - (24 - i) * 5400 + 95, status: i === 23 ? 'succeeded' : ['succeeded', 'skipped', 'failed', 'stopped'][i % 4], result: i === 23 ? demoResult.replaceAll('\\n', '\n') : '[precondition]\nNo new commits to review.', sessionId: i === 23 ? 'demo-automated' : undefined }));
 writeFileSync(join(home, 'automations.json'), JSON.stringify({ definitions: demoAutomations, runs: demoRuns }));
 const daemon = spawn(binary, [], {
-  env: { ...process.env, PI_COMPANION_HOME: home, PI_COMPANION_ADMIN_ADDR: ADMIN, PI_COMPANION_DEVICE_ADDR: DEVICE, RUST_LOG: 'warn' },
+  env: { ...process.env, GENTLE_COMPANION_HOME: home, GENTLE_COMPANION_ADMIN_ADDR: ADMIN, GENTLE_COMPANION_DEVICE_ADDR: DEVICE, RUST_LOG: 'warn' },
   stdio: 'ignore'
 });
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));

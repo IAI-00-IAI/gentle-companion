@@ -10,9 +10,10 @@ test('live spawn-lock owners are not evicted during long downloads; dead owners 
   const dir = await mkdtemp(join(tmpdir(), 'companion-lock-test-'));
   const source = (await readFile(new URL('../src/daemon.ts', import.meta.url), 'utf8'))
     .replace('const PACKAGE_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");', `const PACKAGE_ROOT = ${JSON.stringify(dir)};`)
-    .replace('join(tmpdir(), "pi-companion-spawn.lock")', `join(${JSON.stringify(dir)}, "lock")`)
+    .replace('join(tmpdir(), "gentle-companion-spawn.lock")', `join(${JSON.stringify(dir)}, "lock")`)
     .replace('async function acquireLock()', 'export async function acquireLock()')
-    .replace('import { resolveCompanionHome } from "./home.ts";', "const resolveCompanionHome = () => '';");
+    .replace('import { ensureCompanionHome, resolveCompanionHome } from "./home.ts";', "const resolveCompanionHome = () => ''; const ensureCompanionHome = () => '';")
+    .replace('import { envRenamed, envSwitch } from "./env.ts";', "const envRenamed = (name, legacy) => process.env[name] ?? process.env[legacy]; const envSwitch = (name, legacy) => envRenamed(name, legacy) === '1';");
   const js = (await import('typescript')).default.transpileModule(source, { compilerOptions: { module: 99, target: 99 } }).outputText;
   const daemon = await import(moduleURL(js));
   const lock = join(dir, 'lock');
@@ -39,17 +40,18 @@ test('failed replacement preparation leaves the running daemon untouched', async
   await writeFile(join(dir, 'package.json'), JSON.stringify({ version: '9.9.9' }));
   const source = (await readFile(new URL('../src/daemon.ts', import.meta.url), 'utf8'))
     .replace('const PACKAGE_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");', `const PACKAGE_ROOT = ${JSON.stringify(dir)};`)
-    .replace('join(tmpdir(), "pi-companion-spawn.lock")', `join(${JSON.stringify(dir)}, "lock")`)
+    .replace('join(tmpdir(), "gentle-companion-spawn.lock")', `join(${JSON.stringify(dir)}, "lock")`)
     .replace('const binary = await resolveDaemonBinary(log);', `const binary = await Promise.reject(new Error('download failed'))`)
-    .replace('import { resolveCompanionHome } from "./home.ts";', "const resolveCompanionHome = () => '';")
+    .replace('import { ensureCompanionHome, resolveCompanionHome } from "./home.ts";', "const resolveCompanionHome = () => ''; const ensureCompanionHome = () => '';")
+    .replace('import { envRenamed, envSwitch } from "./env.ts";', "const envRenamed = (name, legacy) => process.env[name] ?? process.env[legacy]; const envSwitch = (name, legacy) => envRenamed(name, legacy) === '1';")
   const js = (await import('typescript')).default.transpileModule(source, { compilerOptions: { module: 99, target: 99 } }).outputText;
   const previousFetch = globalThis.fetch;
-  const previousAutostart = process.env.PI_COMPANION_AUTOSTART;
-  const previousURL = process.env.PI_COMPANION_URL;
+  const previousAutostart = process.env.GENTLE_COMPANION_AUTOSTART;
+  const previousURL = process.env.GENTLE_COMPANION_URL;
   const requests: string[] = [];
   const logs: string[] = [];
-  process.env.PI_COMPANION_AUTOSTART = '1';
-  process.env.PI_COMPANION_URL = 'ws://127.0.0.1:43721';
+  process.env.GENTLE_COMPANION_AUTOSTART = '1';
+  process.env.GENTLE_COMPANION_URL = 'ws://127.0.0.1:43721';
   globalThis.fetch = async (url) => {
     requests.push(String(url));
     return new Response(JSON.stringify({ version: '1.0.0', pid: process.pid }), { headers: { 'content-type': 'application/json' } });
@@ -61,8 +63,8 @@ test('failed replacement preparation leaves the running daemon untouched', async
     assert.equal(requests.some(url => url.includes('/api/shutdown')), false);
   } finally {
     globalThis.fetch = previousFetch;
-    if (previousAutostart === undefined) delete process.env.PI_COMPANION_AUTOSTART; else process.env.PI_COMPANION_AUTOSTART = previousAutostart;
-    if (previousURL === undefined) delete process.env.PI_COMPANION_URL; else process.env.PI_COMPANION_URL = previousURL;
+    if (previousAutostart === undefined) delete process.env.GENTLE_COMPANION_AUTOSTART; else process.env.GENTLE_COMPANION_AUTOSTART = previousAutostart;
+    if (previousURL === undefined) delete process.env.GENTLE_COMPANION_URL; else process.env.GENTLE_COMPANION_URL = previousURL;
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -82,7 +84,7 @@ test('background services use one fixed identity and a restart supervisor on eac
       const home = join(dir, platform);
       const explicitHome = join(home, '.pi', 'agent', 'pi-companion');
       const source = original.replace("from 'node:child_process'", `from ${JSON.stringify(childModule)}`)
-        .replace("import { resolveCompanionHome } from './home.ts';", `const resolveCompanionHome = () => ${JSON.stringify(explicitHome)};`)
+        .replace("import { ensureCompanionHome } from './home.ts';", `const ensureCompanionHome = () => ${JSON.stringify(explicitHome)}; const resolveCompanionHome = () => ${JSON.stringify(explicitHome)};`)
         .replace("import { homedir } from 'node:os';", `const homedir = () => ${JSON.stringify(home)};`)
         .replaceAll('process.platform', JSON.stringify(platform));
       const js = (await import('typescript')).default.transpileModule(source, { compilerOptions: { module: 99, target: 99 } }).outputText;
@@ -94,7 +96,7 @@ test('background services use one fixed identity and a restart supervisor on eac
       const script = await readFile(join(explicitHome, 'service', 'supervisor.mjs'), 'utf8');
       assert.match(script, /child.once\('exit', retry\)/);
       assert.match(script, /readFileSync/);
-      if (platform === 'darwin') assert.ok(calls.some(c => c.name === 'launchctl' && c.args.includes('gui/' + process.getuid!() + '/dev.pi-companion.daemon')));
+      if (platform === 'darwin') assert.ok(calls.some(c => c.name === 'launchctl' && c.args.includes('gui/' + process.getuid!() + '/dev.gentle-companion.daemon')));
       // The unit name is pinned, not incidental: it is the identity two writers must agree
       // on. `tools/daemon-service.mjs` said it mirrored this file and had already drifted.
       if (platform === 'linux') {
@@ -108,7 +110,7 @@ test('background services use one fixed identity and a restart supervisor on eac
           'the retired unit must not be enabled: ' + JSON.stringify(calls));
       }
       if (platform === 'win32') {
-        assert.ok(calls.some(c => c.name === 'schtasks' && c.args.includes('Pi Companion')));
+        assert.ok(calls.some(c => c.name === 'schtasks' && c.args.includes('Gentle Companion')));
         const xml = await readFile(join(explicitHome, 'service', 'task.xml'), 'utf16le');
         assert.match(xml, /<MultipleInstancesPolicy>IgnoreNew/);
         assert.match(xml, /<ExecutionTimeLimit>PT0S/);

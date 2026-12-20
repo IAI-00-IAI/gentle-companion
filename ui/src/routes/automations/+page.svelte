@@ -8,7 +8,7 @@
   import AutomationTable from '#lib/AutomationTable.svelte';
   import PullToRefresh from '#lib/PullToRefresh.svelte';
   import AutomationPagination from '#lib/AutomationPagination.svelte';
-  import { pageItems } from '#lib/automations.ts';
+  import { automationTokenHeaders, pageItems, storedAutomationToken } from '#lib/automations.ts';
   import { t , langStore} from '#lib/i18n.svelte.ts';;
   import { companion } from '#lib/companion.svelte.ts';
   import { errorMessage } from '#lib/toast.svelte.ts';
@@ -42,7 +42,9 @@
   async function create(draft: AutomationDraft) {
     saving = true;
     try {
-      const result = await companion.request<Automation>('/api/automations', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(draft) });
+      // The daemon asks for the token when the automation runs a command; a console without one
+      // sends no header and lets the daemon refuse, so its sentence is what the operator reads.
+      const result = await companion.request<Automation>('/api/automations', { method: 'POST', headers: { 'content-type': 'application/json', ...automationTokenHeaders(storedAutomationToken()) }, body: JSON.stringify(draft) });
       await goto('/automations/' + encodeURIComponent(result.id));
     } finally { saving = false; }
   }

@@ -62,7 +62,7 @@ lugar de arriesgarse a matar un proceso ajeno.
 
 `resolveDaemonBinary` (`src/daemon.ts:~130`) prueba, en orden:
 
-1. `PI_COMPANION_SERVER` — una ruta explícita.
+1. `GENTLE_COMPANION_SERVER` — una ruta explícita.
 2. Una compilación local de cargo: `server/target/release`, luego `server/target/debug`.
 3. La descarga cacheada en `<companion home>/bin/<version>/`.
 4. `PATH`.
@@ -94,7 +94,7 @@ arranque de Pi.
 
 | Archivo | Modo | Contenido |
 | --- | --- | --- |
-| `daemon.json` | 0600 | `{ binary, env }` — env filtrado a `PI_COMPANION_*` y `PATH` |
+| `daemon.json` | 0600 | `{ binary, env }` — env filtrado a `GENTLE_COMPANION_*` y `PATH` |
 | `supervisor.mjs` | 0600 | Loop que spawnnea el binario, reintenta tras 3 s, reenvía SIGTERM/SIGINT |
 
 Después registra por plataforma:
@@ -118,13 +118,13 @@ vive en `state.json` y no solo en el entorno — ver
 
 | Variable | Efecto |
 | --- | --- |
-| `PI_COMPANION_URL` | URL de administración (por defecto `ws://127.0.0.1:43721`, `ws`→`http`) |
-| `PI_COMPANION_AUTOSTART=0` | Salta el autostart por completo |
-| `PI_COMPANION_SERVER` | Ruta explícita del binario |
-| `PI_COMPANION_SERVICE=0` | Salta el camino del background-service, spawn detached |
-| `PI_COMPANION_HOME` | Raíz de datos y caché |
+| `GENTLE_COMPANION_URL` | URL de administración (por defecto `ws://127.0.0.1:43721`, `ws`→`http`) |
+| `GENTLE_COMPANION_AUTOSTART=0` | Salta el autostart por completo |
+| `GENTLE_COMPANION_SERVER` | Ruta explícita del binario |
+| `GENTLE_COMPANION_SERVICE=0` | Salta el camino del background-service, spawn detached |
+| `GENTLE_COMPANION_HOME` | Raíz de datos y caché |
 
-`resolveCompanionHome` (`src/home.ts`) resuelve `PI_COMPANION_HOME` →
+`resolveCompanionHome` (`src/home.ts`) resuelve `GENTLE_COMPANION_HOME` →
 `GENTLE_PI_AGENT_HOME` → `PI_CODING_AGENT_DIR` → `~/.pi/agent`.
 
 ## Relacionados

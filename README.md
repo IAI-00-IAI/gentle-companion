@@ -52,7 +52,7 @@ Gentle Shell uses the native package command, so the same `pi` manifest, extensi
 
 Use `/remote-control` in any session to toggle sharing; `/remote-control on` and `/remote-control off` are explicit alternatives. No `/companion` prerequisite. `/companion` and `/companion off` remain compatibility aliases.
 
-You do **not** need to run `gentle-companion-server` manually for a normal npm install. Manual daemon startup is mainly for local development, debugging, or when `PI_COMPANION_AUTOSTART=0` is set.
+You do **not** need to run `gentle-companion-server` manually for a normal npm install. Manual daemon startup is mainly for local development, debugging, or when `GENTLE_COMPANION_AUTOSTART=0` is set.
 
 ### Running the daemon yourself
 
@@ -70,7 +70,7 @@ The same actions are available through `npm run`:
     npm run daemon:stop       npm run daemon:restart
     npm run daemon:service:install    npm run daemon:service:uninstall    npm run daemon:service:status
 
-Binary resolution order (all three scripts): `PI_COMPANION_SERVER` → `server/target/release/` → `server/target/debug/` → the cached download under the companion home → `PATH`. A normal npm install has no `server/target/`, so use the cached binary or set `PI_COMPANION_SERVER`.
+Binary resolution order (all three scripts): `GENTLE_COMPANION_SERVER` → `server/target/release/` → `server/target/debug/` → the cached download under the companion home → `PATH`. A normal npm install has no `server/target/`, so use the cached binary or set `GENTLE_COMPANION_SERVER`.
 
 The daemon refuses to start twice (it exits when the admin port is taken), so a manual start while the service is running is harmless: it reports that another daemon owns the port.
 
@@ -144,7 +144,7 @@ The daemon binary is resolved in this order:
 
 | Order | Source |
 |---|---|
-| 1 | PI_COMPANION_SERVER (explicit path override) |
+| 1 | GENTLE_COMPANION_SERVER (explicit path override) |
 | 2 | a cargo build inside the package checkout: newest of server/target/release and server/target/debug |
 | 3 | cached download: <companion home>/bin/<version>/ |
 | 4 | gentle-companion-server on PATH |
@@ -154,30 +154,38 @@ The daemon binary is resolved in this order:
 
 Companion stores its state, settings, pairing registry and daemon cache under a companion home. The home is resolved in this order:
 
-1. `PI_COMPANION_HOME`, when set (the full override, unchanged behavior)
+1. `GENTLE_COMPANION_HOME`, when set (the full override, unchanged behavior)
 2. `<agent home>/pi-companion`, where `<agent home>` comes from:
    - `GENTLE_PI_AGENT_HOME`, when set (Gentle Shell launcher default)
    - `PI_CODING_AGENT_DIR`, when set (Gentle Shell agent home)
    - `~/.pi/agent`, otherwise
 
-So under Gentle Shell, Companion defaults to `<GENTLE_PI_AGENT_HOME>/pi-companion` instead of `~/.pi/agent/pi-companion`, while `PI_COMPANION_HOME` always wins. Pairing state, settings, the service folder and the daemon binary cache all follow the same home.
+So under Gentle Shell, Companion defaults to `<GENTLE_PI_AGENT_HOME>/gentle-companion` instead of `~/.pi/agent/gentle-companion`, while `GENTLE_COMPANION_HOME` always wins. Pairing state, settings, the service folder and the daemon binary cache all follow the same home.
 
-To stop the daemon and remove the OS service, first set `PI_COMPANION_SERVICE=0` for Gentle Shell, then disable the per-user service: macOS `launchctl bootout gui/$(id -u)/dev.pi-companion.daemon` and remove `~/Library/LaunchAgents/dev.pi-companion.daemon.plist`; Linux `systemctl --user disable --now pi-companion.service` and remove `~/.config/systemd/user/pi-companion.service`; Windows `schtasks /End /TN "Pi Companion"` then `schtasks /Delete /TN "Pi Companion" /F`. Package removal alone does not uninstall an OS service. The supervisor/configuration lives under the daemon home directory's `service/` folder.
+The default home used to be `<agent home>/pi-companion`. On the first start with the new name it is **moved** to `<agent home>/gentle-companion` and the move is announced on stderr — but only when the old directory looks like this extension's own home (`state.json` with settings and devices, or one of our folders). A `pi-companion` directory that looks like somebody else's is left untouched and keeps being used, with a warning: another extension may own it.
+
+**The macOS LaunchAgent and the Windows scheduled task were renamed** (`dev.gentle-companion.daemon`, `Gentle Companion`); installing retires the old label/task, and `/companion uninstall` removes both names. **That installer code was written without a test window on macOS or Windows** — feedback from users of those systems is welcome.
+
+**Installing the per-user background service is an explicit choice**: set `GENTLE_COMPANION_SERVICE=1` and the extension writes, announces first, and starts `<companion home>/service/supervisor.mjs`, `<companion home>/service/daemon.json` and the per-user service unit — Linux `~/.config/systemd/user/gentle-companion.service`, macOS `~/Library/LaunchAgents/dev.pi-companion.daemon.plist`, Windows the scheduled task `Pi Companion`. Unrequested (the default), the daemon runs detached, and both paths say what they are doing before doing it.
+
+**To remove it: `/companion uninstall`** (or `/companion uninstall --purge`, or `node tools/daemon-service.mjs uninstall`). It stops the daemon, disables and removes the unit, and deletes the supervisor and `daemon.json`. **The companion home — settings, pairings, data — is kept** unless `--purge` is passed. Package removal alone does not uninstall an OS service.
 
 Optional environment variables (none are required):
 
 | Variable | Effect |
 |---|---|
-| PI_COMPANION_SERVER | use this daemon binary |
-| PI_COMPANION_URL | daemon WebSocket URL (default ws://127.0.0.1:43721); autostart only happens for loopback URLs |
-| PI_COMPANION_AUTOSTART=0 | disable automatic starts/upgrades and startup monitoring (does not uninstall a previously registered service) |
-| PI_COMPANION_SERVICE=0 | use detached startup instead of registering a background service (does not uninstall an existing service) |
-| PI_COMPANION_QUOTAS=0 | disable Companion's OAuth subscription-limit requests |
-| PI_COMPANION_PUBLIC_URL | daemon-side: public URL embedded in pairing QR codes |
-| PI_COMPANION_ALLOWED_ORIGINS | daemon-side: extra comma-separated browser origins accepted besides the loopback addresses and the public URL |
-| PI_COMPANION_ADMIN_ADDR, PI_COMPANION_DEVICE_ADDR | daemon-side: loopback listen addresses (default `127.0.0.1:43721` / `127.0.0.1:43722`), for running a second daemon next to the usual one, e.g. for screenshots. The extension still looks for 43721 unless `PI_COMPANION_URL` points elsewhere |
-| GENTLE_PI_AGENT_HOME | Companion data home becomes `<GENTLE_PI_AGENT_HOME>/pi-companion`; Gentle Shell sets this. Overridden by `PI_COMPANION_HOME` |
-| PI_CODING_AGENT_DIR | Companion data home becomes `<PI_CODING_AGENT_DIR>/pi-companion`; Gentle Shell agent home. Overridden by `PI_COMPANION_HOME`, `GENTLE_PI_AGENT_HOME` |
+| GENTLE_COMPANION_SERVER | use this daemon binary |
+| GENTLE_COMPANION_URL | daemon WebSocket URL (default ws://127.0.0.1:43721); autostart only happens for loopback URLs |
+| GENTLE_COMPANION_AUTOSTART=0 | disable automatic starts/upgrades and startup monitoring (does not uninstall a previously registered service) |
+| GENTLE_COMPANION_SERVICE=1 | install and start the per-user background service (explicit opt-in; the default is a detached daemon). Uninstall with `/companion uninstall` |
+| GENTLE_COMPANION_QUOTAS=1 | opt in to Companion's OAuth subscription-limit requests (**off unless set to 1**) |
+| GENTLE_COMPANION_AUTOMATION_TOKEN | confirmation token the loopback console must send as `X-Companion-Automation-Token` to create, change or start an automation that runs commands; without it configured those automations are refused |
+| GENTLE_COMPANION_PUBLIC_URL | daemon-side: public URL embedded in pairing QR codes |
+| GENTLE_COMPANION_ALLOWED_ORIGINS | daemon-side: extra comma-separated browser origins accepted besides the loopback addresses and the public URL |
+| GENTLE_COMPANION_ADMIN_ADDR, GENTLE_COMPANION_DEVICE_ADDR | daemon-side: loopback listen addresses (default `127.0.0.1:43721` / `127.0.0.1:43722`), for running a second daemon next to the usual one, e.g. for screenshots. The extension still looks for 43721 unless `GENTLE_COMPANION_URL` points elsewhere |
+| GENTLE_PI_AGENT_HOME | Companion data home becomes `<GENTLE_PI_AGENT_HOME>/gentle-companion`; Gentle Shell sets this. Overridden by `GENTLE_COMPANION_HOME` |
+| PI_CODING_AGENT_DIR | Companion data home becomes `<PI_CODING_AGENT_DIR>/pi-companion`; Gentle Shell agent home. Overridden by `GENTLE_COMPANION_HOME`, `GENTLE_PI_AGENT_HOME` |
+**Every variable used to be `PI_COMPANION_*`.** The `GENTLE_COMPANION_*` name wins; the old name is still read with a one-line warning on stderr, so a unit or profile that has not been updated keeps working.
 
 Local admin:
 
@@ -191,7 +199,7 @@ The remote listener is still loopback-only. Use an authenticated HTTPS tunnel or
 
 Set the externally reachable paired-device URL before starting the daemon:
 
-    PI_COMPANION_PUBLIC_URL=https://companion.example.com gentle-companion-server
+    GENTLE_COMPANION_PUBLIC_URL=https://companion.example.com gentle-companion-server
 
 The configured public URL is used to construct pairing invitations and is the browser origin the paired-device surface accepts (see Security boundary).
 
@@ -233,7 +241,7 @@ Attaching files uses plain HTTP, so it keeps working while the live socket is re
 
 ## Pairing and devices
 
-For a terminal-only host, run `npm run --silent pair` from the Companion package directory (daemon must already be running). It prints a unique single-use pairing code, a pairing link, and the expiry time without opening a browser. Open the link on the device, or enter the code on its Pair page. Treat the printed invitation as a secret; it uses the same expiry, revocation, and device permissions as browser-created invitations. `PI_COMPANION_URL` may override the local admin address; remote admin targets are refused.
+For a terminal-only host, run `npm run --silent pair` from the Companion package directory (daemon must already be running). It prints a unique single-use pairing code, a pairing link, and the expiry time without opening a browser. Open the link on the device, or enter the code on its Pair page. Treat the printed invitation as a secret; it uses the same expiry, revocation, and device permissions as browser-created invitations. `GENTLE_COMPANION_URL` may override the local admin address; remote admin targets are refused.
 
 Pairing is daemon-wide rather than session-specific. Everything lives on the **Devices** page of the local console (port 43721):
 
@@ -248,7 +256,7 @@ Each paired device shows a live **Connected** / **Disconnected** status (with th
 - **Disconnect**: end the device's live connections (WebSocket close code 4001). It stays paired and can reconnect when its user chooses.
 - **Revoke**: delete its credential and drop its connections (close code 4003). The device clears its stored credential and must scan a new code.
 
-Paired devices (name, browser user agent, pairing and last-seen times, credential hash) and settings survive daemon restarts. They are stored in `~/.pi/agent/pi-companion/state.json`, created with mode 0600 inside a 0700 directory and replaced atomically; a looser mode found on startup is tightened. Override the directory with `PI_COMPANION_HOME`.
+Paired devices (name, browser user agent, pairing and last-seen times, credential hash) and settings survive daemon restarts. They are stored in `~/.pi/agent/pi-companion/state.json`, created with mode 0600 inside a 0700 directory and replaced atomically; a looser mode found on startup is tightened. Override the directory with `GENTLE_COMPANION_HOME`.
 
 A phone pairs once with the daemon. Individual Gentle Shell sessions opt in using `/remote-control`. This choice is saved in Gentle Shell session history: resuming that same session restores sharing unless you used `/remote-control off`. New sessions and forks do not inherit another session's opt-in. After upgrading from 0.3.6 or earlier, enable sharing once to save this choice; older versions did not record it.
 
@@ -332,7 +340,7 @@ When enabled, the daemon:
 - Restarts the tunnel when the daemon restarts while the setting is enabled.
 - Stops the tunnel process and clears the stored address when the tunnel is disabled.
 
-The exposed port is the **Tunnel port** setting. Leave it at 0 to use the daemon device port (`PI_COMPANION_DEVICE_ADDR`, default `127.0.0.1:43722`); changing the port while the tunnel is enabled restarts the tunnel. The tunnel does not change the Companion admin port.
+The exposed port is the **Tunnel port** setting. Leave it at 0 to use the daemon device port (`GENTLE_COMPANION_DEVICE_ADDR`, default `127.0.0.1:43722`); changing the port while the tunnel is enabled restarts the tunnel. The tunnel does not change the Companion admin port.
 
 The tailcat address is sensitive. Treat it like a pairing code: it grants access through the tunnel, so do not share it publicly or commit it to a repository.
 
@@ -357,7 +365,7 @@ The client is served over plain HTTP today, which is why a reload off the networ
 
 **Option B — host the client on a public static site.** Publish the built UI (`server/web-dist/`) together with `bridge/vendor/` to any HTTPS static host (GitHub Pages, Netlify, Cloudflare Pages, an object store with a CDN). The phone then opens that public URL with the tunnel configuration in the fragment, e.g. `https://example.com/companion/#tunnel=tc…&port=43722`, and never needs the daemon's network to load the app. Requirements:
 
-- The daemon must accept that origin. Add it to `PI_COMPANION_ALLOWED_ORIGINS` (comma-separated), or the WebSocket and the API will answer `403 Origin not allowed`.
+- The daemon must accept that origin. Add it to `GENTLE_COMPANION_ALLOWED_ORIGINS` (comma-separated), or the WebSocket and the API will answer `403 Origin not allowed`.
 - The tunnel must be running and its address reachable from the phone, since every request travels through it.
 - The published build must be refreshed when the daemon's UI changes; the two are versioned separately.
 - The page's own assets are public — never place tokens or addresses in the published files, only in the URL fragment, which browsers do not send to servers.
@@ -379,7 +387,7 @@ Enable it from **Settings → Tunnel** with:
 
 - **Relay URL** — the Portal relay to use, e.g. `https://relay.example.com`. Required to enable; empty keeps the portal off.
 - **Portal name** — a DNS label such as `companion`. The relay grants `https://<name>.<relay-domain>/` when the name is free; a fixed name keeps the QR's address across restarts. Empty asks for a random one.
-- **Extra origins** (Settings) — a list accepted beside `PI_COMPANION_ALLOWED_ORIGINS` for origins the device surface should admit, e.g. an HTTPS tunnel of your own.
+- **Extra origins** (Settings) — a list accepted beside `GENTLE_COMPANION_ALLOWED_ORIGINS` for origins the device surface should admit, e.g. an HTTPS tunnel of your own.
 
 When enabled the daemon starts `portal expose 127.0.0.1:<device port> --relays <relayUrl> --discovery=false --name <name> --identity-path <data dir>/portal/identity.json --log-format json` as a child process, the same shape as tailcat. When the child logs `event=relay_status state=ready` on stdout, the reported URL (`alias_url` when the name was granted, else `public_url`) is written to the **Public address** setting — the pairing QR and invites carry it and the device surface accepts its origin. Turning the portal off stops the child and clears that Public address when the portal was the one that set it.
 
@@ -447,11 +455,11 @@ From the machine you want to use (a laptop, or the same PC):
 ssh -L 8443:127.0.0.1:43722 user@the-companion-machine
 ```
 
-then open `http://127.0.0.1:8443`. The device surface answers **only if its origin is accepted**, so add that origin in **Settings → Extra origins** (or `PI_COMPANION_ALLOWED_ORIGINS=http://127.0.0.1:8443`). Plain HTTP means no service worker, no install and no notifications; for HTTPS put a real certificate in front — or use the daemon's own TLS listener as the forward target (`ssh -L 8443:127.0.0.1:43723 …` with `PI_COMPANION_TLS_CERT/KEY` configured on the daemon) and open `https://`.
+then open `http://127.0.0.1:8443`. The device surface answers **only if its origin is accepted**, so add that origin in **Settings → Extra origins** (or `GENTLE_COMPANION_ALLOWED_ORIGINS=http://127.0.0.1:8443`). Plain HTTP means no service worker, no install and no notifications; for HTTPS put a real certificate in front — or use the daemon's own TLS listener as the forward target (`ssh -L 8443:127.0.0.1:43723 …` with `GENTLE_COMPANION_TLS_CERT/KEY` configured on the daemon) and open `https://`.
 
 ### 2. You already have a private network (Tailscale, WireGuard, LAN)
 
-No tunnel is needed at all: set `deviceBind` (Settings → Device bind) to that interface's address and **Settings → Public address** to the URL you reach it at, for example `http://100.64.0.5:43722`. The device surface accepts that origin; Tailscale/WireGuard keep the traffic private. This is the same recipe the connection-methods plan (`odd/plans/connection-methods.md`) describes as Tailscale/private network.
+No tunnel is needed at all: set `deviceBind` (Settings → Device bind) to that interface's address and **Settings → Public address** to the URL you reach it at, for example `http://100.64.0.5:43722`. The device surface accepts that origin; Tailscale/WireGuard keep the traffic private. This is the same recipe the [connection-methods plan](docs/connection-methods.md) describes as Tailscale/private network.
 
 ### 3. Outward: the reverse SSH tunnel (`ssh -R`) from Settings → Tunnel
 
@@ -473,7 +481,7 @@ ssh -N -T -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ExitOnForwardF
     [-p <sshPort>] [-i <sshKeyPath>] -R <sshRemoteBind>:127.0.0.1:<target> <sshUser>@<sshHost>
 ```
 
-**Where the TLS ends:** in the daemon's own HTTPS listener when `PI_COMPANION_TLS_CERT/KEY` (or the self-signed switch) is configured — the target is then the HTTPS port (device port + 1, or `PI_COMPANION_TLS_PORT`) and the VPS's `sshd` only forwards TCP bytes, seeing ciphertext. That needs `GatewayPorts yes` in the VPS `sshd_config` and the remote port free (`0.0.0.0:443`). If 443 on the VPS is already taken, bind loopback instead (`127.0.0.1:43723`) and put nginx/Caddy with the certificate in front of it on the VPS — there TLS ends at that proxy, and the target is the plain device port.
+**Where the TLS ends:** in the daemon's own HTTPS listener when `GENTLE_COMPANION_TLS_CERT/KEY` (or the self-signed switch) is configured — the target is then the HTTPS port (device port + 1, or `GENTLE_COMPANION_TLS_PORT`) and the VPS's `sshd` only forwards TCP bytes, seeing ciphertext. That needs `GatewayPorts yes` in the VPS `sshd_config` and the remote port free (`0.0.0.0:443`). If 443 on the VPS is already taken, bind loopback instead (`127.0.0.1:43723`) and put nginx/Caddy with the certificate in front of it on the VPS — there TLS ends at that proxy, and the target is the plain device port.
 
 **Keys and host checking**: `BatchMode=yes` means no password prompt — a key or agent is required. `StrictHostKeyChecking=accept-new` pins the host key on first contact and refuses a changed one in the standard known-hosts file; pre-seed it with `ssh-keyscan <host> >> ~/.ssh/known_hosts` if you prefer.
 
@@ -512,7 +520,7 @@ The **Settings → General** page provides appearance and device permissions on 
 | Setting | Default | Notes |
 |---|---|---|
 | Theme | System | Light, dark or follow the OS. Stored per browser. |
-| Public address | empty | The tunnel / reverse-proxy URL embedded in pairing codes. `PI_COMPANION_PUBLIC_URL` overrides it and locks the field. |
+| Public address | empty | The tunnel / reverse-proxy URL embedded in pairing codes. `GENTLE_COMPANION_PUBLIC_URL` overrides it and locks the field. |
 | Pairing code lifetime | 5 minutes | 1 to 60. |
 | Largest file | 25 MB | 1 to 100 MB per upload. |
 | Allowed file types | any | Optional MIME allowlist such as `image/*, application/pdf`. Uploads outside it get HTTP 415. |
@@ -784,7 +792,7 @@ The design follows a few non-negotiable rules:
 - only the remote listener should ever sit behind a tunnel
 - pairing invitations are single-use and expire after five minutes; wrong short codes are throttled
 - paired-device secrets are stored only as SHA-256 hashes, in a 0600 state file
-- strict Origin checks: the paired-device surface accepts WebSocket upgrades and POST/DELETE only from its own loopback address, the public URL or `PI_COMPANION_ALLOWED_ORIGINS`, and refuses any foreign Origin; the console accepts only its own loopback origin, so a web page cannot drive Gentle Shell through it
+- strict Origin checks: the paired-device surface accepts WebSocket upgrades and POST/DELETE only from its own loopback address, the public URL or `GENTLE_COMPANION_ALLOWED_ORIGINS`, and refuses any foreign Origin; the console accepts only its own loopback origin, so a web page cannot drive Gentle Shell through it
 - remote devices only see sessions with remoteEnabled=true
 - uploads are placed only in daemon-created session sandboxes, within the size limit and optional MIME allowlist
 - file deletion is id-based and boundary checked

@@ -1,7 +1,7 @@
 //! Persistent daemon state: user settings and paired devices.
 //!
 //! Stored as JSON under the companion data directory `state.json`. The directory is
-//! `~/.pi/agent/pi-companion` by default, overridable with `PI_COMPANION_HOME`; when running
+//! `~/.pi/agent/pi-companion` by default, overridable with `GENTLE_COMPANION_HOME`; when running
 //! under gentle-shell it is resolved from the agent home (`GENTLE_PI_AGENT_HOME` or
 //! `PI_CODING_AGENT_DIR`, defaulting to `~/.pi/agent`). Device credentials are kept only as
 //! SHA-256 hashes, next to the device metadata (name, client, pairing and last-seen times).
@@ -44,7 +44,7 @@ fn federation_default_level_default() -> String {
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     /// Address paired devices use to reach the daemon (tunnel / reverse proxy URL).
-    /// Empty means "use PI_COMPANION_PUBLIC_URL or the loopback default".
+    /// Empty means "use GENTLE_COMPANION_PUBLIC_URL or the loopback default".
     pub public_url: String,
     /// Lifetime of a pairing invitation, in minutes.
     pub pairing_ttl_minutes: u64,
@@ -62,7 +62,7 @@ pub struct Settings {
     /// Sensitive: exposes the tunnel. Empty when disabled or not yet started.
     pub tailcat_address: String,
     /// Port exposed by the Tailcat tunnel. 0 means use the daemon device port.
-    /// The daemon device port comes from `PI_COMPANION_DEVICE_ADDR` (default 127.0.0.1:43722).
+    /// The daemon device port comes from `GENTLE_COMPANION_DEVICE_ADDR` (default 127.0.0.1:43722).
     pub tailcat_port: u16,
     /// When true, the daemon runs `portal expose` against a Portal relay, publishing the
     /// device surface over an HTTPS URL a phone browser can open.
@@ -79,7 +79,7 @@ pub struct Settings {
     #[serde(default)]
     pub portal_url: String,
     /// Extra origins allowed on the paired-device surface, from the Settings panel.
-    /// `PI_COMPANION_ALLOWED_ORIGINS` keeps working beside this list.
+    /// `GENTLE_COMPANION_ALLOWED_ORIGINS` keeps working beside this list.
     #[serde(default)]
     pub allowed_origins: Vec<String>,
     /// When true, the daemon keeps an inverse SSH tunnel (`ssh -R`) to a host the user owns,
@@ -121,7 +121,7 @@ pub struct Settings {
     pub pairing_https: bool,
     /// Generate and serve a self-signed certificate for the HTTPS surface.
     ///
-    /// This lives in settings rather than only in `PI_COMPANION_TLS_SELF_SIGNED` because
+    /// This lives in settings rather than only in `GENTLE_COMPANION_TLS_SELF_SIGNED` because
     /// `daemon.json` is rewritten from Pi's own environment whenever the supervisor is
     /// reinstalled, so an environment-only switch disappears silently and takes the HTTPS
     /// port with it. Same reasoning as `device_bind`.
@@ -381,14 +381,58 @@ pub(crate) fn sessions_home() -> PathBuf {
 }
 
 pub fn data_dir() -> PathBuf {
-    let companion_home = std::env::var_os("PI_COMPANION_HOME").map(PathBuf::from);
-    resolve_data_dir(companion_home, agent_home())
+    let companion_home = crate::env_names::var_os("GENTLE_COMPANION_HOME").map(PathBuf::from);
+    let agent_home = agent_home();
+    if companion_home.is_some() {
+        return resolve_data_dir(companion_home, agent_home);
+    }
+    // Product startup: move `<agent home>/pi-companion` to `<agent home>/gentle-companion` when
+    // the new one does not exist and the old one looks like this daemon's home (announced);
+    // a foreign `pi-companion` directory is left untouched and stays in use, with a warning.
+    migrate_legacy_home(&agent_home.join("pi-companion"), &agent_home.join("gentle-companion"))
 }
 
-/// Testable companion data dir: explicit `PI_COMPANION_HOME` wins; otherwise
+
+/// Testable companion data dir: explicit `GENTLE_COMPANION_HOME` wins; otherwise
 /// `<agent home>/pi-companion`.
 pub(crate) fn resolve_data_dir(companion_home: Option<PathBuf>, agent_home: PathBuf) -> PathBuf {
-    companion_home.unwrap_or_else(|| agent_home.join("pi-companion"))
+    if let Some(explicit) = companion_home {
+        return explicit;
+    }
+    // Default home: `<agent home>/gentle-companion`. Resolution itself is pure; the one-time
+    // move from the old name happens in data_dir() (product startup) via migrate_legacy_home.
+    agent_home.join("gentle-companion")
+}
+
+fn looks_like_companion_home(dir: &Path) -> bool {
+    let state = dir.join("state.json");
+    if state.exists() {
+        match std::fs::read_to_string(&state).ok().and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok()) {
+            Some(value) => return value.get("settings").is_some() && value.get("devices").is_some(),
+            None => return false,
+        }
+    }
+    ["peers", "service", "tls", "automations.json", "daemon.log", "bin"].iter().any(|name| dir.join(name).exists())
+}
+
+fn migrate_legacy_home(legacy: &Path, target: &Path) -> PathBuf {
+    if target.exists() || !legacy.exists() {
+        return target.to_path_buf();
+    }
+    if !looks_like_companion_home(legacy) {
+        eprintln!("gentle-companion-server: {} exists but does not look like this daemon's home; leaving it untouched and using it.", legacy.display());
+        return legacy.to_path_buf();
+    }
+    match std::fs::rename(legacy, target) {
+        Ok(()) => {
+            eprintln!("gentle-companion-server: moving the companion home from {} to {}", legacy.display(), target.display());
+            target.to_path_buf()
+        }
+        Err(error) => {
+            eprintln!("gentle-companion-server: could not move {} to {} ({error}); using {}", legacy.display(), target.display(), legacy.display());
+            legacy.to_path_buf()
+        }
+    }
 }
 
 pub fn state_file(dir: &Path) -> PathBuf {

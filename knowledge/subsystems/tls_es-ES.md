@@ -34,8 +34,8 @@ exactamente eso, y es optativa porque la mayoría nunca la necesita.
 | Modo | Disparador | Comportamiento |
 | --- | --- | --- |
 | `Off` | Nada configurado | Sin listener HTTPS |
-| `Files { cert, key }` | `PI_COMPANION_TLS_CERT` **y** `PI_COMPANION_TLS_KEY` | Usa tu certificado |
-| `SelfSigned { dir }` | El interruptor persistido activo, o `PI_COMPANION_TLS_SELF_SIGNED` truthy (`1`, `true`, `yes`, `on`) | Genera uno en el primer arranque |
+| `Files { cert, key }` | `GENTLE_COMPANION_TLS_CERT` **y** `GENTLE_COMPANION_TLS_KEY` | Usa tu certificado |
+| `SelfSigned { dir }` | El interruptor persistido activo, o `GENTLE_COMPANION_TLS_SELF_SIGNED` truthy (`1`, `true`, `yes`, `on`) | Genera uno en el primer arranque |
 
 Cert y key son **ambos o ninguno**; con uno solo, el error nombra el que falta
 (`server/src/tls.rs:69–79`). Una superficie TLS mal configurada que cayera silenciosamente
@@ -43,9 +43,9 @@ a HTTP plano sería peor que negarse a arrancar.
 
 Precedencia — dicha con exactitud, porque está documentada en el código (`:37–40`):
 
-1. El par explícito `PI_COMPANION_TLS_CERT` + `PI_COMPANION_TLS_KEY` gana.
+1. El par explícito `GENTLE_COMPANION_TLS_CERT` + `GENTLE_COMPANION_TLS_KEY` gana.
 2. Luego el interruptor persistido `Settings.tlsSelfSigned`.
-3. Luego la variable de entorno `PI_COMPANION_TLS_SELF_SIGNED`.
+3. Luego la variable de entorno `GENTLE_COMPANION_TLS_SELF_SIGNED`.
 
 La preferencia va **antes que la variable de entorno** a propósito, porque el supervisor
 reescribe el entorno del servicio en cada actualización — ver
@@ -58,10 +58,10 @@ reescribe el entorno del servicio en cada actualización — ver
 
 La razón es el supervisor, y este proyecto ya lo sufrió dos veces, en silencio:
 `src/background-service.ts:18` construye `daemon.json` desde el entorno propio de Pi
-(`Object.entries(process.env).filter(... key.startsWith('PI_COMPANION_') || key === 'PATH')`)
+(`Object.entries(process.env).filter(... key.startsWith('GENTLE_COMPANION_') || key === 'PATH')`)
 y el supervisor arranca el daemon con exactamente ese entorno. Cualquier variable
-`PI_COMPANION_*` configurada solo en `daemon.json` se borra la próxima vez que se reinstala
-la extensión — y `PI_COMPANION_TLS_SELF_SIGNED=1` desapareció con ella dos veces, apagando
+`GENTLE_COMPANION_*` configurada solo en `daemon.json` se borra la próxima vez que se reinstala
+la extensión — y `GENTLE_COMPANION_TLS_SELF_SIGNED=1` desapareció con ella dos veces, apagando
 silenciosamente el puerto HTTPS para quien lo hubiera activado. El mismo razonamiento ya
 motivó `Settings.deviceBind` (`server/src/config.rs:46–51`). Un interruptor que el usuario
 activó tiene que sobrevivir a la reescritura del supervisor, así que vive en `state.json`,
@@ -119,7 +119,7 @@ verifica tanto el marcador DER `basicConstraints CA:TRUE` como la extensión key
 
 ## El puerto dedicado
 
-`start_tls_listener` (`server/src/main.rs:530`) hace bind en `PI_COMPANION_TLS_PORT`, por
+`start_tls_listener` (`server/src/main.rs:530`) hace bind en `GENTLE_COMPANION_TLS_PORT`, por
 defecto **puerto de dispositivo + 1** (`tls_port`, `server/src/main.rs:735`).
 
 No es una preferencia. `tailcat serve` reenvía a `127.0.0.1:<puerto de dispositivo>` como
@@ -166,7 +166,7 @@ QR de emparejamiento apunte directo a la superficie HTTPS — ver
 
 **Cuesta:** un certificado self-signed implica una advertencia del navegador en la primera
 visita, y en Firefox en Android el paso extra de **Use Android CA store**. Por eso existen
-`PI_COMPANION_TLS_CERT`/`_KEY` — con un certificado real no hay advertencia alguna.
+`GENTLE_COMPANION_TLS_CERT`/`_KEY` — con un certificado real no hay advertencia alguna.
 
 ## Verificación
 

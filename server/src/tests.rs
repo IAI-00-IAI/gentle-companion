@@ -1626,7 +1626,7 @@ fn the_state_directory_does_not_move_when_sessions_are_found_elsewhere() {
         None,
         config::resolve_agent_home(None, None, home.clone()),
     );
-    assert_eq!(state_dir, home.join(".pi/agent/pi-companion"));
+    assert_eq!(state_dir, home.join(".pi/agent/gentle-companion"));
     let _ = std::fs::remove_dir_all(home);
 }
 
@@ -1660,19 +1660,19 @@ fn companion_data_dir_follows_gentle_shell_agent_home_precedence() {
     // Gentle-shell agent home is the base for companion state.
     assert_eq!(
         config::resolve_data_dir(None, config::resolve_agent_home(Some(gentle.clone()), None, home.clone())),
-        gentle.join("pi-companion"),
+        gentle.join("gentle-companion"),
     );
     // PI_CODING_AGENT_DIR is the next fallback.
     assert_eq!(
         config::resolve_data_dir(None, config::resolve_agent_home(None, Some(pi_dir.clone()), home.clone())),
-        pi_dir.join("pi-companion"),
+        pi_dir.join("gentle-companion"),
     );
     // Plain Pi default: <home>/.pi/agent/pi-companion.
     assert_eq!(
         config::resolve_data_dir(None, config::resolve_agent_home(None, None, home.clone())),
-        home.join(".pi").join("agent").join("pi-companion"),
+        home.join(".pi").join("agent").join("gentle-companion"),
     );
-    // Explicit PI_COMPANION_HOME beats every agent-home fallback.
+    // Explicit GENTLE_COMPANION_HOME beats every agent-home fallback.
     assert_eq!(
         config::resolve_data_dir(
             Some(PathBuf::from("/custom/companion")),
@@ -1735,19 +1735,19 @@ async fn remote_bind_addr_prefers_explicit_device_addr_and_lan_public_url() {
     let state = test_state();
 
     // An explicit device address always wins over the public URL.
-    let _env = EnvGuard::lock(&["PI_COMPANION_DEVICE_ADDR"]);
-    unsafe { std::env::set_var("PI_COMPANION_DEVICE_ADDR", "192.168.2.20:43722"); }
+    let _env = EnvGuard::lock(&["GENTLE_COMPANION_DEVICE_ADDR"]);
+    unsafe { std::env::set_var("GENTLE_COMPANION_DEVICE_ADDR", "192.168.2.20:43722"); }
     assert_eq!(remote_bind_addr(&state).await, "192.168.2.20:43722", "explicit device address wins");
 
     // A device address on a custom port is preserved.
-    unsafe { std::env::set_var("PI_COMPANION_DEVICE_ADDR", "0.0.0.0:9999"); }
+    unsafe { std::env::set_var("GENTLE_COMPANION_DEVICE_ADDR", "0.0.0.0:9999"); }
     assert_eq!(remote_bind_addr(&state).await, "0.0.0.0:9999", "custom device port preserved");
 
     // A malformed device address is ignored and falls through to the default.
-    unsafe { std::env::set_var("PI_COMPANION_DEVICE_ADDR", "not-a-port"); }
+    unsafe { std::env::set_var("GENTLE_COMPANION_DEVICE_ADDR", "not-a-port"); }
     let malformed = remote_bind_addr(&state).await;
     assert!(malformed.starts_with("127.0.0.1:"), "malformed device address falls back to loopback: {malformed}");
-    unsafe { std::env::remove_var("PI_COMPANION_DEVICE_ADDR"); }
+    unsafe { std::env::remove_var("GENTLE_COMPANION_DEVICE_ADDR"); }
 
     // A LAN IP in the public URL becomes the bind address.
     let state_lan = AppState::new(
@@ -1795,13 +1795,13 @@ async fn tailcat_tunnel_serves_the_device_surface_on_loopback() {
     state.settings.write().await.tailcat_enabled = true;
     // Environment lock, then port lock: nothing else mutates the variable or can be handed
     // the same free port between the probe and the bind below.
-    let _env = EnvGuard::lock(&["PI_COMPANION_DEVICE_ADDR"]);
+    let _env = EnvGuard::lock(&["GENTLE_COMPANION_DEVICE_ADDR"]);
     let _port = serialise_port_reservation();
     let port = free_test_port().await;
     // A non-loopback primary bind, as remote_bind_addr produces for an IP public_url.
-    unsafe { std::env::set_var("PI_COMPANION_DEVICE_ADDR", format!("192.168.1.10:{port}")); }
+    unsafe { std::env::set_var("GENTLE_COMPANION_DEVICE_ADDR", format!("192.168.1.10:{port}")); }
     start_tunnel_listener(&state).await;
-    unsafe { std::env::remove_var("PI_COMPANION_DEVICE_ADDR"); }
+    unsafe { std::env::remove_var("GENTLE_COMPANION_DEVICE_ADDR"); }
     assert!(state.tunnel_listener.lock().await.is_some(), "loopback mirror listener started for a non-loopback primary bind");
 
     // A request to 127.0.0.1:<device port> reaches the device surface.
@@ -1867,11 +1867,11 @@ async fn bridge_vendor_assets_are_not_served_without_an_allowed_origin() {
 
 #[tokio::test]
 async fn tunnel_listener_is_skipped_when_the_primary_bind_is_already_loopback() {
-    // Serialised with the tests that patch PI_COMPANION_DEVICE_ADDR: reading the variable
+    // Serialised with the tests that patch GENTLE_COMPANION_DEVICE_ADDR: reading the variable
     // while one of them had it set made this test start a mirror on their port instead of
     // seeing a loopback primary bind.
-    let _env = EnvGuard::lock(&["PI_COMPANION_DEVICE_ADDR"]);
-    unsafe { std::env::remove_var("PI_COMPANION_DEVICE_ADDR"); }
+    let _env = EnvGuard::lock(&["GENTLE_COMPANION_DEVICE_ADDR"]);
+    unsafe { std::env::remove_var("GENTLE_COMPANION_DEVICE_ADDR"); }
     let state = test_state();
     state.settings.write().await.tailcat_enabled = true;
     start_tunnel_listener(&state).await;
@@ -1882,13 +1882,13 @@ async fn tunnel_listener_is_skipped_when_the_primary_bind_is_already_loopback() 
 async fn tunnel_listener_skips_a_taken_loopback_port_instead_of_failing() {
     let state = test_state();
     state.settings.write().await.tailcat_enabled = true;
-    let _env = EnvGuard::lock(&["PI_COMPANION_DEVICE_ADDR"]);
+    let _env = EnvGuard::lock(&["GENTLE_COMPANION_DEVICE_ADDR"]);
     let _port = serialise_port_reservation();
     let port = free_test_port().await;
     let occupied = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
-    unsafe { std::env::set_var("PI_COMPANION_DEVICE_ADDR", format!("192.168.1.10:{port}")); }
+    unsafe { std::env::set_var("GENTLE_COMPANION_DEVICE_ADDR", format!("192.168.1.10:{port}")); }
     start_tunnel_listener(&state).await;
-    unsafe { std::env::remove_var("PI_COMPANION_DEVICE_ADDR"); }
+    unsafe { std::env::remove_var("GENTLE_COMPANION_DEVICE_ADDR"); }
     assert!(state.tunnel_listener.lock().await.is_none(), "a taken loopback port is skipped with a log, not a failure");
     drop(occupied);
 }
@@ -3816,10 +3816,10 @@ impl Daemon {
         std::fs::create_dir_all(home).expect("home");
         let child = std::process::Command::new(daemon_binary())
             .envs([
-                ("PI_COMPANION_HOME", home.as_os_str().to_owned()),
-                ("PI_COMPANION_ADMIN_ADDR", format!("127.0.0.1:{admin}").into()),
-                ("PI_COMPANION_DEVICE_ADDR", format!("127.0.0.1:{device}").into()),
-                ("PI_COMPANION_FEDERATION_ADDR", format!("127.0.0.1:{federation}").into()),
+                ("GENTLE_COMPANION_HOME", home.as_os_str().to_owned()),
+                ("GENTLE_COMPANION_ADMIN_ADDR", format!("127.0.0.1:{admin}").into()),
+                ("GENTLE_COMPANION_DEVICE_ADDR", format!("127.0.0.1:{device}").into()),
+                ("GENTLE_COMPANION_FEDERATION_ADDR", format!("127.0.0.1:{federation}").into()),
             ])
             .stdout(std::process::Stdio::null())
             .stderr(std::fs::File::create(home.join("daemon.log")).expect("log"))
@@ -9332,28 +9332,28 @@ async fn settings_report_an_https_listener_error_and_the_listening_state() {
     assert_eq!(value["tlsStatus"]["listening"], false, "{body}");
     assert_eq!(value["tlsStatus"]["error"], "");
 
-    record_tls_error(&state, "PI_COMPANION_TLS_CERT points at /nowhere/cert-missing".into());
+    record_tls_error(&state, "GENTLE_COMPANION_TLS_CERT points at /nowhere/cert-missing".into());
     let (_, body) = call(&router, get("/api/settings", Some(CONSOLE_ORIGIN), None)).await;
     let value: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(value["tlsStatus"]["listening"], false);
-    assert!(value["tlsStatus"]["error"].as_str().unwrap().contains("PI_COMPANION_TLS_CERT"), "{body}");
+    assert!(value["tlsStatus"]["error"].as_str().unwrap().contains("GENTLE_COMPANION_TLS_CERT"), "{body}");
 }
 
 /// A broken TLS configuration used to be swallowed by `if let Ok(mode)`: nothing listened and
 /// nothing said why. It is recorded where /api/settings reports it.
 #[tokio::test]
 async fn a_broken_tls_configuration_is_recorded_not_swallowed() {
-    let _env = EnvGuard::lock(&["PI_COMPANION_TLS_CERT", "PI_COMPANION_TLS_KEY", "PI_COMPANION_TLS_SELF_SIGNED", "PI_COMPANION_TLS_PORT"]);
+    let _env = EnvGuard::lock(&["GENTLE_COMPANION_TLS_CERT", "GENTLE_COMPANION_TLS_KEY", "GENTLE_COMPANION_TLS_SELF_SIGNED", "GENTLE_COMPANION_TLS_PORT"]);
     unsafe {
-        std::env::set_var("PI_COMPANION_TLS_CERT", "/nowhere/cert-missing");
-        std::env::remove_var("PI_COMPANION_TLS_KEY");
-        std::env::remove_var("PI_COMPANION_TLS_SELF_SIGNED");
+        std::env::set_var("GENTLE_COMPANION_TLS_CERT", "/nowhere/cert-missing");
+        std::env::remove_var("GENTLE_COMPANION_TLS_KEY");
+        std::env::remove_var("GENTLE_COMPANION_TLS_SELF_SIGNED");
     }
     let _port = serialise_port_reservation();
     let state = test_state();
     start_tls_from_settings(&state).await;
     let error = state.tls_error.lock().unwrap().clone();
-    assert!(error.contains("PI_COMPANION_TLS"), "the recorded reason names the variable: {error}");
+    assert!(error.contains("GENTLE_COMPANION_TLS"), "the recorded reason names the variable: {error}");
     assert_eq!(state.tls_port.load(std::sync::atomic::Ordering::Relaxed), 0);
 
     // A complete, valid configuration clears it: a generated pair on a free port.
@@ -9362,9 +9362,9 @@ async fn a_broken_tls_configuration_is_recorded_not_swallowed() {
     let (cert, key, _) = crate::tls::ensure_self_signed(&dir, &["127.0.0.1".to_string()]).expect("a generated pair");
     let free_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     unsafe {
-        std::env::set_var("PI_COMPANION_TLS_CERT", &cert);
-        std::env::set_var("PI_COMPANION_TLS_KEY", &key);
-        std::env::set_var("PI_COMPANION_TLS_PORT", free_port.to_string());
+        std::env::set_var("GENTLE_COMPANION_TLS_CERT", &cert);
+        std::env::set_var("GENTLE_COMPANION_TLS_KEY", &key);
+        std::env::set_var("GENTLE_COMPANION_TLS_PORT", free_port.to_string());
     }
     start_tls_from_settings(&state).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);

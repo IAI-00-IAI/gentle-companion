@@ -32,7 +32,7 @@ daemon, exactly like the browser.
 | `companion_delete_temp_file` | Delete one |
 
 `companion_ask_user` has a second mode worth knowing: when `ctx.mode === "rpc"` **and**
-`PI_COMPANION_AUTOMATION_RUN_ID` is set, it relays through `ctx.ui.select/confirm/input`
+`GENTLE_COMPANION_AUTOMATION_RUN_ID` is set, it relays through `ctx.ui.select/confirm/input`
 instead of the bridge (`src/index.ts:~150`). That is the automation path — a headless Pi
 run has no browser attached to its socket, so the daemon owns the relay and pushes the
 question to devices itself.

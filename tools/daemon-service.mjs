@@ -16,6 +16,7 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { envRenamed } from "./env.mjs";
 import { homedir, platform } from "node:os";
 import { delimiter, join } from "node:path";
 import { promisify } from "node:util";
@@ -23,7 +24,8 @@ import { promisify } from "node:util";
 const exec = promisify(execFile);
 const name = "gentle-companion";
 const label = "dev.gentle-companion.daemon";
-const taskName = "Pi Companion";
+const taskName = "Gentle Companion";
+const retiredTaskName = "Pi Companion";
 
 function die(msg) {
   console.error(`error: ${msg}\n`);
@@ -40,20 +42,20 @@ Commands:
 
 Options:
   --json            Emit one JSON object instead of human-readable text
-  --binary <path>   Server binary to install (default: PI_COMPANION_SERVER, then
+  --binary <path>   Server binary to install (default: GENTLE_COMPANION_SERVER, then
                     server/target/{release,debug}/gentle-companion-server, then PATH)`);
 }
 
 // --- Companion home (mirrors src/home.ts resolveCompanionHome) ---------------
 
 function resolveCompanionHome() {
-  const explicit = process.env.PI_COMPANION_HOME;
+  const explicit = envRenamed('GENTLE_COMPANION_HOME', 'PI_COMPANION_HOME');
   if (explicit) return join(explicit);
   const agentHome =
     process.env.GENTLE_PI_AGENT_HOME ||
     process.env.PI_CODING_AGENT_DIR ||
     join(homedir(), ".pi", "agent");
-  return join(agentHome, "pi-companion");
+  return join(agentHome, "gentle-companion");
 }
 
 // --- Binary resolution -------------------------------------------------------
@@ -82,7 +84,7 @@ function findOnPath(binaryName) {
 
 export async function resolveBinary(explicit) {
   if (explicit) return explicit;
-  const fromEnv = process.env.PI_COMPANION_SERVER;
+  const fromEnv = envRenamed('GENTLE_COMPANION_SERVER', 'PI_COMPANION_SERVER');
   if (fromEnv) return fromEnv;
   const root = repoRoot();
   for (const profile of ["release", "debug"]) {
@@ -125,7 +127,7 @@ run();
 function serviceEnv() {
   return Object.fromEntries(
     Object.entries(process.env).filter(
-      ([key, value]) => value && (key.startsWith("PI_COMPANION_") || key === "PATH")
+      ([key, value]) => value && ((key.startsWith("GENTLE_COMPANION_") || key.startsWith("PI_COMPANION_") || key === "PATH"))
     )
   );
 }
@@ -250,6 +252,8 @@ async function installWin32(dir, execRun) {
     `\uFEFF<?xml version="1.0" encoding="UTF-16"?><Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><Triggers><LogonTrigger><Enabled>true</Enabled><UserId>${xmlEscape(user)}</UserId></LogonTrigger></Triggers><Principals><Principal id="User"><UserId>${xmlEscape(user)}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals><Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure></Settings><Actions Context="User"><Exec><Command>${xmlEscape(process.execPath)}</Command><Arguments>&quot;${xmlEscape(script)}&quot;</Arguments></Exec></Actions></Task>`,
     { encoding: "utf16le", mode: 0o600 }
   );
+  // Retire the task under the old name first, or two scheduled tasks would start the daemon.
+  try { await execRun("schtasks", ["/Delete", "/TN", retiredTaskName, "/F"]); } catch { /* not installed */ }
   await execRun("schtasks", ["/Create", "/F", "/TN", taskName, "/XML", task]);
   await execRun("schtasks", ["/Run", "/TN", taskName]);
   return task;
@@ -288,8 +292,10 @@ function darwinUninstallManualCommand() {
 }
 
 async function uninstallWin32(execRun) {
-  await execRun("schtasks", ["/End", "/TN", taskName]);
-  await execRun("schtasks", ["/Delete", "/TN", taskName, "/F"]);
+  for (const task of [taskName, retiredTaskName]) {
+    await execRun("schtasks", ["/End", "/TN", task]).catch(() => undefined);
+    await execRun("schtasks", ["/Delete", "/TN", task, "/F"]).catch(() => undefined);
+  }
   return taskName;
 }
 
@@ -318,7 +324,7 @@ async function isRegistered() {
 }
 
 async function isDaemonUp(timeoutMs = 800) {
-  const ws = process.env.PI_COMPANION_URL ?? "ws://127.0.0.1:43721";
+  const ws = process.env.GENTLE_COMPANION_URL ?? "ws://127.0.0.1:43721";
   const base = ws.replace(/^ws/, "http").replace(/\/$/, "");
   try {
     const response = await fetch(base + "/api/context", {
@@ -341,7 +347,7 @@ async function doInstall(options) {
   const binary = await resolveBinary(options.binary);
   if (!binary) {
     throw new Error(
-      "No server binary found. Pass --binary <path>, set PI_COMPANION_SERVER, " +
+      "No server binary found. Pass --binary <path>, set GENTLE_COMPANION_SERVER, " +
         "build server/target/{release,debug}/gentle-companion-server, or put " +
         targetBinaryName() +
         " on PATH."

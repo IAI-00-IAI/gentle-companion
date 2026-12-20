@@ -1,5 +1,6 @@
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
 import type { ProviderUsage, UsageWindow } from './protocol.js';
+import { envSwitch } from './env.ts';
 const object = (v: unknown): Record<string, unknown> => v && typeof v === 'object' ? v as Record<string, unknown> : {};
 const window = (used: unknown, reset: unknown): UsageWindow | undefined => {
   if (typeof used !== 'number' || !Number.isFinite(used) || used < 0 || used > 100) return;
@@ -43,7 +44,10 @@ export class ProviderQuotaPoller {
   }
   stop() { this.stopped = true; for (const controller of this.controllers) controller.abort(); }
   async refresh(ctx: ExtensionContext) {
-    if (this.stopped || process.env.PI_COMPANION_QUOTAS === '0') return;
+    // **Opt-in, and off by default.** Asking the providers for subscription limits is an
+    // outbound request with the user's credentials, so it happens only when they asked for it
+    // with GENTLE_COMPANION_QUOTAS=1. It used to be the other way round (on unless =0).
+    if (this.stopped || !envSwitch('GENTLE_COMPANION_QUOTAS', 'PI_COMPANION_QUOTAS')) return;
     let available: ReturnType<ExtensionContext['modelRegistry']['getAvailable']>;
     try { available = ctx.modelRegistry?.getAvailable?.() ?? []; } catch { return; }
     for (const provider of ['openai-codex', 'anthropic']) {

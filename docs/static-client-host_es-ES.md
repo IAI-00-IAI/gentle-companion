@@ -63,7 +63,7 @@ los logs del host. El cliente la guarda y marca el túnel.
 La superficie de dispositivo valida el header `Origin`. Agregá el origen publicado a la
 lista blanca del daemon, o el WebSocket y la API responden `403 Origin not allowed`:
 
-    PI_COMPANION_ALLOWED_ORIGINS=https://<usuario>.github.io
+    GENTLE_COMPANION_ALLOWED_ORIGINS=https://<usuario>.github.io
 
 Definilo en el entorno del servicio (ver los scripts del daemon) y reiniciá el daemon.
 

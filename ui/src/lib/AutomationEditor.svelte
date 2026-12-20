@@ -1,7 +1,7 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import Icon from './Icon.svelte';
-  import { automationDraft, automationTimezones, parseAutomationDraft } from './automations.ts';
+  import { automationDraft, automationTimezones, automationTokenRefusal, draftRunsCommands, parseAutomationDraft, rememberAutomationTokenForTab, storedAutomationToken } from './automations.ts';
   import { t , langStore} from './i18n.svelte.ts';;
   import type { Automation, AutomationDraft } from './types.ts';
   let { automation, busy = false, onsave, oncancel }: { automation?: Automation; busy?: boolean; onsave: (draft: AutomationDraft) => Promise<void>; oncancel: () => void } = $props();
@@ -27,6 +27,18 @@
   ]);
   let error = $state('');
   let stepErrors = $state<Record<number, string>>({});
+  // The token the operator configured on the daemon. Kept in sessionStorage (automations.ts), so
+  // a reload in this tab keeps it and a new tab starts empty.
+  let token = $state(storedAutomationToken());
+  /** The steps still being edited, as the daemon would read each one: malformed text is no command. */
+  function editedSteps(key: Stage): unknown[] {
+    return stages[key].map(step => { try { return JSON.parse(step.text) as unknown; } catch { return null; } });
+  }
+  /**
+   * The daemon gates automations that run a command, so only those ask for the token. The rule is
+   * the daemon's own (`draftRunsCommands`), never a guess from the stage a step sits in.
+   */
+  const needsToken = $derived(draftRunsCommands({ preconditions: editedSteps('preconditions'), actions: editedSteps('actions') }));
 
   function translateAutomationError(message: string): string {
     const stepMatch = message.match(/^([^:]+): (.*)$/);
@@ -96,7 +108,11 @@
       const draft = parseAutomationDraft(JSON.stringify({ name, enabled, schedule: scheduled ? cron : null, timezone, ...parsed, historyLimit,
         ...(retries !== undefined ? { maxRetries: retries } : {}), ...(interval !== undefined ? { retryIntervalSeconds: interval } : {}) }));
       await onsave(draft);
-    } catch (cause) { error = translateAutomationError(cause instanceof Error ? cause.message : t('automation.editor.error.save')); }
+    } catch (cause) {
+      // The gate's 403 is the daemon's sentence, shown verbatim; only its own wording says whether
+      // the token was wrong or `GENTLE_COMPANION_AUTOMATION_TOKEN` was never configured.
+      error = automationTokenRefusal(cause) ?? translateAutomationError(cause instanceof Error ? cause.message : t('automation.editor.error.save'));
+    }
   }
 $effect(() => { $langStore; });
 </script>
@@ -108,6 +124,9 @@ $effect(() => { $langStore; });
     <section class="form-section"><div class="section-title"><Icon name="calendar" /><h3>{t('automation.editor.schedule.title')}</h3></div><label class="check-field"><input type="checkbox" bind:checked={scheduled} />{t('automation.editor.schedule.label')}</label>{#if scheduled}<div class="fields"><label class="field">{t('automation.editor.schedule.cron.label')}<input required bind:value={cron} placeholder={t('automation.editor.schedule.cron.placeholder')} spellcheck="false" /></label><label class="field">{t('automation.editor.schedule.timezone.label')}<select bind:value={timezone}>{#each timezones as zone}<option value={zone}>{zone}</option>{/each}</select></label></div><p class="hint">{t('automation.editor.schedule.hint', { timezone })}</p>{:else}<p class="hint">{t('automation.editor.manual.hint')}</p>{/if}</section>
     <section class="form-section"><div class="section-title"><Icon name="refresh" /><h3>{t('automation.editor.retries.title')}</h3></div><div class="fields"><label class="field">{t('automation.editor.retries.max.label')}<input type="number" min="0" max="5" step="1" bind:value={retries} placeholder={t('automation.editor.retries.max.placeholder')} /></label><label class="field">{t('automation.editor.retries.interval.label')}<input type="number" min="1" max="86400" step="1" bind:value={interval} placeholder={t('automation.editor.retries.interval.placeholder')} /></label></div><p class="hint">{t('automation.editor.retries.hint')}</p></section>
     <section class="form-section"><div class="section-title"><Icon name="archive" /><h3>{t('automation.editor.history.title')}</h3></div><label class="field">{t('automation.editor.history.label')}<input type="number" min="1" max="1000" step="1" bind:value={historyLimit} placeholder={t('automation.editor.history.placeholder')} /></label><p class="hint">{t('automation.editor.history.hint')}</p></section>
+    {#if needsToken}
+      <section class="form-section"><div class="section-title"><Icon name="shield" /><h3>{t('automation.token.title')}</h3></div><label class="field">{t('automation.token.label')}<input type="password" autocomplete="off" spellcheck="false" value={token} aria-label={t('automation.token.aria')} aria-describedby="automation-token-hint" placeholder={t('automation.token.placeholder')} oninput={event => { token = event.currentTarget.value; rememberAutomationTokenForTab(token); }} /></label><p class="hint" id="automation-token-hint">{t('automation.token.hint')}</p></section>
+    {/if}
     {#each labels as stage, index}
       <section class="form-section"><div class="section-title"><span class="step-dot">{index + 1}</span><h3>{stage.title}</h3><span class="count">{t('automation.editor.steps.count', { n: stages[stage.key].length })}</span></div><p class="hint">{stage.note}</p>
         {#each stages[stage.key] as step, stepIndex (step.id)}<div class="step-editor"><div class="step-toolbar"><label for={'step-' + step.id}>{t('automation.editor.step.label', { n: stepIndex + 1 })}</label><div><button type="button" class="btn btn-sm" aria-label={t('automation.editor.step.aria.up', { n: stepIndex + 1 })} disabled={stepIndex === 0} onclick={() => move(stage.key, stepIndex, -1)}>↑</button><button type="button" class="btn btn-sm" aria-label={t('automation.editor.step.aria.down', { n: stepIndex + 1 })} disabled={stepIndex === stages[stage.key].length - 1} onclick={() => move(stage.key, stepIndex, 1)}>↓</button><button type="button" class="btn btn-sm btn-danger" aria-label={t('automation.editor.step.aria.remove', { n: stepIndex + 1 })} onclick={() => stages[stage.key] = stages[stage.key].filter(s => s.id !== step.id)}><Icon name="trash" size={14} /></button></div></div><textarea id={'step-' + step.id} bind:value={step.text} spellcheck="false" rows="7" aria-invalid={Boolean(stepErrors[step.id])} aria-describedby={stepErrors[step.id] ? 'error-' + step.id : undefined}></textarea>{#if stepErrors[step.id]}<p class="error" id={'error-' + step.id}>{stepErrors[step.id]}</p>{/if}</div>{/each}

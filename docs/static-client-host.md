@@ -62,7 +62,7 @@ logs. The client stores it and dials the tunnel.
 The device surface validates the `Origin` header. Add the published origin to the
 daemon's allow-list, or the WebSocket and the API answer `403 Origin not allowed`:
 
-    PI_COMPANION_ALLOWED_ORIGINS=https://<user>.github.io
+    GENTLE_COMPANION_ALLOWED_ORIGINS=https://<user>.github.io
 
 Set it in the service environment (see the daemon scripts) and restart the daemon.
 

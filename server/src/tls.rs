@@ -11,8 +11,8 @@
 //!
 //! Configuration is explicit; with nothing set the daemon behaves exactly as before:
 //!
-//! - `PI_COMPANION_TLS_CERT` + `PI_COMPANION_TLS_KEY`: serve HTTPS with that PEM pair.
-//! - `PI_COMPANION_TLS_SELF_SIGNED=1`: generate (once) and reuse a self-signed
+//! - `GENTLE_COMPANION_TLS_CERT` + `GENTLE_COMPANION_TLS_KEY`: serve HTTPS with that PEM pair.
+//! - `GENTLE_COMPANION_TLS_SELF_SIGNED=1`: generate (once) and reuse a self-signed
 //!   certificate under `<companion home>/tls/`, printing its fingerprint so the phone
 //!   can trust it.
 
@@ -40,18 +40,18 @@ pub enum TlsMode {
 /// rewrites the service environment on every upgrade.
 pub fn resolve_mode(settings_self_signed: bool) -> Result<TlsMode, String> {
     mode_from(
-        std::env::var("PI_COMPANION_TLS_CERT").ok(),
-        std::env::var("PI_COMPANION_TLS_KEY").ok(),
-        if settings_self_signed { Some("1".to_string()) } else { std::env::var("PI_COMPANION_TLS_SELF_SIGNED").ok() },
+        crate::env_names::var("GENTLE_COMPANION_TLS_CERT").ok(),
+        crate::env_names::var("GENTLE_COMPANION_TLS_KEY").ok(),
+        if settings_self_signed { Some("1".to_string()) } else { crate::env_names::var("GENTLE_COMPANION_TLS_SELF_SIGNED").ok() },
         default_tls_dir(),
     )
 }
 
 pub fn mode_from_env() -> Result<TlsMode, String> {
     mode_from(
-        std::env::var("PI_COMPANION_TLS_CERT").ok(),
-        std::env::var("PI_COMPANION_TLS_KEY").ok(),
-        std::env::var("PI_COMPANION_TLS_SELF_SIGNED").ok(),
+        crate::env_names::var("GENTLE_COMPANION_TLS_CERT").ok(),
+        crate::env_names::var("GENTLE_COMPANION_TLS_KEY").ok(),
+        crate::env_names::var("GENTLE_COMPANION_TLS_SELF_SIGNED").ok(),
         default_tls_dir(),
     )
 }
@@ -69,24 +69,24 @@ pub fn mode_from(
             let key = PathBuf::from(key);
             if !cert.is_file() {
                 return Err(format!(
-                    "PI_COMPANION_TLS_CERT points at {} which does not exist",
+                    "GENTLE_COMPANION_TLS_CERT points at {} which does not exist",
                     cert.display()
                 ));
             }
             if !key.is_file() {
                 return Err(format!(
-                    "PI_COMPANION_TLS_KEY points at {} which does not exist",
+                    "GENTLE_COMPANION_TLS_KEY points at {} which does not exist",
                     key.display()
                 ));
             }
             Ok(TlsMode::Files { cert, key })
         }
         (Some(_), None) => Err(
-            "PI_COMPANION_TLS_CERT is set but PI_COMPANION_TLS_KEY is missing; set both or neither"
+            "GENTLE_COMPANION_TLS_CERT is set but GENTLE_COMPANION_TLS_KEY is missing; set both or neither"
                 .to_string(),
         ),
         (None, Some(_)) => Err(
-            "PI_COMPANION_TLS_KEY is set but PI_COMPANION_TLS_CERT is missing; set both or neither"
+            "GENTLE_COMPANION_TLS_KEY is set but GENTLE_COMPANION_TLS_CERT is missing; set both or neither"
                 .to_string(),
         ),
         (None, None) => {
@@ -359,7 +359,7 @@ mod tests {
         let cert = dir.join("cert.pem");
         std::fs::write(&cert, b"x").unwrap();
         let error = mode_from(Some(cert.display().to_string()), None, None, dir).unwrap_err();
-        assert!(error.contains("PI_COMPANION_TLS_KEY"), "error was: {error}");
+        assert!(error.contains("GENTLE_COMPANION_TLS_KEY"), "error was: {error}");
     }
 
     #[test]
@@ -368,7 +368,7 @@ mod tests {
         let key = dir.join("key.pem");
         std::fs::write(&key, b"x").unwrap();
         let error = mode_from(None, Some(key.display().to_string()), None, dir).unwrap_err();
-        assert!(error.contains("PI_COMPANION_TLS_CERT"), "error was: {error}");
+        assert!(error.contains("GENTLE_COMPANION_TLS_CERT"), "error was: {error}");
     }
 
     #[test]

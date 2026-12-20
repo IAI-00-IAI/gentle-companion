@@ -10,7 +10,7 @@
   import clayIcon from '../../../assets/automation-clay.svg';
   import AutomationBadge from '#lib/AutomationBadge.svelte';
   import AutomationPagination from '#lib/AutomationPagination.svelte';
-  import { automationDraft, automationTime, automationSchedule, automationNextRun, automationDuration, automationTriggerState, pageItems } from '#lib/automations.ts';
+  import { automationDraft, automationTime, automationSchedule, automationNextRun, automationDuration, automationTokenHeaders, automationTriggerState, pageItems, storedAutomationToken } from '#lib/automations.ts';
   import { t , langStore} from '#lib/i18n.svelte.ts';;
   import { errorMessage } from '#lib/toast.svelte.ts';
 
@@ -129,7 +129,8 @@
   async function save(draft: AutomationDraft) {
     busy = true;
     try {
-      automation = await companion.request<Automation>(base, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(draft) });
+      // A PUT can add, keep or drop a command step, so it carries the token whenever the tab has one.
+      automation = await companion.request<Automation>(base, { method: 'PUT', headers: { 'content-type': 'application/json', ...automationTokenHeaders(storedAutomationToken()) }, body: JSON.stringify(draft) });
       editing = false;
     } finally { busy = false; }
   }
@@ -138,7 +139,7 @@
     try {
       if (action === 'delete') { await companion.request(base, { method: 'DELETE' }); await goto('/automations'); }
       else if (action === 'toggle' && automation) await save({ ...automationDraft(automation), enabled: !automation.enabled });
-      else { await companion.request(base + '/' + action, { method: 'POST' }); await refresh(); }
+      else { await companion.request(base + '/' + action, { method: 'POST', headers: action === 'start' ? automationTokenHeaders(storedAutomationToken()) : {} }); await refresh(); }
     } catch (cause) { actionError = errorMessage(cause); }
     finally { busy = false; }
   }

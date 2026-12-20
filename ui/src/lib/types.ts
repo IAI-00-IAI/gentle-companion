@@ -186,7 +186,7 @@ export type Settings = {
   portalName: string;
   /** URL the relay reported ready. Discovered by the daemon: read-only here, round-tripped like tailcatAddress. */
   portalUrl: string;
-  /** Extra origins the device surface admits, next to PI_COMPANION_ALLOWED_ORIGINS. */
+  /** Extra origins the device surface admits, next to GENTLE_COMPANION_ALLOWED_ORIGINS. */
   allowedOrigins: string[];
   /**
    * When true, the daemon keeps an inverse SSH tunnel (`ssh -R`) to a host you own.

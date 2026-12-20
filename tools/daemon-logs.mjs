@@ -15,6 +15,7 @@
 // Mirrors the companion-home precedence of src/home.ts without TypeScript.
 
 import { spawn } from "node:child_process";
+import { envRenamed } from "./env.mjs";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { join, resolve } from "node:path";
@@ -22,8 +23,8 @@ import { createInterface } from "node:readline";
 
 const IS_WIN = platform() === "win32";
 const IS_MAC = platform() === "darwin";
-const SYSTEMD_UNIT = "pi-companion.service";
-const LAUNCHD_LABEL = "dev.pi-companion.daemon";
+const SYSTEMD_UNIT = "gentle-companion.service";
+const LAUNCHD_LABEL = "dev.gentle-companion.daemon";
 const LOG_PREDICATE = 'process == "gentle-companion-server"';
 const USAGE =
   "usage: node tools/daemon-logs.mjs [--lines N] [--follow] [--source auto|service|file]";
@@ -35,14 +36,14 @@ function die(msg) {
 
 function resolveCompanionHome() {
   // Same precedence as resolveCompanionHome in src/home.ts:
-  // PI_COMPANION_HOME verbatim, otherwise <agent home>/pi-companion.
-  const explicit = process.env.PI_COMPANION_HOME;
+  // GENTLE_COMPANION_HOME verbatim, otherwise <agent home>/pi-companion.
+  const explicit = envRenamed('GENTLE_COMPANION_HOME', 'PI_COMPANION_HOME');
   if (explicit) return resolve(explicit);
   const agentHome =
     process.env.GENTLE_PI_AGENT_HOME ||
     process.env.PI_CODING_AGENT_DIR ||
     join(homedir(), ".pi", "agent");
-  return join(agentHome, "pi-companion");
+  return join(agentHome, "gentle-companion");
 }
 
 // ---------------------------------------------------------------------------
@@ -256,7 +257,7 @@ async function runFileSource({ lines, follow }) {
     console.log("  RUST_LOG=info gentle-companion-server 2>&1 | tee -a <companion home>/daemon.log");
     console.log("");
     console.log(
-      "if gentle-companion-server is not on PATH, point PI_COMPANION_SERVER at the\n" +
+      "if gentle-companion-server is not on PATH, point GENTLE_COMPANION_SERVER at the\n" +
         "binary first (see the daemon binary resolution table in the README)."
     );
     return { ok: false };

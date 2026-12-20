@@ -89,7 +89,7 @@ Node >=22.17 puede ejecutar el servidor MCP stdio incluido, sin una dependencia 
 gentle-shell mcp add companion-automations -- node --experimental-strip-types --no-warnings /absolute/path/to/gentle-companion/src/automation-mcp.ts
 ```
 
-Otros clientes MCP pueden configurar el mismo ejecutable y argumentos. El servidor expone `companion_automation` con el mismo esquema que la herramienta nativa de extensión. Configura solo una superficie si quieres evitar herramientas duplicadas. Usa la dirección de administración local por defecto, modificable con `PI_COMPANION_URL=ws://127.0.0.1:PORT`; los objetivos de administración no loopback se rechazan.
+Otros clientes MCP pueden configurar el mismo ejecutable y argumentos. El servidor expone `companion_automation` con el mismo esquema que la herramienta nativa de extensión. Configura solo una superficie si quieres evitar herramientas duplicadas. Usa la dirección de administración local por defecto, modificable con `GENTLE_COMPANION_URL=ws://127.0.0.1:PORT`; los objetivos de administración no loopback se rechazan.
 
 ## API HTTP
 
@@ -102,6 +102,8 @@ Consola de administración:
 - `GET /api/automations/{id}/runs/{runId}` → detalles de la ejecución, incluido el resultado.
 
 La superficie de dispositivos emparejados requiere autenticación de dispositivo válida y Origin permitido, y expone solo GET/start/stop. El diseño móvil es una restricción de interfaz, no un rol de autenticación separado; los llamadores de la API de consola local siguen siendo administradores.
+
+**Las automatizaciones que ejecutan comandos necesitan un token de confirmación.** La consola local es loopback y no lleva credencial: cualquier proceso de la máquina alcanza `127.0.0.1:43721`. Por eso crear, cambiar o arrancar una automatización con una acción `command` (directa o como precondición) exige un token configurado por el operador en el daemon: `GENTLE_COMPANION_AUTOMATION_TOKEN`. Las peticiones lo envían en la cabecera `X-Companion-Automation-Token`. Sin la variable configurada la puerta está cerrada: la consola responde `403` nombrando la variable. Las automatizaciones que solo lanzan un turno de `gentle-shell` no están gateadas, ni tampoco la superficie de dispositivos emparejados (que ya se autentica con el token de dispositivo).
 
 ## Archivado automático
 

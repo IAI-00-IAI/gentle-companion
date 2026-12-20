@@ -57,6 +57,7 @@ $effect(() => { $langStore; });
                 <code>{installCommand}</code>
                 <button class="btn btn-ghost" onclick={copyInstall}><Icon name="copy" />{t('help.btn.copy')}</button>
               </div>
+              <p class="subtle">{t('help.local.service.note')}</p>
             {/if}
             {#if 'link' in step && step.link}
               <a class="btn btn-ghost step-link" href={step.link}><Icon name="devices" />{t('help.btn.devices')}</a>

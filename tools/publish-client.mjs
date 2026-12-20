@@ -110,7 +110,7 @@ async function assemble(out) {
   console.log("Next steps:");
   console.log("  1. Publish this directory to your HTTPS host (the pages.yml workflow does it for GitHub Pages).");
   console.log("  2. Open https://<host>/#tunnel=<tc-address>&port=<device-port> on the phone.");
-  console.log("  3. Add that origin to PI_COMPANION_ALLOWED_ORIGINS on the daemon.");
+  console.log("  3. Add that origin to GENTLE_COMPANION_ALLOWED_ORIGINS on the daemon.");
 }
 
 async function check(out) {

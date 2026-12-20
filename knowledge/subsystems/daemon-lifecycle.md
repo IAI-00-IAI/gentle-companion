@@ -61,7 +61,7 @@ unrelated process.
 
 `resolveDaemonBinary` (`src/daemon.ts:~130`) tries, in order:
 
-1. `PI_COMPANION_SERVER` — an explicit path.
+1. `GENTLE_COMPANION_SERVER` — an explicit path.
 2. A local cargo build: `server/target/release`, then `server/target/debug`.
 3. The cached download at `<companion home>/bin/<version>/`.
 4. `PATH`.
@@ -91,7 +91,7 @@ so an offline machine does not hammer GitHub on every Pi start.
 
 | File | Mode | Content |
 | --- | --- | --- |
-| `daemon.json` | 0600 | `{ binary, env }` — env filtered to `PI_COMPANION_*` and `PATH` |
+| `daemon.json` | 0600 | `{ binary, env }` — env filtered to `GENTLE_COMPANION_*` and `PATH` |
 | `supervisor.mjs` | 0600 | Loop that spawns the binary, retries after 3 s, forwards SIGTERM/SIGINT |
 
 Then it registers per platform:
@@ -115,13 +115,13 @@ limit.
 
 | Variable | Effect |
 | --- | --- |
-| `PI_COMPANION_URL` | Admin URL (default `ws://127.0.0.1:43721`, `ws`→`http`) |
-| `PI_COMPANION_AUTOSTART=0` | Skip autostart entirely |
-| `PI_COMPANION_SERVER` | Explicit binary path |
-| `PI_COMPANION_SERVICE=0` | Skip the background-service path, spawn detached |
-| `PI_COMPANION_HOME` | Data and cache root |
+| `GENTLE_COMPANION_URL` | Admin URL (default `ws://127.0.0.1:43721`, `ws`→`http`) |
+| `GENTLE_COMPANION_AUTOSTART=0` | Skip autostart entirely |
+| `GENTLE_COMPANION_SERVER` | Explicit binary path |
+| `GENTLE_COMPANION_SERVICE=0` | Skip the background-service path, spawn detached |
+| `GENTLE_COMPANION_HOME` | Data and cache root |
 
-`resolveCompanionHome` (`src/home.ts`) resolves `PI_COMPANION_HOME` →
+`resolveCompanionHome` (`src/home.ts`) resolves `GENTLE_COMPANION_HOME` →
 `GENTLE_PI_AGENT_HOME` → `PI_CODING_AGENT_DIR` → `~/.pi/agent`.
 
 ## Related

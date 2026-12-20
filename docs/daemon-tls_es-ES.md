@@ -27,7 +27,7 @@ y el túnel cuando el daemon no es alcanzable directamente.
 
 ### Certificado autofirmado (lo más rápido)
 
-    PI_COMPANION_TLS_SELF_SIGNED=1 gentle-companion-server
+    GENTLE_COMPANION_TLS_SELF_SIGNED=1 gentle-companion-server
 
 El daemon genera `<home de Companion>/tls/cert.pem` y `key.pem` en el primer arranque
 (clave en modo `0600`), los reutiliza después para que la huella sea estable, e imprime:
@@ -39,7 +39,7 @@ El daemon genera `<home de Companion>/tls/cert.pem` y `key.pem` en el primer arr
 
 ### Tu propio certificado
 
-    PI_COMPANION_TLS_CERT=/ruta/cert.pem PI_COMPANION_TLS_KEY=/ruta/key.pem gentle-companion-server
+    GENTLE_COMPANION_TLS_CERT=/ruta/cert.pem GENTLE_COMPANION_TLS_KEY=/ruta/key.pem gentle-companion-server
 
 Ambas variables son obligatorias: definir solo una hace que el daemon se niegue a
 arrancar y nombre la variable faltante, en lugar de servir HTTP en silencio mientras el
@@ -47,7 +47,7 @@ usuario cree que TLS está activo.
 
 ### Puerto
 
-`PI_COMPANION_TLS_PORT` permite cambiar el puerto HTTPS. Por defecto es el puerto de
+`GENTLE_COMPANION_TLS_PORT` permite cambiar el puerto HTTPS. Por defecto es el puerto de
 dispositivo más uno, así nunca choca con el túnel.
 
 ## Qué cubre el certificado

@@ -20,7 +20,7 @@ cargo test 171 passing, `npm run test:extension` 428 passing, `npm run ui:check`
   a paired phone dials an address that no longer exists.
 - **Updated: [State](architecture/state.md).** `tlsSelfSigned` and `pairingHttps` are now
   persisted settings, same pattern as `deviceBind`: the supervisor rewrites `daemon.json`
-  from Pi's own environment, erasing any `PI_COMPANION_*` set only there (the HTTPS port
+  from Pi's own environment, erasing any `GENTLE_COMPANION_*` set only there (the HTTPS port
   went dark twice this way).
 - **Updated: [Pairing](flows/pairing.md).** The QR can target HTTPS when `pairingHttps`
   and the TLS port are both up (`pairing_base`); the HTTPS twin of an allowed origin is
@@ -33,7 +33,7 @@ cargo test 171 passing, `npm run test:extension` 428 passing, `npm run ui:check`
   visible to the Companion UI.
 - **Updated: [Deployment](operations/deployment.md).** The static-host route —
   `tools/publish-client.mjs`, `.nojekyll`, `BASE_PATH`, and the
-  `PI_COMPANION_ALLOWED_ORIGINS` requirement.
+  `GENTLE_COMPANION_ALLOWED_ORIGINS` requirement.
 - **Recorded, not solved:** a revoked device does not re-render its page without a reload
   (verified on a phone: inputs 0 before, 2 after); the rule in `pairing-state.ts` is right,
   the rendering is stale.

@@ -258,7 +258,7 @@ export function createTunnelSocket(
   const dial = options.dial ?? createTunnelDialer(config, options);
   const protocols = options.token ? ['pi-companion', 'token.' + options.token] : ['pi-companion'];
   // The daemon's device surface only accepts allowed origins (its public URL origin,
-  // loopback, PI_COMPANION_ALLOWED_ORIGINS); a daemon-served UI's own origin is one.
+  // loopback, GENTLE_COMPANION_ALLOWED_ORIGINS); a daemon-served UI's own origin is one.
   return new DeferredTunnelSocket(dial, { path: '/ws/browser', protocols, origin: pageOrigin() });
 }
 

@@ -4,6 +4,9 @@ Cómo llegar a la **superficie de dispositivo** del companion desde un navegador
 método, con los ajustes exactos, los comandos y el resultado que cabe esperar. Cada bloque
 termina con sus límites y cómo deshacerlo.
 
+**Por qué estos métodos, y qué debe respetar cada uno:** [connection-methods_es-ES.md](connection-methods_es-ES.md)
+([en](connection-methods.md)). Esta guía es el cómo; ese plan es el porqué.
+
 **Estado del código que describe esta guía** (main en `65f5e9f` y posteriores):
 
 - Hay **tres interruptores de túnel independientes**: `tailcatEnabled`, `portalEnabled`,
@@ -18,9 +21,9 @@ termina con sus límites y cómo deshacerlo.
 
 | Superficie | Dirección | Nota |
 | --- | --- | --- |
-| **Superficie de dispositivo** | `127.0.0.1:43722` (por defecto; `deviceBind` o `PI_COMPANION_DEVICE_ADDR`) | Es lo que alcanza **cada** método de esta guía. Empareja dispositivos, sirve la API y la interfaz. Exige token de dispositivo en toda ruta y un `Origin` admitido. |
+| **Superficie de dispositivo** | `127.0.0.1:43722` (por defecto; `deviceBind` o `GENTLE_COMPANION_DEVICE_ADDR`) | Es lo que alcanza **cada** método de esta guía. Empareja dispositivos, sirve la API y la interfaz. Exige token de dispositivo en toda ruta y un `Origin` admitido. |
 | **Consola de administración** | `127.0.0.1:43721` | Solo loopback, **nunca** se expone con ningún método de aquí. |
-| **Superficie HTTPS del dispositivo** (opcional) | puerto de dispositivo + 1 = `43723` (`PI_COMPANION_TLS_PORT`) | Se activa con `PI_COMPANION_TLS_CERT` / `PI_COMPANION_TLS_KEY` (o el interruptor autofirmado). Ver [daemon-tls_es-ES.md](daemon-tls_es-ES.md). |
+| **Superficie HTTPS del dispositivo** (opcional) | puerto de dispositivo + 1 = `43723` (`GENTLE_COMPANION_TLS_PORT`) | Se activa con `GENTLE_COMPANION_TLS_CERT` / `GENTLE_COMPANION_TLS_KEY` (o el interruptor autofirmado). Ver [daemon-tls_es-ES.md](daemon-tls_es-ES.md). |
 
 Todo se configura en **Ajustes → Túnel** y **Ajustes → Dispositivo** (o con los mismos nombres
 por `PUT /api/settings`). Lecturas útiles mientras se sigue un bloque:
@@ -278,7 +281,7 @@ con `ssh` a ella). **Nada que configurar en el daemon salvo un origen admitido.*
 `allowedOrigins`. Añadido: `200`.
 
 **Límites:** HTTP plano — sin service worker, sin instalación, sin avisos. Para HTTPS, reenvía
-al listener TLS del daemon (`ssh -N -L 8443:127.0.0.1:43723 …` con `PI_COMPANION_TLS_CERT/KEY`
+al listener TLS del daemon (`ssh -N -L 8443:127.0.0.1:43723 …` con `GENTLE_COMPANION_TLS_CERT/KEY`
 configurado y un certificado que cuadre con el nombre que abres) y usa `https://…`; un
 certificado autofirmado/local provoca el aviso del navegador y no da el service worker sin
 confiarlo.
@@ -300,9 +303,9 @@ bloques 6 y 3 no necesitan VPS.**
    ssh -i ~/.ssh/companion_tunnel -o BatchMode=yes deploy@vps.example.com true   # debe salir 0
    ```
 2. **El TLS termina en el daemon (preferido):** dale un certificado real para el nombre que
-   apuntará al VPS (`PI_COMPANION_TLS_CERT` / `PI_COMPANION_TLS_KEY`, p. ej. de un
+   apuntará al VPS (`GENTLE_COMPANION_TLS_CERT` / `GENTLE_COMPANION_TLS_KEY`, p. ej. de un
    certificado Let's Encrypt DNS-01) y reinicia el daemon. El listener HTTPS está en el
-   puerto de dispositivo + 1 (`43723`, o `PI_COMPANION_TLS_PORT`); el `-R` del daemon apunta
+   puerto de dispositivo + 1 (`43723`, o `GENTLE_COMPANION_TLS_PORT`); el `-R` del daemon apunta
    ahí, así que `sshd` solo mueve texto cifrado.
 3. En el VPS: `GatewayPorts yes` en `sshd_config`, recarga sshd y el puerto remoto libre
    (`443`).

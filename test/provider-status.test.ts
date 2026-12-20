@@ -32,6 +32,10 @@ test('Codex retains real five-hour percentages and relative reset times without 
 
 test('quota poller resolves each OAuth provider independently and never publishes credentials', async () => {
   const original = globalThis.fetch;
+  const previousQuotas = process.env.GENTLE_COMPANION_QUOTAS;
+  const previousLegacyQuotas = process.env.GENTLE_COMPANION_QUOTAS;
+  delete process.env.GENTLE_COMPANION_QUOTAS;
+  process.env.GENTLE_COMPANION_QUOTAS = '1';
   const reports: unknown[] = [];
   const requests: string[] = [];
   const poller = new ProviderQuotaPoller(value => reports.push(value));
@@ -49,7 +53,40 @@ test('quota poller resolves each OAuth provider independently and never publishe
     assert.equal(requests.length, 2); assert.equal(reports.length, 2);
     assert.ok(!JSON.stringify(reports).includes(token));
     assert.ok(!JSON.stringify(reports).includes('private-anthropic-token'));
-  } finally { poller.stop(); globalThis.fetch = original; }
+  } finally {
+    poller.stop(); globalThis.fetch = original;
+    if (previousQuotas === undefined) delete process.env.GENTLE_COMPANION_QUOTAS; else process.env.GENTLE_COMPANION_QUOTAS = previousQuotas;
+    if (previousLegacyQuotas === undefined) delete process.env.GENTLE_COMPANION_QUOTAS; else process.env.GENTLE_COMPANION_QUOTAS = previousLegacyQuotas;
+  }
+});
+
+test('the quota poller is off by default and only an explicit =1 reference turns it on', async () => {
+  const original = globalThis.fetch;
+  const previousQuotas = process.env.GENTLE_COMPANION_QUOTAS;
+  const previousLegacyQuotas = process.env.GENTLE_COMPANION_QUOTAS;
+  delete process.env.GENTLE_COMPANION_QUOTAS;
+  delete process.env.GENTLE_COMPANION_QUOTAS;
+  const requests: string[] = [];
+  globalThis.fetch = async url => { requests.push(String(url)); return new Response('{}'); };
+  const ctx: any = { modelRegistry: {
+    getAvailable: () => [{ provider: 'openai-codex' }], isUsingOAuth: () => true,
+    getApiKeyAndHeaders: async () => ({ ok: true, apiKey: 'header.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjb3VudCJ9fQ.sig' })
+  } };
+  const poller = new ProviderQuotaPoller(() => {});
+  try {
+    await poller.refresh(ctx);
+    assert.equal(requests.length, 0, 'unset means off: no outbound quota request without an explicit opt-in');
+    process.env.GENTLE_COMPANION_QUOTAS = '0';
+    await poller.refresh(ctx);
+    assert.equal(requests.length, 0, 'any value other than 1 keeps it off');
+    process.env.GENTLE_COMPANION_QUOTAS = '1';
+    await poller.refresh(ctx);
+    assert.equal(requests.length, 1, 'GENTLE_COMPANION_QUOTAS=1 opts in');
+  } finally {
+    poller.stop(); globalThis.fetch = original;
+    if (previousQuotas === undefined) delete process.env.GENTLE_COMPANION_QUOTAS; else process.env.GENTLE_COMPANION_QUOTAS = previousQuotas;
+    if (previousLegacyQuotas === undefined) delete process.env.GENTLE_COMPANION_QUOTAS; else process.env.GENTLE_COMPANION_QUOTAS = previousLegacyQuotas;
+  }
 });
 
 test('provider errors become readable replayable feed entries without leaking raw payloads', () => {

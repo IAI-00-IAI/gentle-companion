@@ -101,7 +101,7 @@ design:
 **`require_device_origin`** (`:791`): GET and HEAD may omit `Origin`; a WebSocket upgrade
 or a mutating request may not. The allow-list is the union of the loopback origins of the
 actual `remote_addr()` (`http://127.0.0.1|localhost|[::1]:port`, `:637`), the origin of
-`PI_COMPANION_PUBLIC_URL`, and `PI_COMPANION_ALLOWED_ORIGINS`.
+`GENTLE_COMPANION_PUBLIC_URL`, and `GENTLE_COMPANION_ALLOWED_ORIGINS`.
 
 **`require_console_origin`** (`:808`): same shape, but the allow-list is only the loopback
 origins of `local_addr()` plus the extra origins. The comment in the source states the

@@ -95,7 +95,7 @@ puertos default 80 y 443 removidos, y rechazando userinfo. Esto hace que `http:/
 **`require_device_origin`** (`:791`): GET y HEAD pueden omitir `Origin`; un upgrade de
 WebSocket o un request de mutación no. La allow-list es la unión de los orígenes loopback
 de la `remote_addr()` real (`http://127.0.0.1|localhost|[::1]:port`, `:637`), el origen de
-`PI_COMPANION_PUBLIC_URL` y `PI_COMPANION_ALLOWED_ORIGINS`.
+`GENTLE_COMPANION_PUBLIC_URL` y `GENTLE_COMPANION_ALLOWED_ORIGINS`.
 
 **`require_console_origin`** (`:808`): misma forma, pero la allow-list es solo los orígenes
 loopback de `local_addr()` más los orígenes extra. El comentario en el código fuente dice

@@ -95,7 +95,7 @@ sequenceDiagram
 The agent action is `Action::Pi { prompt, cwd, timeout_seconds }`, with the wire name
 `gentle-shell` (see [below](#the-agent-action)).
 It spawns `gentle-shell` (`PI_PROGRAM`, `server/src/automation.rs:724`) with
-`PI_COMPANION_AUTOMATION_{ID,RUN_ID}` in the environment, registers a **read-only,
+`GENTLE_COMPANION_AUTOMATION_{ID,RUN_ID}` in the environment, registers a **read-only,
 remote-enabled** session, relays `extension_ui_request` asks to devices with deadlines, and
 completes on `agent_settled` (`:830–1050`).
 

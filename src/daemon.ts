@@ -1,4 +1,4 @@
-import { spawn, execFile } from "node:child_process";
+import { spawn, execFile, type ChildProcess, type SpawnOptions, type StdioOptions } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, existsSync, openSync, readFileSync, renameSync, statSync } from "node:fs";
 import { chmod, mkdir, open, rename, rm, stat, writeFile } from "node:fs/promises";
@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { resolveCompanionHome } from "./home.ts";
+import { ensureCompanionHome, resolveCompanionHome } from "./home.ts";
+import { envRenamed, envSwitch } from "./env.ts";
 
 /**
  * Zero-config daemon lifecycle.
@@ -28,7 +29,7 @@ let lastDownloadFailure: { at: number; error: Error } | null = null;
 export type DaemonLog = (message: string, level?: "info" | "warning" | "error") => void;
 
 export function adminHttpUrl() {
-  const ws = process.env.PI_COMPANION_URL ?? "ws://127.0.0.1:43721";
+  const ws = envRenamed("GENTLE_COMPANION_URL", "PI_COMPANION_URL") ?? "ws://127.0.0.1:43721";
   return ws.replace(/^ws/, "http").replace(/\/$/, "");
 }
 
@@ -106,7 +107,7 @@ async function downloadRelease(version: string, log: DaemonLog) {
   const dir = cacheDir(version);
   const target = join(dir, EXE);
   const exact = "https://github.com/" + REPO + "/releases/download/v" + version + "/";
-  log("Downloading Pi Companion daemon v" + version + "…");
+  log("Downloading the gentle-companion daemon v" + version + " from https://github.com/" + REPO + "/releases (verified against SHA256SUMS) into " + dir + "…");
   const base = exact;
   const archiveRes = await fetch(base + asset, { signal: AbortSignal.timeout(120_000) });
   if (!archiveRes.ok) throw new Error("download failed: " + archiveRes.status + " " + asset);
@@ -132,20 +133,21 @@ async function downloadRelease(version: string, log: DaemonLog) {
   if (process.platform !== "win32") await chmod(join(staging, EXE), 0o755);
   await rename(join(staging, EXE), target);
   await rm(staging, { recursive: true, force: true });
-  log("Pi Companion daemon installed at " + target);
+  log("gentle-companion daemon installed at " + target);
   return target;
 }
 
 /**
  * Binary resolution order:
- * 1. PI_COMPANION_SERVER (explicit override)
+ * 1. GENTLE_COMPANION_SERVER (explicit override)
  * 2. a local cargo build inside this package checkout: release, then debug as a fallback — dev workflow
  * 3. cached release download for this package version
  * 4. pi-companion-server on PATH
  * 5. download the matching GitHub release (sha256-verified) into the cache
  */
 export async function resolveDaemonBinary(log: DaemonLog) {
-  if (process.env.PI_COMPANION_SERVER) return process.env.PI_COMPANION_SERVER;
+  const server = envRenamed("GENTLE_COMPANION_SERVER", "PI_COMPANION_SERVER");
+  if (server) return server;
   const dev = localDaemonBinary();
   if (dev) return dev;
   const version = packageVersion();
@@ -185,7 +187,7 @@ export async function writeLockPid(
 }
 
 async function acquireLock() {
-  const lock = join(tmpdir(), "pi-companion-spawn.lock");
+  const lock = join(tmpdir(), "gentle-companion-spawn.lock");
   try {
     const handle = await open(lock, "wx");
     await writeLockPid(handle, String(process.pid));
@@ -303,10 +305,11 @@ function openDaemonLog(): number | "ignore" {
 }
 
 export async function ensureDaemon(log: DaemonLog) {
+  ensureCompanionHome();
   const expectedVersion = packageVersion();
   const running = await daemonContext();
   if (running && versionAtLeast(running.version, expectedVersion)) return true;
-  if (process.env.PI_COMPANION_AUTOSTART === "0" || !isLocalTarget()) return Boolean(running);
+  if (envRenamed("GENTLE_COMPANION_AUTOSTART", "PI_COMPANION_AUTOSTART") === "0" || !isLocalTarget()) return Boolean(running);
 
   const release = await acquireLock();
   if (!release) return await waitForDaemon(10_000, expectedVersion); // another Pi session is starting/upgrading it
@@ -323,8 +326,17 @@ export async function ensureDaemon(log: DaemonLog) {
       throw new Error("replacement daemon version does not match installed extension v" + expectedVersion);
     }
     let managed = false;
-    if (process.env.PI_COMPANION_SERVICE !== "0") {
+    // **Installing a background service is an explicit choice** (`GENTLE_COMPANION_SERVICE=1`):
+    // it writes a supervisor and a service unit into the user's own config directory and starts
+    // it at every login. Unrequested, the daemon runs detached and is announced as such.
+    if (envSwitch("GENTLE_COMPANION_SERVICE", "PI_COMPANION_SERVICE")) {
       try {
+        log(
+          "Installing the companion background service: supervisor and configuration under " +
+          join(resolveCompanionHome(), "service") +
+          " and the per-user service unit (systemd user unit / launchd LaunchAgent / Windows scheduled task). " +
+          "It starts the daemon at every login. `/companion uninstall` removes it."
+        );
         const { startBackgroundService } = await import("./background-service.js");
         await startBackgroundService(binary); managed = true;
       }
@@ -341,9 +353,11 @@ export async function ensureDaemon(log: DaemonLog) {
       // A supervisor already running the old binary restarts using the updated config.
       return await waitForDaemon(15_000, expectedVersion);
     }
+    log("Starting the companion daemon detached from " + binary + " (it keeps running after this session; no service was installed)");
     await new Promise<void>((resolve, reject) => {
       const log = openDaemonLog();
-      const child = spawn(binary, [], { detached: true, stdio: ["ignore", log, log], windowsHide: true });
+      const spawnOptions: SpawnOptions = { detached: true, stdio: ["ignore", log, log] as StdioOptions, windowsHide: true };
+      const child: ChildProcess = spawn(binary, [], spawnOptions);
       if (typeof log === "number") { try { closeSync(log); } catch { /* the child holds its own copy */ } }
       child.once("error", reject);
       child.once("spawn", () => { child.unref(); resolve(); });

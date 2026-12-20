@@ -114,7 +114,7 @@ Dos razones para que el nombre en el cable no sea `pi`:
 
 La acción de agente es `Action::Pi { prompt, cwd, timeout_seconds }` (`server/src/automation.rs:28–32`).
 Spawnnea `gentle-shell` (`PI_PROGRAM`, `server/src/automation.rs:724`) con
-`PI_COMPANION_AUTOMATION_{ID,RUN_ID}` en el entorno, registra una sesión **read-only y
+`GENTLE_COMPANION_AUTOMATION_{ID,RUN_ID}` en el entorno, registra una sesión **read-only y
 remote-enabled**, retransmite los asks de `extension_ui_request` a los dispositivos con
 deadlines, y completa en `agent_settled` (`:830–1050`).
 

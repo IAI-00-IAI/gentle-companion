@@ -52,7 +52,7 @@ child.on("error", (err) => die(`spawn failed: ${err.message}`));
 child.on("close", (code) => {
   if (code === 0) {
     console.log(`Installed ${PACKAGE}. Start ${isGentle ? "Gentle Shell" : "Pi"} to load the extension.`);
-    console.log("Companion data home defaults to <agent home>/pi-companion. Set PI_COMPANION_HOME to override.");
+    console.log("Companion data home defaults to <agent home>/pi-companion. Set GENTLE_COMPANION_HOME to override.");
   } else {
     die(`install exited with code ${code}`);
   }

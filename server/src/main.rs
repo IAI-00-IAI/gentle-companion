@@ -11,6 +11,7 @@ mod automation;
 mod assets;
 mod bridge;
 mod config;
+mod env_names;
 mod portal;
 mod ssh_tunnel;
 mod tailcat;
@@ -64,7 +65,7 @@ use uuid::Uuid;
 /// A variable nobody reads and a value silently refused look identical from outside, and
 /// neither leaves a trace to grep. This line is the only place either can be seen.
 fn listen_addr(var: &str, default: &'static str) -> &'static str {
-    let Ok(value) = std::env::var(var) else { return default };
+    let Ok(value) = crate::env_names::var(var) else { return default };
     match crate::listen_policy::judge(&value) {
         crate::listen_policy::Verdict::Accepted { addr, resolved_to } => {
             if addr == value {
@@ -90,10 +91,10 @@ static LOCAL_ADDR_CELL: std::sync::OnceLock<&'static str> = std::sync::OnceLock:
 static FEDERATION_ADDR_CELL: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 static REMOTE_ADDR_CELL: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
-fn local_addr() -> &'static str { LOCAL_ADDR_CELL.get_or_init(|| listen_addr("PI_COMPANION_ADMIN_ADDR", "127.0.0.1:43721")) }
+fn local_addr() -> &'static str { LOCAL_ADDR_CELL.get_or_init(|| listen_addr("GENTLE_COMPANION_ADMIN_ADDR", "127.0.0.1:43721")) }
 /// Loopback default for the device surface; overridden by `remote_bind_addr` when the
 /// public URL points at a LAN IP address.
-fn remote_addr() -> &'static str { REMOTE_ADDR_CELL.get_or_init(|| listen_addr("PI_COMPANION_DEVICE_ADDR", "127.0.0.1:43722")) }
+fn remote_addr() -> &'static str { REMOTE_ADDR_CELL.get_or_init(|| listen_addr("GENTLE_COMPANION_DEVICE_ADDR", "127.0.0.1:43722")) }
 
 /// Federation surface: loopback only, reached through a tunnel.
 ///
@@ -105,7 +106,7 @@ fn remote_addr() -> &'static str { REMOTE_ADDR_CELL.get_or_init(|| listen_addr("
 /// `listen_addr` refuses anything that is not `127.0.0.1`, and that is wanted here: the
 /// tunnel forwards to loopback, so nothing needs to be exposed on an interface.
 fn federation_addr() -> &'static str {
-    FEDERATION_ADDR_CELL.get_or_init(|| listen_addr("PI_COMPANION_FEDERATION_ADDR", "127.0.0.1:43724"))
+    FEDERATION_ADDR_CELL.get_or_init(|| listen_addr("GENTLE_COMPANION_FEDERATION_ADDR", "127.0.0.1:43724"))
 }
 
 /// The level that actually applies to one session: **the narrower of the peer's and the grant's.**
@@ -223,9 +224,9 @@ fn is_ip_literal(host: &str) -> bool {
 /// If `public_url` points at an IP address (LAN), the device surface listens on that
 /// IP so other devices on the network can reach it. If `public_url` is a domain name
 /// (a tunnel or reverse proxy), it listens on loopback and the tunnel forwards.
-/// An explicit non-loopback `PI_COMPANION_DEVICE_ADDR` always wins.
+/// An explicit non-loopback `GENTLE_COMPANION_DEVICE_ADDR` always wins.
 /// Extract (host, port) from a full `http(s)://` URL or a bare `host:port`
-/// string. The env var `PI_COMPANION_DEVICE_ADDR` is a bare `host:port`, so
+/// string. The env var `GENTLE_COMPANION_DEVICE_ADDR` is a bare `host:port`, so
 /// this tolerates both forms so that an explicit non-loopback bind address
 /// is honored rather than silently falling through to loopback.
 fn hostport_any(value: &str) -> Option<(String, u16)> {
@@ -245,7 +246,7 @@ async fn remote_bind_addr(state: &AppState) -> String {
     if !configured.trim().is_empty() {
         return configured.trim().to_string();
     }
-    if let Some(addr) = std::env::var("PI_COMPANION_DEVICE_ADDR").ok() {
+    if let Some(addr) = crate::env_names::var("GENTLE_COMPANION_DEVICE_ADDR").ok() {
         if let Some((_, port)) = hostport_any(&addr) {
             if (1..=65535).contains(&port) {
                 return addr;
@@ -381,7 +382,7 @@ struct AppState {
     /// to trust it before the app can be installed, and downloading it is the only way to
     /// do that without moving files by hand.
     tls_cert: Arc<std::sync::RwLock<Option<Arc<std::path::PathBuf>>>>,
-    /// Extra origins allowed on the paired-device surface (PI_COMPANION_ALLOWED_ORIGINS).
+    /// Extra origins allowed on the paired-device surface (GENTLE_COMPANION_ALLOWED_ORIGINS).
     extra_origins: Vec<String>,
     browser_tx: broadcast::Sender<Value>,
     kick_tx: broadcast::Sender<Kick>,
@@ -652,11 +653,11 @@ async fn main() {
 
     let data_dir = config::data_dir();
     let persisted = config::load(&data_dir).await;
-    let env_public_url = std::env::var("PI_COMPANION_PUBLIC_URL")
+    let env_public_url = crate::env_names::var("GENTLE_COMPANION_PUBLIC_URL")
         .ok()
         .map(|value| value.trim().trim_end_matches('/').to_string())
         .filter(|value| !value.is_empty());
-    let extra_origins = std::env::var("PI_COMPANION_ALLOWED_ORIGINS")
+    let extra_origins = crate::env_names::var("GENTLE_COMPANION_ALLOWED_ORIGINS")
         .unwrap_or_default()
         .split(',')
         .filter_map(origin_of)
@@ -3740,11 +3741,11 @@ async fn pairing_base(state: &AppState) -> String {
     https_twin(&public, https_port).unwrap_or(public)
 }
 
-/// Port of the opt-in HTTPS surface: `PI_COMPANION_TLS_PORT`, else device port + 1.
+/// Port of the opt-in HTTPS surface: `GENTLE_COMPANION_TLS_PORT`, else device port + 1.
 ///
 /// A dedicated port keeps the tunnel's plain-HTTP loopback mirror working.
 async fn tls_port(state: &AppState) -> u16 {
-    if let Ok(value) = std::env::var("PI_COMPANION_TLS_PORT") {
+    if let Ok(value) = crate::env_names::var("GENTLE_COMPANION_TLS_PORT") {
         if let Ok(port) = value.trim().parse::<u16>() {
             return port;
         }
@@ -4013,7 +4014,7 @@ async fn broadcast_ssh_update(state: &AppState) {
 /// Start the inverse SSH tunnel when enabled.
 ///
 /// **The target is decided here, not by the operator**: with TLS configured on the daemon
-/// (`PI_COMPANION_TLS_CERT/KEY` or the self-signed switch) the `-R` forwards to the HTTPS
+/// (`GENTLE_COMPANION_TLS_CERT/KEY` or the self-signed switch) the `-R` forwards to the HTTPS
 /// listener's port, so the TLS handshake ends in this process and the remote sshd only moves
 /// bytes; without TLS it forwards to the plain device port, and a reverse proxy on the remote
 /// host is what terminates TLS. **No URL is discovered**: ssh prints none, so the public URL is
@@ -5059,7 +5060,7 @@ async fn print_banner(state: &AppState) {
     let public = public_url(state).await;
     let remote_bind = remote_bind_addr(state).await;
     let public_note = if state.env_public_url.is_some() {
-        "from PI_COMPANION_PUBLIC_URL"
+        "from GENTLE_COMPANION_PUBLIC_URL"
     } else if public == config::DEFAULT_PUBLIC_URL {
         "default, this computer only; set one in Settings"
     } else {

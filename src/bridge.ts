@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { envRenamed } from "./env.ts";
 import WebSocket from "ws";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { relayDialogs, ToolDialogRelay, type AskChannel, type AskInput } from "./ask.js";
@@ -333,7 +334,7 @@ export class CompanionBridge implements AskChannel {
   }
 
   private open() {
-    const base = process.env.PI_COMPANION_URL ?? "ws://127.0.0.1:43721";
+    const base = envRenamed("GENTLE_COMPANION_URL", "PI_COMPANION_URL") ?? "ws://127.0.0.1:43721";
     const ws = new WebSocket(base.replace(/\/$/, "") + "/ws/bridge/" + this.sessionId, { handshakeTimeout: 15_000 });
     this.ws = ws;
     const alive = () => {
