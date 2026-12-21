@@ -196,3 +196,27 @@ test('answering once cannot wedge the sheet', () => {
   assert.match(sheet, /toasts\.show\(/, 'no feedback when the send fails');
   assert.match(sheet, /function skip\(\)/, 'no escape hatch if the send fails');
 });
+
+test('the question sheet speaks the console language: no English literals left in the markup', () => {
+  // Ricardo, 21 dic: with the catalogue in Spanish the sheet showed English words next to
+  // translated aria-labels. Every visible string goes through t() and exists in both catalogues.
+  const i18n = readFileSync(new URL('../ui/src/lib/i18n.svelte.ts', import.meta.url), 'utf8');
+  const keys = [
+    'ask.source.asking', 'ask.source.select', 'ask.source.confirm', 'ask.source.input',
+    'ask.question.sr', 'ask.multi.hint', 'ask.answer.label', 'ask.answer.typed',
+    'ask.other.label', 'ask.other.hint', 'ask.other.aria', 'ask.later', 'ask.skip',
+    'ask.answer', 'ask.notconnected',
+  ];
+  for (const key of keys) {
+    assert.equal(i18n.match(new RegExp(`'${key.replaceAll('.', '\\.')}':`, 'g'))?.length, 2, `${key} in en and es`);
+    // The four source labels are looked up through the sourceLabel map, so the key appears as a
+    // quoted string and is passed to t() at the call site; the rest are direct t('key') calls.
+    assert.ok(sheet.includes(`t('${key}')`) || sheet.includes(`'${key}'`), `${key} is used through t()`);
+  }
+  // Literals that used to be hardcoded in the sheet.
+  for (const literal of ['Pi is asking', 'Choose an option', 'Pi needs input', 'Question from Pi', 'Choose any', 'Type your answer', 'Write your own answer', 'Your own answer', '>Later<', '>Skip<', '>Answer<']) {
+    assert.ok(!sheet.includes(literal), `hardcoded English still in AskSheet: ${literal}`);
+  }
+  assert.match(i18n, /'ask.later': 'Después'/, 'es says Después');
+  assert.match(i18n, /'ask.answer': 'Responder'/, 'es says Responder');
+});

@@ -53,3 +53,31 @@ jobs:
         with:
           workspaces: server
       - run: cargo test --manifest-path server/Cargo.toml
+
+  # The Linux ARM64 binary is only built in release.yml (tags). This job compiles it on
+  # every push and pull request, so the target cannot break unnoticed between releases.
+  # It links (not just `cargo check`) and runs no tests: there is no qemu here.
+  rust-arm64:
+    needs: extension-ui
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: companion-web-ui
+          path: server/web-dist
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server
+          key: aarch64-unknown-linux-gnu
+      - name: Cross link for Linux ARM64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+      - name: Build Linux ARM64
+        run: cargo build --release --manifest-path server/Cargo.toml --target aarch64-unknown-linux-gnu
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc

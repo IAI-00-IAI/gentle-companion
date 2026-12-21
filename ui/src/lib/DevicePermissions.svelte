@@ -35,8 +35,15 @@
   }
 
   async function testNotification() {
-    const shown = await devicePermissions.notify(t('permissions.notifications.test'), t('permissions.notifications.test.description'), { tag: 'pi-companion-test' });
-    if (!shown) toasts.show(t('permissions.notifications.test.fail'), 'error');
+    // Two notifications on purpose (Ricardo): one normal, like the idle/stopped alerts, and one
+    // with requireInteraction: true, like the ask alerts. A desktop that drops transient
+    // notifications hides the first and keeps the second, so the test shows what this browser
+    // actually does with both shapes instead of assuming one.
+    const title = t('permissions.notifications.test');
+    const body = t('permissions.notifications.test.description');
+    const normal = await devicePermissions.notify(title, body, { tag: 'pi-companion-test' });
+    const interactive = await devicePermissions.notify(title, body, { tag: 'pi-companion-test-interactive', requireInteraction: true });
+    if (!normal || !interactive) toasts.show(t('permissions.notifications.test.fail'), 'error');
   }
 
   function hint(kind: 'notifications' | 'camera', state: PermissionValue) {

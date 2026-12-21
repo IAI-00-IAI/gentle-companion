@@ -64,3 +64,27 @@ test('the permission row aligns from the top so tall rows do not stretch the ico
 		'baseline alignment against a tall action row pushed the icon and copy apart'
 	);
 });
+
+test('the settings page input rule does not paint checkboxes as 44px text fields', () => {
+	// Measured on the Settings page: the notifications toggle input was 13x44, background
+	// rgb(247,243,245) and box-shadow --clay-pressed — the shadow above and below Ricardo saw —
+	// because `.automation-workspace input` in automation.css matched it. The rule now excludes
+	// checkbox and radio; after, the box measures 13x13, transparent, no shadow.
+	const automation = readFileSync(new URL('../ui/src/lib/automation.css', import.meta.url), 'utf8');
+	const rule = automation.match(/\.automation-workspace input[^{]*\{[^}]*\}/);
+	assert.ok(rule, 'the automation-workspace input rule must exist');
+	assert.match(rule[0], /:not\(\[type='checkbox'\]\)/, 'checkbox must be excluded from the text-field rule');
+	assert.match(rule[0], /:not\(\[type='radio'\]\)/, 'radio must be excluded too');
+	assert.doesNotMatch(rule[0], /^\.automation-workspace input,/, 'the bare input selector must be gone');
+});
+
+test('the test button launches both shapes: one normal alert and one with requireInteraction', () => {
+	// Ricardo: the ask notification popped, the test one did not; a desktop that drops transient
+	// notifications hides the normal one. So the test fires both shapes — normal (idle/stopped)
+	// and interactive (ask) — with distinct tags, and warns when either call fails.
+	const test = permissions.match(/async function testNotification\(\) \{[\s\S]*?\n  \}/);
+	assert.ok(test, 'testNotification must exist');
+	assert.match(test[0], /tag:\s*'pi-companion-test'/, 'the normal alert keeps its own tag');
+	assert.match(test[0], /tag:\s*'pi-companion-test-interactive',\s*requireInteraction:\s*true/, 'the interactive alert carries requireInteraction and a distinct tag');
+	assert.equal((test[0].match(/devicePermissions\.notify\(/g) ?? []).length, 2, 'two notifications, not one');
+});

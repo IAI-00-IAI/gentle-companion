@@ -7,6 +7,7 @@ import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { ensureCompanionHome, resolveCompanionHome } from "./home.ts";
+import { releaseAssetFor } from "./release-asset.ts";
 import { envRenamed, envSwitch } from "./env.ts";
 
 /**
@@ -71,12 +72,7 @@ function cacheDir(version: string) {
 }
 
 function releaseAsset() {
-  const os = process.platform === "darwin" ? "darwin" : process.platform === "win32" ? "windows" : process.platform === "linux" ? "linux" : null;
-  const arch = process.arch === "arm64" ? "arm64" : process.arch === "x64" ? "x86_64" : null;
-  if (!os || !arch) return null;
-  const supported = new Set(["linux-x86_64", "darwin-arm64", "darwin-x86_64", "windows-x86_64"]);
-  if (!supported.has(os + "-" + arch)) return null;
-  return "gentle-companion-server-" + os + "-" + arch + (os === "windows" ? ".zip" : ".tar.gz");
+  return releaseAssetFor(process.platform, process.arch);
 }
 
 function onPath() {

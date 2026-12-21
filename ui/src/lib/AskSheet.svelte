@@ -26,12 +26,14 @@
   const ask = $derived(asks[Math.min(index, asks.length - 1)]);
   const OTHER = '__other__';
 
+  // Key names, translated where they are painted: with the catalogue in Spanish the sheet used
+  // to show English words next to translated aria-labels (Ricardo, 21 dic).
   const sourceLabel: Record<AskRequest['source'], string> = {
-    companion: 'Pi is asking',
-    tool: 'Pi is asking',
-    select: 'Choose an option',
-    confirm: 'Confirm',
-    input: 'Pi needs input'
+    companion: 'ask.source.asking',
+    tool: 'ask.source.asking',
+    select: 'ask.source.select',
+    confirm: 'ask.source.confirm',
+    input: 'ask.source.input'
   };
 
   // Open for every question we have not seen yet; keep "Later" for ones already shown.
@@ -187,12 +189,12 @@ const seen = new Set<string>();
     if (!ask || !complete) return;
     const answers: AskAnswers = {};
     for (const question of ask.questions) answers[question.id] = answerFor(question);
-    if (!companion.answer(sessionId, ask.requestId, answers)) toasts.show('Not connected. Try again in a moment.', 'error');
+    if (!companion.answer(sessionId, ask.requestId, answers)) toasts.show(t('ask.notconnected'), 'error');
   }
 
   function skip() {
     if (!ask) return;
-    if (!companion.dismissAsk(sessionId, ask.requestId)) toasts.show('Not connected. Try again in a moment.', 'error');
+    if (!companion.dismissAsk(sessionId, ask.requestId)) toasts.show(t('ask.notconnected'), 'error');
   }
 
   function later() {
@@ -211,13 +213,13 @@ const seen = new Set<string>();
     <div class="sheet-head">
       <span class="ask-icon"><Icon name="question" size={18} /></span>
       <div class="head-text">
-        <span class="eyebrow">{sourceLabel[ask.source]}</span>
+        <span class="eyebrow">{t(sourceLabel[ask.source])}</span>
         {#if collapsed}
-          <strong id="ask-title" class="sr-only">{sourceLabel[ask.source]}</strong>
+          <strong id="ask-title" class="sr-only">{t(sourceLabel[ask.source])}</strong>
         {:else if ask.title}
           <strong id="ask-title">{ask.title}</strong>
         {:else}
-          <strong id="ask-title" class="sr-only">Question from Pi</strong>
+          <strong id="ask-title" class="sr-only">{t('ask.question.sr')}</strong>
         {/if}
       </div>
       {#if collapsed}
@@ -245,16 +247,16 @@ const seen = new Set<string>();
             <legend>
               {#if question.header}<span class="chip on">{question.header}</span>{/if}
               <span class="q">{question.question}</span>
-              {#if question.multiSelect}<span class="subtle hint">Choose any</span>{/if}
+              {#if question.multiSelect}<span class="subtle hint">{t('ask.multi.hint')}</span>{/if}
             </legend>
 
             {#if freeText(question)}
-              <label class="sr-only" for="free-{question.id}">Your answer</label>
+              <label class="sr-only" for="free-{question.id}">{t('ask.answer.label')}</label>
               <textarea
                 id="free-{question.id}"
                 class="textarea"
                 rows="3"
-                placeholder={question.placeholder || 'Type your answer'}
+                placeholder={question.placeholder || t('ask.answer.typed')}
                 bind:value={other[question.id]}></textarea>
             {:else}
               <div class="options">
@@ -281,10 +283,10 @@ const seen = new Set<string>();
                       checked={Boolean(otherOn[question.id])}
                       onchange={() => choose(question, OTHER)} />
                     <span class="mark" aria-hidden="true"><Icon name="check" size={14} /></span>
-                    <span class="option-text"><strong>Other</strong><span class="muted">Write your own answer</span></span>
+                    <span class="option-text"><strong>{t('ask.other.label')}</strong><span class="muted">{t('ask.other.hint')}</span></span>
                   </label>
                   {#if otherOn[question.id]}
-                    <label class="sr-only" for="other-{question.id}">Your own answer</label>
+                    <label class="sr-only" for="other-{question.id}">{t('ask.other.aria')}</label>
                     <input id="other-{question.id}" class="input" autocomplete="off" placeholder={t('ask.answer.placeholder')} bind:value={other[question.id]} />
                   {/if}
                 {/if}
@@ -295,9 +297,9 @@ const seen = new Set<string>();
       </form>
 
       <div class="sheet-foot">
-        <button type="button" class="btn" onclick={later}>Later</button>
-        <button type="button" class="btn btn-ghost" onclick={skip}>Skip</button>
-        <button type="submit" form="ask-form" class="btn btn-primary" disabled={!complete}><Icon name="send" size={16} />Answer</button>
+        <button type="button" class="btn" onclick={later}>{t('ask.later')}</button>
+        <button type="button" class="btn btn-ghost" onclick={skip}>{t('ask.skip')}</button>
+        <button type="submit" form="ask-form" class="btn btn-primary" disabled={!complete}><Icon name="send" size={16} />{t('ask.answer')}</button>
       </div>
     {/if}
   {/if}

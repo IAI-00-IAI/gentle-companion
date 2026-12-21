@@ -13,6 +13,7 @@ test('live spawn-lock owners are not evicted during long downloads; dead owners 
     .replace('join(tmpdir(), "gentle-companion-spawn.lock")', `join(${JSON.stringify(dir)}, "lock")`)
     .replace('async function acquireLock()', 'export async function acquireLock()')
     .replace('import { ensureCompanionHome, resolveCompanionHome } from "./home.ts";', "const resolveCompanionHome = () => ''; const ensureCompanionHome = () => '';")
+    .replace('import { releaseAssetFor } from "./release-asset.ts";', "const releaseAssetFor = (p, a) => { const os = p === 'darwin' ? 'darwin' : p === 'win32' ? 'windows' : p === 'linux' ? 'linux' : null; const ar = a === 'arm64' ? 'arm64' : a === 'x64' ? 'x86_64' : null; if (!os || !ar) return null; const s = new Set(['linux-x86_64', 'linux-arm64', 'darwin-arm64', 'darwin-x86_64', 'windows-x86_64']); if (!s.has(os + '-' + ar)) return null; return 'gentle-companion-server-' + os + '-' + ar + (os === 'windows' ? '.zip' : '.tar.gz'); };")
     .replace('import { envRenamed, envSwitch } from "./env.ts";', "const envRenamed = (name, legacy) => process.env[name] ?? process.env[legacy]; const envSwitch = (name, legacy) => envRenamed(name, legacy) === '1';");
   const js = (await import('typescript')).default.transpileModule(source, { compilerOptions: { module: 99, target: 99 } }).outputText;
   const daemon = await import(moduleURL(js));
@@ -43,6 +44,7 @@ test('failed replacement preparation leaves the running daemon untouched', async
     .replace('join(tmpdir(), "gentle-companion-spawn.lock")', `join(${JSON.stringify(dir)}, "lock")`)
     .replace('const binary = await resolveDaemonBinary(log);', `const binary = await Promise.reject(new Error('download failed'))`)
     .replace('import { ensureCompanionHome, resolveCompanionHome } from "./home.ts";', "const resolveCompanionHome = () => ''; const ensureCompanionHome = () => '';")
+    .replace('import { releaseAssetFor } from "./release-asset.ts";', "const releaseAssetFor = (p, a) => { const os = p === 'darwin' ? 'darwin' : p === 'win32' ? 'windows' : p === 'linux' ? 'linux' : null; const ar = a === 'arm64' ? 'arm64' : a === 'x64' ? 'x86_64' : null; if (!os || !ar) return null; const s = new Set(['linux-x86_64', 'linux-arm64', 'darwin-arm64', 'darwin-x86_64', 'windows-x86_64']); if (!s.has(os + '-' + ar)) return null; return 'gentle-companion-server-' + os + '-' + ar + (os === 'windows' ? '.zip' : '.tar.gz'); };")
     .replace('import { envRenamed, envSwitch } from "./env.ts";', "const envRenamed = (name, legacy) => process.env[name] ?? process.env[legacy]; const envSwitch = (name, legacy) => envRenamed(name, legacy) === '1';")
   const js = (await import('typescript')).default.transpileModule(source, { compilerOptions: { module: 99, target: 99 } }).outputText;
   const previousFetch = globalThis.fetch;

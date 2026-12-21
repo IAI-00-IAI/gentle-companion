@@ -24,7 +24,12 @@
 .automation-workspace .collection-toolbar p { font-size: .73rem; margin-top: calc(4px * var(--dens)); }
 .automation-workspace .filters { display: flex; gap: calc(10px * var(--dens)); flex-wrap: wrap; align-items: end; }
 .automation-workspace .filter-field { display: grid; gap: calc(5px * var(--dens)); font-size: .68rem; font-weight: 650; color: var(--text-2); }
-.automation-workspace input, .automation-workspace select { min-height: 44px; border: 1px solid var(--border-strong); border-radius: 12px; padding: calc(9px * var(--dens)) calc(12px * var(--dens)); color: var(--text); background: var(--surface-2); box-shadow: var(--clay-pressed); max-width: 100%; font-size: .8rem; }
+/* Checkboxes and radios are not text fields: this rule used to paint every input in a page
+   with .automation-workspace — including the notification toggle in Settings — as a 44px tall
+   box with the clay shadow and a pale background, which read as a shadow above and below and
+   stretched the line. Settings' own .check-field workaround only covered the fields it names;
+   excluding the two native controls here fixes it at the root. */
+.automation-workspace input:not([type='checkbox']):not([type='radio']), .automation-workspace select { min-height: 44px; border: 1px solid var(--border-strong); border-radius: 12px; padding: calc(9px * var(--dens)) calc(12px * var(--dens)); color: var(--text); background: var(--surface-2); box-shadow: var(--clay-pressed); max-width: 100%; font-size: .8rem; }
 .automation-workspace .search-input { width: 240px; }
 .automation-workspace .collection-scroll { max-height: min(65vh, 680px); overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; padding: calc(4px * var(--dens)) calc(8px * var(--dens)) calc(12px * var(--dens)) calc(4px * var(--dens)); }
 .automation-workspace .automation-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: calc(16px * var(--dens)); }
