@@ -26,7 +26,7 @@ Las capturas de pantalla usan sesiones de demostración, no datos de conversaci�
 **Requisitos:** Node **22.19+** — el mismo mínimo que declara Gentle Shell 1.4.0 — y Rust estable sólo si
 compilas desde el código; el paquete npm trae el binario del daemon, así que instalar no necesita toolchain.
 
-**Dos paquetes, dos versiones, y ninguna es «la más nueva».** Companion va por la **0.9.13**. El canal entre
+**Dos paquetes, dos versiones, y ninguna es «la más nueva».** Companion va por la **0.9.19**. El canal entre
 agentes es **Gentle Intercom, 0.20.6**, en npm como `gentle-intercom` y en [su propio
 repositorio](https://github.com/IAI-00-IAI/gentle-intercom); su README lleva la línea de instalación y el
 requisito para que las respuestas se correlacionen: **ambos extremos necesitan 0.20.3 o superior**. Son
@@ -38,8 +38,8 @@ código modificado a quien lo usa. Ejecutarlo sin modificar, para ti o para tu e
 
     gentle-shell install npm:gentle-companion
 
-**Los dos paquetes están en el registro de npm.** `npm:gentle-companion` resuelve a la **0.9.13**, y la
-línea de abajo instala esa misma 0.9.13 desde el repositorio, que es donde está la etiqueta:
+**Los dos paquetes están en el registro de npm.** `npm:gentle-companion` resuelve a la **0.9.19**, y la
+línea de abajo instala esa misma 0.9.19 desde el repositorio, que es donde está la etiqueta:
 
     gentle-shell install git:github.com/IAI-00-IAI/gentle-companion
 
@@ -47,7 +47,7 @@ Con Gentle Shell, instala el mismo paquete estándar:
 
     gentle-shell install npm:gentle-companion
 
-Gentle Shell usa el comando de paquete nativo, por lo que se aplica la misma carga del manifiesto de `pi`, de la extensión y de las skills. Cuando se carga la extensión, comprueba el daemon local y lo inicia si es necesario, descargando la liberación (release) correspondiente verificada con sha256 en `~/.pi/agent/pi-companion/bin/<version>/`. El inicio del daemon **no** comparte tu sesión.
+Gentle Shell usa el comando de paquete nativo, por lo que se aplica la misma carga del manifiesto de `pi`, de la extensión y de las skills. Cuando se carga la extensión, comprueba el daemon local y lo inicia si es necesario, descargando la liberación (release) correspondiente verificada con sha256 en `~/.pi/agent/gentle-companion/bin/<version>/`. El inicio del daemon **no** comparte tu sesión.
 
 Usa `/remote-control` en cualquier sesión para alternar el compartir; `/remote-control on` y `/remote-control off` son alternativas explícitas. No se requiere `/companion` como prerequisito. `/companion` y `/companion off` permanecen como alias de compatibilidad.
 
@@ -61,7 +61,7 @@ La extensión arranca el daemon al cargarse: sondea el puerto de administración
 | --- | --- |
 | `node tools/daemon.mjs start\|stop\|status\|restart` | Ciclo de vida manual. `status` sondea el puerto de administración e informa estado/versión/pid; `start` resuelve el binario, lo lanza en segundo plano y espera a que responda; `stop` envía SIGTERM y espera a que el puerto se cierre. Agregá `--json` para salida legible por máquina. |
 | `node tools/daemon-service.mjs install\|uninstall\|status` | Registra, quita o informa el servicio de usuario: `systemd --user` en Linux, `launchd` en macOS, Task Scheduler en Windows. Refleja lo que registra la extensión, así ambos caminos se mantienen coherentes. `--binary <ruta>` permite indicar el binario. |
-| `node tools/daemon-logs.mjs [--lines N] [--follow]` | Muestra el log del daemon: `journalctl --user -u pi-companion.service` en Linux, `log show`/`log stream` en macOS, y el archivo de log cuando existe. Explica qué hacer cuando la plataforma no guarda log. |
+| `node tools/daemon-logs.mjs [--lines N] [--follow]` | Muestra el log del daemon: `journalctl --user -u gentle-companion.service` en Linux, `log show`/`log stream` en macOS, y el archivo de log cuando existe. Explica qué hacer cuando la plataforma no guarda log. |
 
 Las mismas acciones están disponibles vía `npm run`:
 
@@ -154,18 +154,18 @@ El binario del daemon se resuelve en este orden:
 Companion guarda su estado, ajustes, el registro de asociación y la caché del daemon bajo un directorio de Companion. El directorio se resuelve en este orden:
 
 1. `GENTLE_COMPANION_HOME`, cuando está establecido (la sustitución completa, comportamiento sin cambios)
-2. `<agent home>/pi-companion`, donde `<agent home>` proviene de:
+2. `<agent home>/gentle-companion`, donde `<agent home>` proviene de:
    - `GENTLE_PI_AGENT_HOME`, cuando está establecido (valor por defecto del iniciador de Gentle Shell)
    - `PI_CODING_AGENT_DIR`, cuando está establecido (directorio de agente de Gentle Shell)
    - `~/.pi/agent`, de otro modo
 
-Por lo tanto, bajo Gentle Shell, Companion por defecto usa `<GENTLE_PI_AGENT_HOME>/gentle-companion` en lugar de `~/.pi/agent/gentle-companion`, mientras que `GENTLE_COMPANION_HOME` siempre gana.
+Por lo tanto, bajo Gentle Shell, Companion por defecto usa `<GENTLE_PI_AGENT_HOME>/gentle-companion`; sin lanzador resuelve a `<PI_CODING_AGENT_DIR>/gentle-companion` o `~/.pi/agent/gentle-companion`. `GENTLE_COMPANION_HOME` siempre gana.
 
 El directorio de datos por defecto era `<agent home>/pi-companion`. En el primer arranque con el nombre nuevo se **mueve** a `<agent home>/gentle-companion` y el movimiento se anuncia en stderr — pero sólo si el directorio viejo parece el de esta extensión (`state.json` con settings y devices, o una de nuestras carpetas). Un directorio `pi-companion` que parezca de otro se deja intacto y se sigue usando, con un aviso: puede pertenecer a otra extensión.
 
 **El LaunchAgent de macOS y la tarea programada de Windows se han renombrado** (`dev.gentle-companion.daemon`, `Gentle Companion`); al instalar se retira la etiqueta/tarea vieja, y `/companion uninstall` borra ambos nombres. **Ese código de instalador se escribió sin ventana de prueba en macOS ni Windows** — el feedback de usuarios de esos sistemas es bienvenido. El estado de asociación, los ajustes, la carpeta del servicio y la caché del binario del daemon siguen todos el mismo directorio.
 
-**Instalar el servicio de fondo por usuario es una elección explícita**: con `GENTLE_COMPANION_SERVICE=1` la extensión escribe, lo anuncia antes y lo arranca: `<companion home>/service/supervisor.mjs`, `<companion home>/service/daemon.json` y la unidad de servicio por usuario — Linux `~/.config/systemd/user/gentle-companion.service`, macOS `~/Library/LaunchAgents/dev.pi-companion.daemon.plist`, Windows la tarea programada `Pi Companion`. Sin pedirlo (lo predeterminado), el daemon corre despegado, y ambos caminos dicen lo que van a hacer antes de hacerlo.
+**Instalar el servicio de fondo por usuario es una elección explícita**: con `GENTLE_COMPANION_SERVICE=1` la extensión escribe, lo anuncia antes y lo arranca: `<companion home>/service/supervisor.mjs`, `<companion home>/service/daemon.json` y la unidad de servicio por usuario — Linux `~/.config/systemd/user/gentle-companion.service`, macOS `~/Library/LaunchAgents/dev.gentle-companion.daemon.plist`, Windows la tarea programada `Gentle Companion`. Sin pedirlo (lo predeterminado), el daemon corre despegado, y ambos caminos dicen lo que van a hacer antes de hacerlo.
 
 **Para quitarlo: `/companion uninstall`** (o `/companion uninstall --purge`, o `node tools/daemon-service.mjs uninstall`). Detiene el daemon, deshabilita y elimina la unidad, y borra el supervisor y `daemon.json`. **El directorio de datos de Companion — ajustes, emparejamientos, datos — se conserva** salvo que se pase `--purge`. La eliminación del paquete por sí sola no desinstala un servicio del SO.
 
@@ -183,7 +183,7 @@ Variables de entorno opcionales (ninguna es requerida):
 | GENTLE_COMPANION_ALLOWED_ORIGINS | lado del daemon: orígenes de navegador adicionales, separados por comas, aceptados además de las direcciones de loopback y la URL pública |
 | GENTLE_COMPANION_ADMIN_ADDR, GENTLE_COMPANION_DEVICE_ADDR | lado del daemon: direcciones de escucha de loopback (por defecto `127.0.0.1:43721` / `127.0.0.1:43722`), para ejecutar un segundo daemon junto al habitual, por ejemplo, para capturas de pantalla. La extensión sigue buscando 43721 a menos que `GENTLE_COMPANION_URL` apunte a otra parte |
 | GENTLE_PI_AGENT_HOME | el directorio de datos de Companion se convierte en `<GENTLE_PI_AGENT_HOME>/gentle-companion`; Gentle Shell lo establece. Lo sobrescribe `GENTLE_COMPANION_HOME` |
-| PI_CODING_AGENT_DIR | el directorio de datos de Companion se convierte en `<PI_CODING_AGENT_DIR>/pi-companion`; directorio de agente de Gentle Shell. Lo sobrescriben `GENTLE_COMPANION_HOME`, `GENTLE_PI_AGENT_HOME` |
+| PI_CODING_AGENT_DIR | el directorio de datos de Companion se convierte en `<PI_CODING_AGENT_DIR>/gentle-companion`; directorio de agente de Gentle Shell. Lo sobrescriben `GENTLE_COMPANION_HOME`, `GENTLE_PI_AGENT_HOME` |
 **Todas las variables se llamaban antes `PI_COMPANION_*`.** Gana el nombre `GENTLE_COMPANION_*`; el viejo se sigue leyendo con un aviso de una línea en stderr, así una unidad o un perfil sin actualizar sigue funcionando.
 
 Administración local:
@@ -255,7 +255,7 @@ Cada dispositivo asociado muestra un estado en vivo de **Conectado** / **Descone
 - **Desconectar**: termina las conexiones en vivo del dispositivo (código de cierre de WebSocket 4001). Sigue asociado y puede reconectar cuando su usuario lo elija.
 - **Revocar**: elimina su credencial y corta sus conexiones (código de cierre 4003). El dispositivo limpia su credencial guardada y debe escanear un código nuevo.
 
-Los dispositivos asociados (nombre, agente de usuario del navegador, horas de asociación y última vista, hash de la credencial) y los ajustes sobreviven a los reinicios del daemon. Se guardan en `~/.pi/agent/pi-companion/state.json`, creados con modo 0600 dentro de un directorio 0700 y reemplazados de forma atómica; un modo más permisivo encontrado al inicio se restringe. Sobrescribe el directorio con `GENTLE_COMPANION_HOME`.
+Los dispositivos asociados (nombre, agente de usuario del navegador, horas de asociación y última vista, hash de la credencial) y los ajustes sobreviven a los reinicios del daemon. Se guardan en `~/.pi/agent/gentle-companion/state.json`, creados con modo 0600 dentro de un directorio 0700 y reemplazados de forma atómica; un modo más permisivo encontrado al inicio se restringe. Sobrescribe el directorio con `GENTLE_COMPANION_HOME`.
 
 Un teléfono se asocia una vez con el daemon. Las sesiones individuales de Gentle Shell hacen opt-in usando `/remote-control`. Esta elección se guarda en el historial de sesiones de Gentle Shell: reanudar esa misma sesión restaura el compartir a menos que hayas usado `/remote-control off`. Las sesiones nuevas y los forks no heredan el opt-in de otra sesión. Después de actualizar desde 0.3.6 o versiones anteriores, habilita el compartir una vez para guardar esta elección; las versiones más antiguas no la registraban.
 
@@ -719,12 +719,12 @@ Clona el repositorio y luego:
 
 `npm run serve` construye la interfaz Svelte integrada y inicia el daemon Rust en primer plano. Imprime:
 
-      Gentle Companion v0.9.13
+      Gentle Companion v0.9.19
 
       Console          http://127.0.0.1:43721
       Paired devices   http://127.0.0.1:43722
       Pairing links    http://127.0.0.1:43722  (default, this computer only; set one in Settings)
-      Data             ~/.pi/agent/pi-companion  (0 paired)
+      Data             ~/.pi/agent/gentle-companion  (0 paired)
 
 Si ya hay un daemon en ejecución (por ejemplo, uno que una sesión de Gentle Shell inició automáticamente), `npm run serve` imprime su dirección de consola y sale en lugar de iniciar una segunda copia. Detén el que está en ejecución primero (`pkill -f gentle-companion-server`) si quieres que tu nueva compilación tome el control. Establece `RUST_LOG` (por ejemplo `RUST_LOG=debug`) para logs más detallados.
 
@@ -773,15 +773,13 @@ Luego inicia Gentle Shell. El inicio de la extensión asegura que el daemon libe
 
 El paquete lleva la palabra clave requerida `pi-package`, lo que hace que el paquete npm publicado sea elegible para su descubrimiento en la galería de paquetes de Pi (https://pi.dev/packages). El manifiesto también incluye palabras clave de descubrimiento enfocadas como `pi-extension`, `pi-coding-agent`, `remote-control` y `session-dashboard`. Los paquetes proporcionados por el host (@earendil-works/pi-coding-agent, typebox) son dependencias de pareja (peer), como exige Gentle Shell.
 
-GitHub Actions se ejecuta solo para etiquetas de liberación. Hacer push de commits ordinarios o abrir peticiones de pull no dispara ningún flujo de trabajo; CI también puede iniciarse manualmente con workflow_dispatch.
+CI se ejecuta en cada push y en cada petición de pull (con Node 25), y también puede iniciarse a mano con workflow_dispatch. El flujo de liberación se dispara solo con una etiqueta `vX.Y.Z`, y `Publish client` es manual.
 
-Una etiqueta que coincide con vX.Y.Z dispara tanto los flujos de trabajo de CI como de liberación.
-
-Antes de publicar, el flujo de trabajo requiere que X.Y.Z coincida tanto con package.json como con server/Cargo.toml. Luego ejecuta las comprobaciones de TypeScript y Rust, construye archivos nativos del daemon para Linux x86_64, macOS arm64, macOS x86_64 y Windows x86_64, genera sumas de verificación SHA-256 y crea una liberación de GitHub.
+Antes de publicar, el flujo de trabajo requiere que X.Y.Z coincida tanto con package.json como con server/Cargo.toml. Luego ejecuta las comprobaciones de TypeScript y Rust, construye archivos nativos del daemon para Linux x86_64 y arm64, macOS arm64, macOS x86_64 y Windows x86_64, genera sumas de verificación SHA-256 y crea una liberación de GitHub.
 
 Solo después de que exista la liberación de GitHub, la misma etiqueta publica gentle-companion en npm con procedencia (provenance) a través de la publicación confiable de npm (GitHub OIDC). No se requiere un NPM_TOKEN de larga vida. El publicador confiable debe apuntar al propietario de GitHub IAI-00-IAI, repositorio gentle-companion, flujo de trabajo release.yml. Las instalaciones por git no requieren credencial de npm.
 
-Al cargar la extensión, Companion descarga `gentle-companion-server-<os>-<arch>` para su propia versión de paquete (`releases/download/v<version>/`) si es necesario, verifica `SHA256SUMS` y la versión del binario, y lo cachea bajo `~/.pi/agent/pi-companion/bin/<version>/`. Las actualizaciones preparan el sustituto antes de detener con gracia el daemon más antiguo. Las instalaciones por git por delante de la liberación más reciente deben proporcionar una compilación local coincidente; las liberaciones faltantes nunca disparan una degradación o apagado.
+Al cargar la extensión, Companion descarga `gentle-companion-server-<os>-<arch>` para su propia versión de paquete (`releases/download/v<version>/`) si es necesario, verifica `SHA256SUMS` y la versión del binario, y lo cachea bajo `~/.pi/agent/gentle-companion/bin/<version>/`. Las actualizaciones preparan el sustituto antes de detener con gracia el daemon más antiguo. Las instalaciones por git por delante de la liberación más reciente deben proporcionar una compilación local coincidente; las liberaciones faltantes nunca disparan una degradación o apagado.
 
 ## Límite de seguridad
 
@@ -808,7 +806,9 @@ El diseño sigue algunas reglas innegociables:
 
 ## Cambios
 
-**Nuevo en 0.9.13:** lo que ha traído la línea 0.9 desde la 0.9.0. Un turno en marcha se puede detener con Esc o desde el control junto al trío — un peer compartido con `write` también puede pararlo, y el registro dice quién lo hizo. El **trabajo en segundo plano** lee la instantánea de escritorio de Gentle Shell y conserva en pestañas lo detenido. La fila de una sesión **federada** muestra el semáforo del peer y cuándo otra máquina espera tu respuesta, el historial federado retrocede por páginas, y las respuestas llevan la sesión del emisor como dirección de vuelta. La consola remota puede teclear el **código de autorización** que pide el servidor, y solo un rechazo de credencial desempareja el dispositivo. La **densidad** es un modo compacto para toda la consola. Un socket de Pi perdido entra en una ventana de gracia para reconectar en vez de pararse; el daemon prefiere el binario release al de depuración; un prompt federado está limitado a 32 KiB y se nombra el campo cuando se rechaza; y la lista de preguntas pendientes marca la lista obsoleta como obsoleta. El código también compila en Windows.
+**Nuevo en 0.9.19:** el directorio de datos de Companion pasa a ser `gentle-companion` (se mueve desde `pi-companion` en el primer arranque, anunciándolo) y las variables de entorno se renombran a `GENTLE_COMPANION_*` — el nombre viejo `PI_COMPANION_*` se sigue leyendo con un aviso. La unidad de systemd, el LaunchAgent de macOS y la tarea de Windows llevan también el nombre nuevo. El servicio de fondo por usuario es ahora una elección explícita (`GENTLE_COMPANION_SERVICE=1`) y se retira con `/companion uninstall [--purge]`; las peticiones de cuota están apagadas salvo que se ponga `GENTLE_COMPANION_QUOTAS=1`; una automatización que ejecuta comandos pide el token de confirmación (`GENTLE_COMPANION_AUTOMATION_TOKEN`, enviado como `X-Companion-Automation-Token`). El daemon de Linux ARM64 también se construye y se publica — cinco objetivos — y la extensión conoce el nombre de su asset. Ajustes → Túnel añade dos formas más de salir: el **túnel portal** (relay propio, TLS terminando en nuestro lado) y el **túnel SSH inverso** (`ssh -R`), con la guía del operador en `docs/connection-methods-guide_es-ES.md` y el plan detrás en `docs/connection-methods_es-ES.md`. CI corre en cada push y petición de pull. Además: la hoja de preguntas flota y habla español, el chip de modelo abre un selector con búsqueda, la paleta se puede personalizar, y el oyente TLS reintenta y dice por qué no está corriendo.
+
+**En 0.9.13:** lo que ha traído la línea 0.9 desde la 0.9.0. Un turno en marcha se puede detener con Esc o desde el control junto al trío — un peer compartido con `write` también puede pararlo, y el registro dice quién lo hizo. El **trabajo en segundo plano** lee la instantánea de escritorio de Gentle Shell y conserva en pestañas lo detenido. La fila de una sesión **federada** muestra el semáforo del peer y cuándo otra máquina espera tu respuesta, el historial federado retrocede por páginas, y las respuestas llevan la sesión del emisor como dirección de vuelta. La consola remota puede teclear el **código de autorización** que pide el servidor, y solo un rechazo de credencial desempareja el dispositivo. La **densidad** es un modo compacto para toda la consola. Un socket de Pi perdido entra en una ventana de gracia para reconectar en vez de pararse; el daemon prefiere el binario release al de depuración; un prompt federado está limitado a 32 KiB y se nombra el campo cuando se rechaza; y la lista de preguntas pendientes marca la lista obsoleta como obsoleta. El código también compila en Windows.
 
 **En 0.9.6:** la cabecera de la sesión, junto al título, deja elegir el **modelo**, el **esfuerzo de pensamiento** y el **modo de permiso** — normal, auto, YOLO o super-YOLO.
 

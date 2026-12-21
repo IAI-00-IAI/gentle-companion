@@ -26,7 +26,7 @@ Screenshots use demo sessions, not private conversation data, and are regenerate
 **Requirements:** Node **22.19+** — the same floor Gentle Shell 1.4.0 declares — and stable Rust only when
 you build from source; the npm package ships the daemon binary, so installing needs no toolchain.
 
-**Two packages, two versions, and neither is «the newer one».** Companion is **0.9.13**. The channel between
+**Two packages, two versions, and neither is «the newer one».** Companion is **0.9.19**. The channel between
 agents is **Gentle Intercom, 0.20.6**, on npm as `gentle-intercom` and in [its own
 repository](https://github.com/IAI-00-IAI/gentle-intercom); its README carries the install line and the
 requirement for correlated answers: **both ends need 0.20.3 or newer**. Separate releases, separate
@@ -39,8 +39,8 @@ nothing of you.
 
     gentle-shell install npm:gentle-companion
 
-**Both packages are on the npm registry.** `npm:gentle-companion` resolves to **0.9.13**, and the line below
-installs that same 0.9.13 from the repository, which is where the tag lives:
+**Both packages are on the npm registry.** `npm:gentle-companion` resolves to **0.9.19**, and the line below
+installs that same 0.9.19 from the repository, which is where the tag lives:
 
     gentle-shell install git:github.com/IAI-00-IAI/gentle-companion
 
@@ -48,7 +48,7 @@ With Gentle Shell, install the same standard package:
 
     gentle-shell install npm:gentle-companion
 
-Gentle Shell uses the native package command, so the same `pi` manifest, extension and skill loading apply. When the extension loads, it checks the local daemon and starts it if needed, downloading the matching sha256-verified release into `~/.pi/agent/pi-companion/bin/<version>/`. Daemon startup does **not** share your session.
+Gentle Shell uses the native package command, so the same `pi` manifest, extension and skill loading apply. When the extension loads, it checks the local daemon and starts it if needed, downloading the matching sha256-verified release into `~/.pi/agent/gentle-companion/bin/<version>/`. Daemon startup does **not** share your session.
 
 Use `/remote-control` in any session to toggle sharing; `/remote-control on` and `/remote-control off` are explicit alternatives. No `/companion` prerequisite. `/companion` and `/companion off` remain compatibility aliases.
 
@@ -62,7 +62,7 @@ The extension starts the daemon on load: it probes the admin port and launches a
 | --- | --- |
 | `node tools/daemon.mjs start\|stop\|status\|restart` | Manual lifecycle. `status` probes the admin port and reports running/version/pid; `start` resolves the binary, launches it detached and waits until it answers; `stop` sends SIGTERM and waits for the port to close. Add `--json` for machine-readable output. |
 | `node tools/daemon-service.mjs install\|uninstall\|status` | Registers, removes or reports the per-user service: `systemd --user` on Linux, `launchd` on macOS, Task Scheduler on Windows. Mirrors what the extension registers, so both paths stay consistent. `--binary <path>` overrides the binary. |
-| `node tools/daemon-logs.mjs [--lines N] [--follow]` | Shows the daemon's log: `journalctl --user -u pi-companion.service` on Linux, `log show`/`log stream` on macOS, and the log file when one exists. Explains what to do when the platform keeps no log. |
+| `node tools/daemon-logs.mjs [--lines N] [--follow]` | Shows the daemon's log: `journalctl --user -u gentle-companion.service` on Linux, `log show`/`log stream` on macOS, and the log file when one exists. Explains what to do when the platform keeps no log. |
 
 The same actions are available through `npm run`:
 
@@ -155,18 +155,18 @@ The daemon binary is resolved in this order:
 Companion stores its state, settings, pairing registry and daemon cache under a companion home. The home is resolved in this order:
 
 1. `GENTLE_COMPANION_HOME`, when set (the full override, unchanged behavior)
-2. `<agent home>/pi-companion`, where `<agent home>` comes from:
+2. `<agent home>/gentle-companion`, where `<agent home>` comes from:
    - `GENTLE_PI_AGENT_HOME`, when set (Gentle Shell launcher default)
    - `PI_CODING_AGENT_DIR`, when set (Gentle Shell agent home)
    - `~/.pi/agent`, otherwise
 
-So under Gentle Shell, Companion defaults to `<GENTLE_PI_AGENT_HOME>/gentle-companion` instead of `~/.pi/agent/gentle-companion`, while `GENTLE_COMPANION_HOME` always wins. Pairing state, settings, the service folder and the daemon binary cache all follow the same home.
+So under Gentle Shell, Companion defaults to `<GENTLE_PI_AGENT_HOME>/gentle-companion`; without a launcher it resolves to `<PI_CODING_AGENT_DIR>/gentle-companion` or `~/.pi/agent/gentle-companion`. `GENTLE_COMPANION_HOME` always wins. Pairing state, settings, the service folder and the daemon binary cache all follow the same home.
 
 The default home used to be `<agent home>/pi-companion`. On the first start with the new name it is **moved** to `<agent home>/gentle-companion` and the move is announced on stderr — but only when the old directory looks like this extension's own home (`state.json` with settings and devices, or one of our folders). A `pi-companion` directory that looks like somebody else's is left untouched and keeps being used, with a warning: another extension may own it.
 
 **The macOS LaunchAgent and the Windows scheduled task were renamed** (`dev.gentle-companion.daemon`, `Gentle Companion`); installing retires the old label/task, and `/companion uninstall` removes both names. **That installer code was written without a test window on macOS or Windows** — feedback from users of those systems is welcome.
 
-**Installing the per-user background service is an explicit choice**: set `GENTLE_COMPANION_SERVICE=1` and the extension writes, announces first, and starts `<companion home>/service/supervisor.mjs`, `<companion home>/service/daemon.json` and the per-user service unit — Linux `~/.config/systemd/user/gentle-companion.service`, macOS `~/Library/LaunchAgents/dev.pi-companion.daemon.plist`, Windows the scheduled task `Pi Companion`. Unrequested (the default), the daemon runs detached, and both paths say what they are doing before doing it.
+**Installing the per-user background service is an explicit choice**: set `GENTLE_COMPANION_SERVICE=1` and the extension writes, announces first, and starts `<companion home>/service/supervisor.mjs`, `<companion home>/service/daemon.json` and the per-user service unit — Linux `~/.config/systemd/user/gentle-companion.service`, macOS `~/Library/LaunchAgents/dev.gentle-companion.daemon.plist`, Windows the scheduled task `Gentle Companion`. Unrequested (the default), the daemon runs detached, and both paths say what they are doing before doing it.
 
 **To remove it: `/companion uninstall`** (or `/companion uninstall --purge`, or `node tools/daemon-service.mjs uninstall`). It stops the daemon, disables and removes the unit, and deletes the supervisor and `daemon.json`. **The companion home — settings, pairings, data — is kept** unless `--purge` is passed. Package removal alone does not uninstall an OS service.
 
@@ -184,7 +184,7 @@ Optional environment variables (none are required):
 | GENTLE_COMPANION_ALLOWED_ORIGINS | daemon-side: extra comma-separated browser origins accepted besides the loopback addresses and the public URL |
 | GENTLE_COMPANION_ADMIN_ADDR, GENTLE_COMPANION_DEVICE_ADDR | daemon-side: loopback listen addresses (default `127.0.0.1:43721` / `127.0.0.1:43722`), for running a second daemon next to the usual one, e.g. for screenshots. The extension still looks for 43721 unless `GENTLE_COMPANION_URL` points elsewhere |
 | GENTLE_PI_AGENT_HOME | Companion data home becomes `<GENTLE_PI_AGENT_HOME>/gentle-companion`; Gentle Shell sets this. Overridden by `GENTLE_COMPANION_HOME` |
-| PI_CODING_AGENT_DIR | Companion data home becomes `<PI_CODING_AGENT_DIR>/pi-companion`; Gentle Shell agent home. Overridden by `GENTLE_COMPANION_HOME`, `GENTLE_PI_AGENT_HOME` |
+| PI_CODING_AGENT_DIR | Companion data home becomes `<PI_CODING_AGENT_DIR>/gentle-companion`; Gentle Shell agent home. Overridden by `GENTLE_COMPANION_HOME`, `GENTLE_PI_AGENT_HOME` |
 **Every variable used to be `PI_COMPANION_*`.** The `GENTLE_COMPANION_*` name wins; the old name is still read with a one-line warning on stderr, so a unit or profile that has not been updated keeps working.
 
 Local admin:
@@ -256,7 +256,7 @@ Each paired device shows a live **Connected** / **Disconnected** status (with th
 - **Disconnect**: end the device's live connections (WebSocket close code 4001). It stays paired and can reconnect when its user chooses.
 - **Revoke**: delete its credential and drop its connections (close code 4003). The device clears its stored credential and must scan a new code.
 
-Paired devices (name, browser user agent, pairing and last-seen times, credential hash) and settings survive daemon restarts. They are stored in `~/.pi/agent/pi-companion/state.json`, created with mode 0600 inside a 0700 directory and replaced atomically; a looser mode found on startup is tightened. Override the directory with `GENTLE_COMPANION_HOME`.
+Paired devices (name, browser user agent, pairing and last-seen times, credential hash) and settings survive daemon restarts. They are stored in `~/.pi/agent/gentle-companion/state.json`, created with mode 0600 inside a 0700 directory and replaced atomically; a looser mode found on startup is tightened. Override the directory with `GENTLE_COMPANION_HOME`.
 
 A phone pairs once with the daemon. Individual Gentle Shell sessions opt in using `/remote-control`. This choice is saved in Gentle Shell session history: resuming that same session restores sharing unless you used `/remote-control off`. New sessions and forks do not inherit another session's opt-in. After upgrading from 0.3.6 or earlier, enable sharing once to save this choice; older versions did not record it.
 
@@ -719,12 +719,12 @@ Clone the repository, then:
 
 `npm run serve` builds the embedded Svelte UI and starts the Rust daemon in the foreground. It prints:
 
-      Gentle Companion v0.9.13
+      Gentle Companion v0.9.19
 
       Console          http://127.0.0.1:43721
       Paired devices   http://127.0.0.1:43722
       Pairing links    http://127.0.0.1:43722  (default, this computer only; set one in Settings)
-      Data             ~/.pi/agent/pi-companion  (0 paired)
+      Data             ~/.pi/agent/gentle-companion  (0 paired)
 
 If a daemon is already running (for example one a Gentle Shell session started automatically), `npm run serve` prints its console address and exits instead of starting a second copy. Stop the running one first (`pkill -f gentle-companion-server`) if you want your fresh build to take over. Set `RUST_LOG` (for example `RUST_LOG=debug`) for more detailed logs.
 
@@ -773,15 +773,13 @@ Then start Gentle Shell. Extension startup ensures the released daemon is availa
 
 The package carries the required `pi-package` keyword, which makes the published npm package eligible for discovery in the Pi package gallery (https://pi.dev/packages). The manifest also includes focused discovery keywords such as `pi-extension`, `pi-coding-agent`, `remote-control`, and `session-dashboard`. Host-provided packages (@earendil-works/pi-coding-agent, typebox) are peer dependencies, as Gentle Shell requires.
 
-GitHub Actions run only for release tags. Pushing ordinary commits or opening pull requests does not trigger any workflow; CI can also be started manually with workflow_dispatch.
+CI runs on every push and pull request (on Node 25), and can also be started manually with workflow_dispatch. The release workflow runs only for a `vX.Y.Z` tag, and `Publish client` is manual.
 
-A tag matching vX.Y.Z triggers both the CI and release workflows.
-
-Before publishing, the workflow requires X.Y.Z to match both package.json and server/Cargo.toml. It then runs TypeScript and Rust checks, builds native daemon archives for Linux x86_64, macOS arm64, macOS x86_64, and Windows x86_64, generates SHA-256 checksums, and creates a GitHub Release.
+Before publishing, the workflow requires X.Y.Z to match both package.json and server/Cargo.toml. It then runs TypeScript and Rust checks, builds native daemon archives for Linux x86_64 and arm64, macOS arm64, macOS x86_64, and Windows x86_64, generates SHA-256 checksums, and creates a GitHub Release.
 
 Only after the GitHub Release exists, the same tag publishes gentle-companion to npm with provenance through npm Trusted Publishing (GitHub OIDC). No long-lived NPM_TOKEN is required. The trusted publisher should point to GitHub owner IAI-00-IAI, repository gentle-companion, workflow release.yml. Git installs need no npm credential.
 
-On extension load, Companion downloads `gentle-companion-server-<os>-<arch>` for its own package version (`releases/download/v<version>/`) if needed, verifies `SHA256SUMS` and the binary version, and caches it under `~/.pi/agent/pi-companion/bin/<version>/`. Upgrades prepare the replacement before gracefully stopping the older daemon. Git installs ahead of the newest release must provide a matching local build; missing releases never trigger a downgrade or shutdown.
+On extension load, Companion downloads `gentle-companion-server-<os>-<arch>` for its own package version (`releases/download/v<version>/`) if needed, verifies `SHA256SUMS` and the binary version, and caches it under `~/.pi/agent/gentle-companion/bin/<version>/`. Upgrades prepare the replacement before gracefully stopping the older daemon. Git installs ahead of the newest release must provide a matching local build; missing releases never trigger a downgrade or shutdown.
 
 ## Security boundary
 
@@ -808,7 +806,9 @@ The design follows a few non-negotiable rules:
 
 ## Changes
 
-**New in 0.9.13:** the 0.9 line since 0.9.0. A running turn can be stopped with Esc or from the control beside the trio — a peer shared at `write` can stop it too, and the log names who did. **Background work** reads Gentle Shell's desktop snapshot and keeps stopped items in tabs. The **federated** session row shows the peer's traffic light and when another machine waits on your answer, the federated feed pages back, and replies carry the sender's session as a return address. The remote console can type the **authorization code** the server asks for, and only a refused credential unpairs a device. **Density** is a compact mode for the whole console. Lost Pi sockets enter a reconnect grace window instead of stopping, the daemon prefers the release binary over a debug build, a federated prompt is capped at 32 KiB and its field is named when refused, and the pending-ask list marks a stale list as stale. The crate also builds on Windows.
+**New in 0.9.19:** the companion home is now `gentle-companion` (it moved from `pi-companion` on first start, announced), and the environment variables are renamed to `GENTLE_COMPANION_*` — the old `PI_COMPANION_*` name is still read with a warning. The systemd unit, macOS LaunchAgent and Windows task carry the new name too. The per-user background service is an explicit choice (`GENTLE_COMPANION_SERVICE=1`), removed with `/companion uninstall [--purge]`; quota requests are off unless `GENTLE_COMPANION_QUOTAS=1`; an automation that runs commands requires the confirmation token (`GENTLE_COMPANION_AUTOMATION_TOKEN`, sent as `X-Companion-Automation-Token`). The Linux ARM64 daemon is built and released as well — five targets — and the extension resolves its asset name. Settings → Tunnel gains two more ways out: the **portal tunnel** (own relay, TLS ending on our side) and the **inverse SSH tunnel** (`ssh -R`), with the operator guide in `docs/connection-methods-guide.md` and the plan behind it in `docs/connection-methods.md`. CI runs on every push and pull request. Also: the question sheet floats and speaks Spanish, the model chip opens a searchable picker, the palette can be customised, and the TLS listener retries and says why it is not running.
+
+**In 0.9.13:** the 0.9 line since 0.9.0. A running turn can be stopped with Esc or from the control beside the trio — a peer shared at `write` can stop it too, and the log names who did. **Background work** reads Gentle Shell's desktop snapshot and keeps stopped items in tabs. The **federated** session row shows the peer's traffic light and when another machine waits on your answer, the federated feed pages back, and replies carry the sender's session as a return address. The remote console can type the **authorization code** the server asks for, and only a refused credential unpairs a device. **Density** is a compact mode for the whole console. Lost Pi sockets enter a reconnect grace window instead of stopping, the daemon prefers the release binary over a debug build, a federated prompt is capped at 32 KiB and its field is named when refused, and the pending-ask list marks a stale list as stale. The crate also builds on Windows.
 
 **In 0.9.6:** the session header, beside the title, lets you pick a live session's **model**, its **thinking effort** and its **permission mode** — normal, auto, YOLO or super-YOLO.
 
