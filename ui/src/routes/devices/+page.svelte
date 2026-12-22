@@ -11,6 +11,20 @@
 
   let pairing = $state<Pairing | null>(null);
   let starting = $state(false);
+  /**
+   * Whether the invitation being minted grants the create/manage sessions capability.
+   *
+   * Off by default, and sent explicitly: `POST /api/pairing/start` defaults `sessionsCreate` to
+   * false for an empty body, so the request always carries the field and states the choice.
+   */
+  let sessionsCreate = $state(false);
+  /**
+   * The capability a row shows while its PATCH is in flight. The store is the truth once the
+   * daemon answers; this only keeps the switch from snapping back mid-request, and dropping the
+   * entry returns the row to the store's value -- which is how a refusal is drawn as a refusal.
+   */
+  let pendingCapability = $state<Record<string, boolean>>({});
+  const capabilityOf = (device: PairedDevice) => pendingCapability[device.id] ?? device.sessionsCreate;
   let now = $state(Date.now());
   let confirmTarget = $state<PairedDevice | null>(null);
   let dialog = $state<HTMLDialogElement | null>(null);
@@ -43,11 +57,32 @@
   async function startPairing() {
     starting = true;
     try {
-      pairing = await companion.startPairing();
+      pairing = await companion.startPairing(sessionsCreate);
     } catch (error) {
       toasts.show(errorMessage(error), 'error');
     } finally {
       starting = false;
+    }
+  }
+
+  /**
+   * Grant or withdraw the capability on one paired device.
+   *
+   * The switch shows the value the daemon stored, never the one that was clicked: a 400 or a 404
+   * leaves the row on its previous value and its sentence in a toast, verbatim.
+   */
+  async function setSessions(device: PairedDevice, value: boolean) {
+    pendingCapability = { ...pendingCapability, [device.id]: value };
+    busy = device.id;
+    try {
+      const stored = await companion.setDeviceSessionsCreate(device.id, value);
+      toasts.show(t(stored ? 'devices.sessions.toast.on' : 'devices.sessions.toast.off', { name: device.name }), 'success');
+    } catch (error) {
+      toasts.show(errorMessage(error), 'error');
+    } finally {
+      const { [device.id]: _settled, ...rest } = pendingCapability;
+      pendingCapability = rest;
+      busy = null;
     }
   }
 
@@ -110,7 +145,18 @@ $effect(() => { $langStore; });
 
 <div class="page automation-workspace">
   <PageHero icon={clayIcon} eyebrow={t('devices.eyebrow')} title={t('devices.title')} subtitle={t('devices.subtitle')}>
-    {#if !pairing}<button class="btn-bento primary" onclick={startPairing} disabled={starting}><Icon name="plus" />{t('devices.pair')}</button>{/if}
+    {#if !pairing}
+      <div class="pair-actions">
+        <!-- The capability is chosen before the invitation is minted, because the daemon stores it
+             on the invite itself (start_pairing). -->
+        <label class="check-field">
+          <input type="checkbox" bind:checked={sessionsCreate} aria-describedby="pair-sessions-hint" />
+          <span>{t('devices.pair.sessions.label')}</span>
+        </label>
+        <span class="hint" id="pair-sessions-hint">{t('devices.pair.sessions.hint')}</span>
+        <button class="btn-bento primary" onclick={startPairing} disabled={starting}><Icon name="plus" />{t('devices.pair')}</button>
+      </div>
+    {/if}
   </PageHero>
 
   {#if pairing}
@@ -144,6 +190,8 @@ $effect(() => { $langStore; });
         <p class="subtle expiry" role="timer" aria-live="off">
           {#if expired}{t('devices.expired.title')}{:else}{t('devices.expired.note', { time: countdown(remaining) })}{/if}
         </p>
+        <!-- What this invitation grants, from the response the daemon sent, not from the switch. -->
+        <p class="subtle">{pairing.sessionsCreate ? t('devices.pair.sessions.granted') : t('devices.pair.sessions.notgranted')}</p>
         <div class="actions">
           {#if expired}
             <button class="btn btn-primary" onclick={startPairing}><Icon name="refresh" size={16} />{t('devices.newcode')}</button>
@@ -185,6 +233,15 @@ $effect(() => { $langStore; });
               <span class="subtle">
                 {device.connected ? t('devices.active') : t('devices.lastseen', { time: relativeTime(device.lastSeen, now) })} · {t('devices.paired', { date: shortDate(device.pairedAt) })}
               </span>
+              <label class="capability" title={t('devices.sessions.hint')}>
+                <input
+                  type="checkbox"
+                  role="switch"
+                  checked={capabilityOf(device)}
+                  disabled={busy === device.id}
+                  onchange={(event) => void setSessions(device, event.currentTarget.checked)} />
+                <span>{t('devices.sessions.label')}</span>
+              </label>
             </div>
             <div class="device-actions">
               <button class="btn btn-sm" onclick={() => disconnect(device)} disabled={!device.connected || busy === device.id}
@@ -379,6 +436,51 @@ $effect(() => { $langStore; });
 
   .device-main > .subtle {
     font-size: 0.82rem;
+  }
+
+  /* The capability switch: a labelled checkbox, because a bare toggle says nothing about what it
+     grants. Its own row under the timestamps so it cannot crowd the device buttons. */
+  .capability {
+    display: flex;
+    align-items: center;
+    gap: calc(7px * var(--dens));
+    margin-top: calc(2px * var(--dens));
+    font-size: 0.82rem;
+    color: var(--text-2);
+  }
+
+  .capability input {
+    width: 16px;
+    height: 16px;
+    accent-color: var(--accent);
+  }
+
+  /* Capability checkbox + hint above the pair button, in the hero. */
+  .pair-actions {
+    display: grid;
+    gap: calc(6px * var(--dens));
+    justify-items: end;
+    max-width: 320px;
+  }
+
+  .pair-actions .hint {
+    color: var(--text-3);
+    font-size: 0.78rem;
+    text-align: right;
+  }
+
+  .check-field {
+    display: flex;
+    align-items: center;
+    gap: calc(8px * var(--dens));
+    font-size: 0.85rem;
+    font-weight: 600;
+  }
+
+  .check-field input {
+    width: 16px;
+    height: 16px;
+    accent-color: var(--accent);
   }
 
   .device-actions {

@@ -107,6 +107,13 @@ function reduce(entries: ActivityEntry[], message: any): ActivityEntry[] {
       return cap([...entries, entry('error', String(payload.title ?? 'Provider error') + ' · ' + String(payload.provider ?? 'unknown'), String(payload.message ?? 'The provider could not complete this request.'))]);
     case 'user.message':
       return cap([...entries, entry('user', String(payload.title ?? 'You'), String(payload.text ?? ''))]);
+    case 'command.notice': {
+      // A command's answer (its ctx.ui.notify output, e.g. the design canvas URL). Rendered like
+      // an assistant entry so a localhost URL in it stays clickable for the bridge preview.
+      const text = String(payload.text ?? '');
+      if (!text) return entries;
+      return cap([...entries, entry('assistant', 'Command', text)]);
+    }
     case 'agent.start':
       return cap([...entries, entry('lifecycle', 'Pi started working')]);
     case 'agent.end':

@@ -36,7 +36,10 @@ test('every field the form saves is also compared for dirtiness', () => {
 		'tlsSelfSigned',
 		'pairingHttps',
 		'deviceBind',
-		'tailcatAddress'
+		'tailcatAddress',
+		// Saved by save() since the session-roots editor landed: a root change that never
+		// reveals the save bar is a session the operator cannot allow.
+		'sessionRoots'
 	];
 	for (const field of savedFields) {
 		assert.match(

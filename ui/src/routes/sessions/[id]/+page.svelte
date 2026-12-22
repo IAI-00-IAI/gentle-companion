@@ -26,6 +26,17 @@
   import { attachmentPrompt, canPreviewAttachment, validateAttachment } from '#lib/attachments.ts';
   import { filterChangedFiles, splitChangedFiles, diffLineClass as lineClass } from '#lib/diff.ts';
   import {
+    HEADLESS_LOSS_KEYS, dialogTimeoutNotice, headlessResume, reactivateAnswerState, reactivateBody,
+    reactivateErrorState, reactivateHintKey, reactivateOffered, reactivatePath, reactivateSettled,
+    type ReactivateAnswer, type ReactivateState
+  } from '#lib/reactivate.ts';
+  import { terminateAnswerState, terminateErrorState, terminatePath, type TerminateAnswer, type TerminateState } from '#lib/terminate.ts';
+  import {
+    sessionAclBody, sessionAclErrorState, sessionAclRevokedMessage, sessionAclSummary, sessionAclView,
+    sessionDevicesPath, type SessionAclErrorState, type SessionAclMode, type SessionAclView, type SessionDevicesAnswer
+  } from '#lib/session-acl.ts';
+  import { CAPABILITY_REASON_KEY, sessionCapabilityReason } from '#lib/session-capability.ts';
+  import {
     PERMISSION_LABELS, PERMISSION_MODES, THINKING_LEVELS, defaultOpenProviders, filterModelGroups,
     groupModelsByProvider, modelIdentifier, modelSelectCommand, newRequestId, permissionDisplay,
     permissionModeCommand, receiptOutcome, thinkingLevelCommand, type PermissionMode, type ThinkingLevel
@@ -141,7 +152,9 @@
 
   const id = $derived(page.params.id ?? '');
   const session = $derived(companion.session(id));
-  const ended = $derived(session?.status === 'stopped');
+  const ended = $derived(session?.status === 'ended');
+  /** Why this console may not open/resume/terminate sessions right now, or null when it may. */
+  const capabilityReason = $derived(sessionCapabilityReason({ sessionsCreate: companion.sessionsCreate, allowHeadlessSessions: companion.allowHeadlessSessions, remote: companion.remote }));
   const backgroundShells = $derived(session?.backgroundWork?.shells ?? []);
   const backgroundAgents = $derived(session?.backgroundWork?.agents ?? []);
   const backgroundItems = $derived([
@@ -326,7 +339,168 @@
    * drops.
    */
   const canStop = $derived(session?.status === 'active' && !readOnly);
+
+  /**
+   * Bringing this session back.
+   *
+   * The daemon decides what is possible and answers an `outcome` per attempt (see
+   * `server/src/main.rs` `reactivate_session`), so this holds one answer and draws it — it never
+   * predicts the result from the status. Offered locally always and on a device too: the daemon
+   * answers 403 `headless_disabled` when the switch is off, and that sentence is the explanation.
+   */
+  let reactivateState = $state<ReactivateState | null>(null);
+  let reactivating = $state(false);
+  /**
+   * The dialog timeout the headless warning names. `/api/settings` is admin-only, so a device gets
+   * `null` and the notice names the setting instead of a number it cannot read.
+   */
+  let dialogTimeoutSeconds = $state<number | null>(null);
+  /** A plain flag, not state: an `$effect` that retried on a null would refetch forever. */
+  let dialogTimeoutAsked = false;
+  $effect(() => {
+    if (dialogTimeoutAsked || !companion.isAdmin) return;
+    dialogTimeoutAsked = true;
+    void companion
+      .getSettings()
+      .then((response) => { dialogTimeoutSeconds = Number(response.settings?.dialogTimeoutSeconds ?? 600); })
+      .catch(() => { /* Unknown stays unknown: the notice says so. */ });
+  });
+
+  async function runReactivate(terminate = false) {
+    if (reactivating) return;
+    reactivating = true;
+    try {
+      const answer = await companion.request<ReactivateAnswer>(reactivatePath(id), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(reactivateBody(terminate))
+      });
+      reactivateState = reactivateAnswerState(answer);
+    } catch (error) {
+      // A refusal is an answer too: 403/404/409/502 all carry an outcome this panel draws,
+      // including the daemon's own sentence.
+      reactivateState = reactivateErrorState(error);
+    } finally {
+      reactivating = false;
+    }
+  }
+  /**
+   * Stopping a session the daemon manages itself (`POST /api/sessions/{id}/terminate`). The
+   * control exists only when the snapshot says `managed: true`; the confirmation names the
+   * session and the daemon's own sentence is drawn verbatim on refusal.
+   */
+  let terminateConfirm = $state(false);
+  let terminateState = $state<TerminateState | null>(null);
+  let terminating = $state(false);
+
+  async function runTerminate() {
+    if (terminating) return;
+    terminating = true;
+    try {
+      const answer = await companion.request<TerminateAnswer>(terminatePath(id), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({})
+      });
+      terminateConfirm = false;
+      terminateState = terminateAnswerState(answer);
+    } catch (error) {
+      terminateConfirm = false;
+      terminateState = terminateErrorState(error);
+    } finally {
+      terminating = false;
+    }
+  }
   let mode = $state<'auto' | 'plan'>('auto');
+
+  /**
+   * Who may reach this session from a device.
+   *
+   * Both ACL routes live on the daemon's local surface (`local_router` in `server/src/main.rs`), so
+   * a paired device would only be answered 404. The control is therefore hidden there, on the same
+   * gate the other local-console controls use — `isAdmin` is `!remote`.
+   */
+  const aclAvailable = $derived(companion.isAdmin);
+  let aclDialog = $state<HTMLDialogElement | null>(null);
+  let aclLoading = $state(false);
+  let aclSaving = $state(false);
+  /** The last answer, normalised. Null until the dialog has read the grant. */
+  let aclView = $state<SessionAclView | null>(null);
+  let aclError = $state<SessionAclErrorState | null>(null);
+  /** The draft the form edits; it is reseeded from every answer, so a save round-trips exactly. */
+  let aclMode = $state<SessionAclMode>('all');
+  let aclSelected = $state<string[]>([]);
+  let aclSaved = $state(false);
+  /** The line under the form describes the draft, so an unsaved edit is never called saved. */
+  const aclSummary = $derived(sessionAclSummary({ mode: aclMode, deviceIds: aclSelected, devices: aclView?.devices ?? [] }));
+  const aclConsoleOnly = $derived(aclMode === 'selected' && aclSelected.length === 0);
+  const aclRevoked = $derived(aclView ? sessionAclRevokedMessage(aclView) : null);
+
+  function applyAcl(view: SessionAclView) {
+    aclView = view;
+    aclMode = view.mode;
+    aclSelected = [...view.deviceIds];
+  }
+
+  function resetAcl() {
+    aclView = null;
+    aclError = null;
+    aclSaved = false;
+    aclSelected = [];
+    aclMode = 'all';
+  }
+
+  function openAcl() {
+    menuEl?.removeAttribute('open');
+    resetAcl();
+    aclDialog?.showModal();
+    void loadAcl();
+  }
+
+  async function loadAcl() {
+    aclLoading = true;
+    aclError = null;
+    try {
+      applyAcl(sessionAclView(await companion.request<SessionDevicesAnswer>(sessionDevicesPath(id))));
+    } catch (error) {
+      aclError = sessionAclErrorState(error);
+    } finally {
+      aclLoading = false;
+    }
+  }
+
+  async function saveAcl() {
+    if (aclSaving) return;
+    aclSaving = true;
+    aclError = null;
+    try {
+      const answer = await companion.request<SessionDevicesAnswer>(sessionDevicesPath(id), {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(sessionAclBody(aclMode, aclSelected))
+      });
+      // The answer carries the stored grant and any device that lost access, so the dialog is
+      // redrawn from it instead of from what the form happened to send.
+      applyAcl(sessionAclView(answer));
+      aclSaved = true;
+    } catch (error) {
+      aclError = sessionAclErrorState(error);
+    } finally {
+      aclSaving = false;
+    }
+  }
+
+  function chooseAclMode(next: SessionAclMode) {
+    aclMode = next;
+    aclSaved = false;
+  }
+
+  function toggleAclDevice(deviceId: string, allowed: boolean) {
+    aclSelected = allowed
+      ? [...aclSelected.filter((existing) => existing !== deviceId), deviceId]
+      : aclSelected.filter((existing) => existing !== deviceId);
+    aclSaved = false;
+  }
   let menuEl = $state<HTMLDetailsElement | null>(null);
   let staged = $state(false);
   let infoOpen = $state(false);
@@ -422,6 +596,8 @@
     modelQuery = '';
     backgroundDialog?.close();
     taskDialog?.close();
+    aclDialog?.close();
+    resetAcl();
     infoOpen = false;
     follow = true;
     unseen = 0;
@@ -923,8 +1099,50 @@ $effect(() => { $langStore; });
           {/if}
           <button type="button" class="btn btn-ghost" onclick={openBackground} aria-haspopup="dialog"><Icon name="activity" size={16} />{t('session.detail.background')}<span class="badge count quiet">{activeBackgroundItems.length}</span></button>
           <button type="button" class="btn btn-ghost" onclick={openTasks} aria-haspopup="dialog"><Icon name="plan" size={16} />{t('session.detail.tasks')}<span class="badge count quiet">{completedTasks}/{taskLeaves.length}</span></button>
+          {#if aclAvailable}
+            <!-- Who may reach this session from a device. Local console only: the ACL routes live on
+                 the daemon's local surface, and a device asking for them is answered 404. -->
+            <button type="button" class="btn btn-ghost" onclick={openAcl} aria-haspopup="dialog"><Icon name="devices" size={16} />{t('session.acl.title')}</button>
+          {/if}
           <ArchiveSession {session} redirect />
           {#if !ended}<p>{t('session.detail.archive.note')}</p>{/if}
+          {#if session.managed === true}
+            <!-- A session the daemon spawned itself (a headless resume). The snapshot flag is the
+                 only evidence allowed here: nothing is inferred from a status, a pid or a name.
+                 Stopping it is POST /api/sessions/{id}/terminate; it kills a process, so it asks
+                 first and the daemon's sentence is drawn verbatim on refusal. -->
+            {#if terminateConfirm}
+              <p class="reactivate-confirm" role="alert">
+                {t('session.terminate.confirm', { session: sessionTitle(session) })}
+              </p>
+              <div class="reactivate-buttons">
+                <button type="button" class="btn btn-primary" disabled={terminating || capabilityReason !== null} onclick={() => void runTerminate()}>
+                  <Icon name="stop" size={16} /><span>{t('session.reactivate.managed.end')}</span>
+                </button>
+                <button type="button" class="btn" disabled={terminating} onclick={() => (terminateConfirm = false)}>
+                  <Icon name="close" size={16} /><span>{t('session.reactivate.terminate.cancel')}</span>
+                </button>
+              </div>
+            {:else}
+              <button
+                type="button"
+                class="btn btn-ghost"
+                disabled={terminating || capabilityReason !== null}
+                aria-label={t('session.reactivate.managed.end.aria', { session: sessionTitle(session) })}
+                onclick={() => { terminateState = null; terminateConfirm = true; }}>
+                <Icon name="stop" size={16} />{t('session.reactivate.managed.end')}
+              </button>
+            {/if}
+            {#if capabilityReason}
+              <p class="reactivate-message notice" role="status">{t(CAPABILITY_REASON_KEY[capabilityReason])}</p>
+            {/if}
+            {#if terminateState && (terminateState.phase === 'notice' || terminateState.phase === 'error')}
+              <p class="reactivate-message {terminateState.phase}" role={terminateState.phase === 'error' ? 'alert' : 'status'}>
+                <span>{t(terminateState.messageKey)}</span>
+                {#if terminateState.detail}<span class="reactivate-detail">{terminateState.detail}</span>{/if}
+              </p>
+            {/if}
+          {/if}
         </div>
       </details>
     </header>
@@ -1045,7 +1263,141 @@ $effect(() => { $langStore; });
       {:else}<p class="task-empty">No tracked tasks in this session. Pi Jar tasks appear automatically; other extensions can publish compatible task snapshots.</p>{/if}
     </dialog>
 
+    <!-- Devices with access. Reads `GET /api/sessions/{id}/devices` every time it opens, so the
+         form always starts from what the daemon stored, and saves one `PUT` whose answer it is
+         redrawn from — including `revokedDeviceIds`, the devices this save took away. -->
+    {#if aclAvailable}
+      <dialog class="background-popup acl-popup" bind:this={aclDialog} aria-labelledby="acl-title" onclose={() => { resetAcl(); focusSessionMenu(); }}>
+        <header>
+          <div><h2 id="acl-title">{t('session.acl.title')}</h2><p>{t('session.acl.subtitle')}</p></div>
+          <button type="button" class="btn btn-ghost btn-icon" aria-label={t('session.acl.close')} onclick={() => aclDialog?.close()}><Icon name="close" /></button>
+        </header>
+        {#if aclError}
+          <!-- The daemon's own sentence, verbatim: it is the diagnosis (a 404 session, a 400 body). -->
+          <p class="reactivate-message error" role="alert">
+            <span>{t(aclError.messageKey)}</span>
+            <span class="reactivate-detail">{aclError.detail}</span>
+          </p>
+        {/if}
+        {#if aclLoading}
+          <p class="acl-loading" role="status">{t('session.acl.loading')}</p>
+        {:else if !aclView}
+          <button type="button" class="btn" onclick={() => void loadAcl()}>{t('session.acl.retry')}</button>
+        {:else}
+          <fieldset class="acl-modes">
+            <legend>{t('session.acl.mode.legend')}</legend>
+            <label>
+              <input type="radio" name="acl-mode" value="all" checked={aclMode === 'all'} onchange={() => chooseAclMode('all')} />
+              <span><strong>{t('session.acl.mode.all')}</strong><small>{t('session.acl.mode.all.hint')}</small></span>
+            </label>
+            <label>
+              <input type="radio" name="acl-mode" value="selected" checked={aclMode === 'selected'} onchange={() => chooseAclMode('selected')} />
+              <span><strong>{t('session.acl.mode.selected')}</strong><small>{t('session.acl.mode.selected.hint')}</small></span>
+            </label>
+          </fieldset>
+          {#if aclView.devices.length}
+            <fieldset class="acl-devices" disabled={aclMode !== 'selected'}>
+              <legend>{t('session.acl.devices.legend')}</legend>
+              {#each aclView.devices as device (device.id)}
+                <label>
+                  <input type="checkbox" checked={aclSelected.includes(device.id)} aria-label={t('session.acl.device.allow', { name: device.name })} onchange={(event) => toggleAclDevice(device.id, event.currentTarget.checked)} />
+                  <span>{device.name}</span>
+                </label>
+              {/each}
+            </fieldset>
+          {:else}
+            <p class="acl-none">{t('session.acl.none')}</p>
+          {/if}
+          <!-- The line under the form describes the draft, and in the empty `selected` case it is
+               the one that says plainly that only this console is left. -->
+          <p class="acl-summary" class:console={aclConsoleOnly}>{t(aclSummary.key, aclSummary.params)}</p>
+          {#if aclSaved || aclRevoked}
+            <div class="reactivate-message notice" role="status">
+              {#if aclSaved}<span>{t('session.acl.saved')}</span>{/if}
+              {#if aclRevoked}<span>{t(aclRevoked.key, aclRevoked.params)}</span>{/if}
+            </div>
+          {/if}
+          <div class="acl-actions">
+            <button type="button" class="btn" onclick={() => aclDialog?.close()}>{t('session.acl.cancel')}</button>
+            <button type="button" class="btn btn-primary" disabled={aclSaving || aclLoading} onclick={() => void saveAcl()}>{aclSaving ? t('session.acl.saving') : t('session.acl.save')}</button>
+          </div>
+        {/if}
+      </dialog>
+    {/if}
+
     {#if readOnly}<div class="composer-notice" role="status"><AutomatedSessionBadge /><p>{t('session.detail.automation.note')}</p>{#if session.automationId}<a href={'/automations/' + encodeURIComponent(session.automationId)}>{t('session.detail.automation.open')}</a>{/if}</div>{/if}
+
+    <!-- Bringing this session back. Offered for the statuses the daemon can act on; what it can
+         actually do — revive a dormant channel, or spawn a headless process, or refuse — is the
+         answer below, never a prediction. -->
+    {#if reactivateOffered(session.status)}
+      <section class="reactivate-panel" aria-label={t('session.reactivate.title')}>
+        <div class="reactivate-copy">
+          <h2>{t('session.reactivate.title')}</h2>
+          <p class="reactivate-hint">
+            {t(reactivateHintKey(session.status))}
+          </p>
+          {#if headlessResume(session.status, reactivateState)}
+            <!-- What a resume costs, before it happens: a spawned headless process has no TUI. -->
+            {@const timeout = dialogTimeoutNotice(dialogTimeoutSeconds)}
+            <div class="headless-notice" role="note">
+              <strong>{t('session.reactivate.headless.title')}</strong>
+              <ul>
+                {#each HEADLESS_LOSS_KEYS as key (key)}<li>{t(key)}</li>{/each}
+                <li>{t(timeout.key, timeout.params)}</li>
+              </ul>
+            </div>
+          {/if}
+        </div>
+        <div class="reactivate-actions">
+          {#if reactivateState && reactivateState.phase === 'confirm-terminate'}
+            <!-- The one step that stops a running process, so it names the pid and the session. -->
+            <p class="reactivate-confirm" role="alert">
+              {t('session.reactivate.terminate.confirm', { pid: reactivateState.pid ?? '?', session: sessionTitle(session) })}
+            </p>
+            <div class="reactivate-buttons">
+              <button type="button" class="btn btn-primary" disabled={reactivating} onclick={() => void runReactivate(true)}>
+                <Icon name="stop" size={16} /><span>{t('session.reactivate.terminate.action')}</span>
+              </button>
+              <button type="button" class="btn" disabled={reactivating} onclick={() => (reactivateState = null)}>
+                <Icon name="close" size={16} /><span>{t('session.reactivate.terminate.cancel')}</span>
+              </button>
+            </div>
+          {:else}
+            <div class="reactivate-buttons">
+              <button
+                type="button"
+                class="btn btn-primary"
+                disabled={reactivating || capabilityReason !== null}
+                aria-busy={reactivating}
+                aria-label={reactivating ? t('session.reactivate.waiting.sr') : t('session.reactivate.action')}
+                onclick={() => void runReactivate(false)}>
+                <Icon name="refresh" size={16} /><span>{t('session.reactivate.action')}</span>
+              </button>
+            </div>
+          {/if}
+          {#if capabilityReason}
+            <p class="reactivate-message notice" role="status">{t(CAPABILITY_REASON_KEY[capabilityReason])}</p>
+          {/if}
+          {#if reactivateState && !reactivateSettled(reactivateState, session.status)}
+            {#if reactivateState.phase === 'waiting'}
+              <p class="reactivate-waiting" role="status" aria-live="polite">
+                <Icon name="activity" size={16} />
+                <span>{t(reactivateState.messageKey)}</span>
+                {#if reactivateState.pid}<span class="mono">{t('session.reactivate.pid', { pid: reactivateState.pid })}</span>{/if}
+              </p>
+            {:else if reactivateState.phase === 'notice' || reactivateState.phase === 'error'}
+              <p class="reactivate-message {reactivateState.phase}" role={reactivateState.phase === 'error' ? 'alert' : 'status'}>
+                <span>{t(reactivateState.messageKey)}</span>
+                <!-- The daemon's own sentence, verbatim: it names the field, the pid or the
+                     process that refused, and rewording it would invent a different diagnosis. -->
+                {#if reactivateState.detail}<span class="reactivate-detail">{reactivateState.detail}</span>{/if}
+              </p>
+            {/if}
+          {/if}
+        </div>
+      </section>
+    {/if}
     <section class="panel">
       {#if tab !== 'activity'}
         <header class="accessory-head">
@@ -1432,6 +1784,24 @@ $effect(() => { $langStore; });
   .task-list [data-status='in_progress'] { border-color: var(--accent-line); }
   .task-list [data-status='in_progress'] .task-status { background: var(--accent-soft); color: var(--accent-text); }
   .task-list [data-status='completed'] .task-status { color: var(--ok); }
+  /* Who may reach this session from a device. A form, so it scrolls inside the popup and the two
+     decisions stay together: the mode at the top, the checklist under it. */
+  .acl-popup[open] { display: flex; flex-direction: column; gap: calc(16px * var(--dens)); }
+  .acl-popup header { flex: none; }
+  .acl-loading, .acl-none { margin: 0; color: var(--text-2); font-size: .84rem; }
+  .acl-modes, .acl-devices { display: grid; gap: calc(8px * var(--dens)); margin: 0; padding: 0; border: 0; }
+  .acl-modes legend, .acl-devices legend { padding: 0 0 calc(6px * var(--dens)); color: var(--text-2); font-size: .78rem; }
+  .acl-modes label, .acl-devices label { display: flex; align-items: flex-start; gap: calc(10px * var(--dens)); min-height: 44px; padding: calc(10px * var(--dens)); border: 1px solid var(--border); border-radius: 14px; background: var(--surface-2); cursor: pointer; }
+  .acl-modes input, .acl-devices input { flex: none; margin-top: 2px; accent-color: var(--accent); }
+  .acl-modes span { display: grid; gap: calc(2px * var(--dens)); min-width: 0; }
+  .acl-modes strong { font-size: .88rem; }
+  .acl-modes small { color: var(--text-2); font-size: .76rem; line-height: 1.4; }
+  .acl-devices { max-height: 34vh; overflow: auto; }
+  .acl-devices:disabled { opacity: .55; cursor: not-allowed; }
+  .acl-summary { margin: 0; color: var(--text-2); font-size: .8rem; }
+  /* The empty allowlist takes every device away, so it is drawn as a notice, not as a footnote. */
+  .acl-summary.console { padding: calc(10px * var(--dens)) calc(12px * var(--dens)); border: 1px solid var(--accent-line); border-radius: 12px; color: var(--accent-text); background: var(--accent-soft); font-size: .82rem; }
+  .acl-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: calc(8px * var(--dens)); }
   .shell-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 1 auto !important; min-width: 0; }
   /* Fills the content area; only regions inside the panel scroll. */
   .detail {
@@ -2489,6 +2859,23 @@ $effect(() => { $langStore; });
   .attachment-preview-note { margin: 0; color: var(--text-2); font-size: 0.75rem; }
   .attachment-remove { flex: none; min-width: 44px; min-height: 44px; width: 44px; padding: 0; border-radius: 12px; background: var(--surface); box-shadow: var(--clay-soft); }
   .composer-notice { margin: 0; padding: 0 calc(6px * var(--dens)); color: var(--text-2); font-size: 0.75rem; }
+
+  /* Bringing a session back. A tile above the feed: it is the only control on a session with
+     nothing live, and its answer is read before the feed starts. */
+  .reactivate-panel { display: grid; gap: calc(14px * var(--dens)); padding: calc(16px * var(--dens)); border: 1px solid var(--border-strong); border-radius: 18px; background: var(--surface); box-shadow: var(--clay-soft); }
+  .reactivate-copy { display: grid; gap: calc(8px * var(--dens)); }
+  .reactivate-copy h2 { margin: 0; font-size: 0.98rem; }
+  .reactivate-hint { margin: 0; color: var(--text-2); font-size: 0.84rem; }
+  .headless-notice { display: grid; gap: calc(6px * var(--dens)); padding: calc(10px * var(--dens)) calc(12px * var(--dens)); border: 1px solid var(--border-strong); border-radius: 12px; background: var(--surface-2); font-size: 0.82rem; }
+  .headless-notice ul { margin: 0; padding-left: calc(18px * var(--dens)); color: var(--text-2); display: grid; gap: calc(3px * var(--dens)); }
+  .reactivate-actions { display: grid; gap: calc(10px * var(--dens)); }
+  .reactivate-buttons { display: flex; flex-wrap: wrap; gap: calc(8px * var(--dens)); }
+  .reactivate-confirm { margin: 0; color: var(--text); font-size: 0.85rem; }
+  .reactivate-waiting { display: flex; align-items: center; gap: calc(8px * var(--dens)); margin: 0; color: var(--text-2); font-size: 0.84rem; }
+  .reactivate-message { display: grid; gap: calc(4px * var(--dens)); margin: 0; padding: calc(10px * var(--dens)) calc(12px * var(--dens)); border-radius: 12px; border: 1px solid var(--border); background: var(--surface-2); font-size: 0.84rem; }
+  .reactivate-message.error { border-color: var(--danger); color: var(--danger); background: var(--danger-soft); }
+  .reactivate-detail { color: var(--text-2); font-size: 0.78rem; overflow-wrap: anywhere; }
+  .reactivate-message.error .reactivate-detail { color: var(--danger); }
   .upload-errors { margin: 0; padding: calc(10px * var(--dens)); list-style: none; border: 1px solid var(--danger); border-radius: 14px; color: var(--danger); background: var(--danger-soft); font-size: 0.8rem; }
   .upload-errors li { overflow-wrap: anywhere; }
   .upload-errors button { margin-left: calc(8px * var(--dens)); }

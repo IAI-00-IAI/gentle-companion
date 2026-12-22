@@ -79,9 +79,12 @@ test('native totals use their own freshness while quota freshness and session st
   const active = session('active', [{ provider: 'anthropic', source: 'quota', updatedAt: at,
     weekly: { usedPercent: 20 }, sessionTokens: 5000, sessionCost: 1,
     sessionUpdatedAt: '2026-10-07T10:10:00.000Z' }]);
-  const stopped = session('stopped', [{ provider: 'anthropic', updatedAt: '2026-10-07T10:05:00.000Z',
-    sessionTokens: 100, sessionCost: 0.01 }], 'stopped');
-  for (const sessions of [[active, stopped], [stopped, active]]) {
+  // Was `const stopped = session('stopped', …, 'stopped')`: `stopped` was the one "over" status, and
+  // Phase 0 split it into ended/sharing_off/disconnected_live/reconnecting. What this test measures
+  // is consumption from a session that is over, so it now uses `ended` -- the only status that is.
+  const ended = session('ended', [{ provider: 'anthropic', updatedAt: '2026-10-07T10:05:00.000Z',
+    sessionTokens: 100, sessionCost: 0.01 }], 'ended');
+  for (const sessions of [[active, ended], [ended, active]]) {
     const row = providerSnapshots(sessions)[0];
     assert.equal(row.sessionTokens, 5000);
     assert.equal(row.sessionCost, 1);
@@ -90,10 +93,10 @@ test('native totals use their own freshness while quota freshness and session st
     assert.equal(row.sessionEnded, false);
     assert.equal(row.weekly?.usedPercent, 20);
   }
-  stopped.telemetry!.providers![0].sessionUpdatedAt = '2026-10-07T10:11:00.000Z';
-  const row = providerSnapshots([active, stopped])[0];
+  ended.telemetry!.providers![0].sessionUpdatedAt = '2026-10-07T10:11:00.000Z';
+  const row = providerSnapshots([active, ended])[0];
   assert.equal(row.sessionTokens, 100);
-  assert.equal(row.sessionEnded, true, 'stopped consumption must not inherit the quota session status');
+  assert.equal(row.sessionEnded, true, 'ended consumption must not inherit the quota session status');
   assert.equal(row.ended, false);
 });
 
@@ -115,7 +118,9 @@ test('mobile usage has compact cards and pull-to-refresh has no redundant button
 test('invalid timestamps cannot displace dated provider snapshots and active copies win ties', () => {
   const rows = providerSnapshots([
     session('invalid', [{ provider: 'OpenAI', updatedAt: 'bad', weekly: { usedPercent: 80 } }]),
-    session('ended', [{ provider: 'OpenAI', updatedAt: at, weekly: { usedPercent: 20 } }], 'stopped'),
+    // Was `session('ended', …, 'stopped')`: the newer copy is the one from the live session, and
+    // with Phase 0 the over-status it competes against is `ended`.
+    session('ended', [{ provider: 'OpenAI', updatedAt: at, weekly: { usedPercent: 20 } }], 'ended'),
     session('active', [{ provider: 'OpenAI', updatedAt: at, weekly: { usedPercent: 20 } }]),
     session('invalid-last', [{ provider: 'OpenAI', updatedAt: 'bad', weekly: { usedPercent: 90 } }])
   ]);
@@ -139,6 +144,8 @@ test('saved usage survives session removal and quota and session freshness remai
   const original = session('closed', [{ provider: 'openai-codex', source: 'account', updatedAt: at,
     weekly: { usedPercent: 16 }, fiveHour: { usedPercent: 20 }, sessionTokens: 50 }]);
   let cache = retainUsageSnapshots([], [original]);
+  // Deliberately `stopped`, not `ended`: this is the daemon's usage-store vocabulary for a cached
+  // report from a session that is not live, which Phase 0 left alone. Both must read as over.
   cache = retainUsageSnapshots(cache, [{ ...original, status: 'stopped' }]);
   const rows = providerSnapshots([], cache);
   assert.equal(rows[0].weekly?.usedPercent, 16);
@@ -174,7 +181,8 @@ test('weekly consumption sums unique retained sessions, preserves quotas and exc
     provider: ' OpenAI ', updatedAt: at, weekly: { usedPercent: 20 }, sessionTokens: tokens,
     weeklyUsage: { startsAt, tokens, cost }
   });
-  const first = session('first', [provider(100, 1)], 'stopped');
+  // Was `session('first', [provider(100, 1)], 'stopped')`: the first session is the one that ended.
+  const first = session('first', [provider(100, 1)], 'ended');
   const second = session('second', [provider(200, 2)]);
   const old = session('old', [provider(900, 9, '2026-09-28T00:00:00Z')]);
   const cached = retainUsageSnapshots([], [first, second, old]);

@@ -9,7 +9,7 @@ const PORT = 3000;
 const PAGE = 'https://companion.example' + PREFIX + '/app/index.html';
 
 /** Run the injected shim against a fake browser and report where each request was sent. */
-function browser() {
+function browser(options: { opaqueHistory?: boolean } = {}) {
   const sent: { api: string; url: string }[] = [];
   class FakeRequest {
     url: string;
@@ -34,13 +34,31 @@ function browser() {
     get src() { return this.current; }
     set src(value: string) { this.current = String(value); }
   }
+  const historyCalls: { api: string; args: unknown[] }[] = [];
+  const history = {
+    pushState(...args: unknown[]) { historyCalls.push({ api: 'pushState', args }); },
+    replaceState(...args: unknown[]) { historyCalls.push({ api: 'replaceState', args }); }
+  };
+  if (options.opaqueHistory) {
+    // A sandboxed document has an opaque origin: a history URL that differs from the current one throws.
+    for (const api of ['pushState', 'replaceState'] as const) {
+      history[api] = (...args: unknown[]) => {
+        const url = args[2];
+        if (typeof url === 'string' && new URL(url, PAGE).href !== PAGE) {
+          throw new Error("Failed to execute '" + api + "' on 'History': A history state object with URL cannot be created in a document with origin 'null'");
+        }
+        historyCalls.push({ api, args });
+      };
+    }
+  }
+  window.history = history;
   window.Element = FakeElement;
   window.HTMLIFrameElement = FakeIframe;
   window.open = function (url: string) { sent.push({ api: 'open', url: String(url) }); };
   const context = { window, Request: FakeRequest, XMLHttpRequest: FakeXhr, URL, location: { href: PAGE }, navigator };
   const script = template.split('__PREFIX__').join(JSON.stringify(PREFIX)).split('__PORT__').join(String(PORT));
   vm.runInNewContext(script, context);
-  return { window, sent, FakeRequest, navigator, FakeXhr, FakeElement, FakeIframe };
+  return { window, sent, FakeRequest, navigator, FakeXhr, FakeElement, FakeIframe, historyCalls };
 }
 
 const REWRITTEN = [
@@ -117,4 +135,25 @@ test('shim keeps scripted frame sources, attributes and window.open inside the b
   assert.deepEqual(element.attributes, { src: PREFIX + '/app.js', 'data-note': '/untouched' });
   (window.open as (url: string) => void)('/doc');
   assert.deepEqual(sent, [{ api: 'open', url: PREFIX + '/doc' }]);
+});
+
+test('shim sends history URLs through the bridge', () => {
+  const { window, historyCalls } = browser();
+  const history = window.history as { pushState: (...args: unknown[]) => void; replaceState: (...args: unknown[]) => void };
+  history.replaceState({ design: 'alpha' }, '', '/tok123/d/alpha/');
+  history.pushState(null, '', 'http://localhost:3000/d/beta/');
+  history.replaceState(null, '');
+  assert.deepEqual(historyCalls, [
+    { api: 'replaceState', args: [{ design: 'alpha' }, '', PREFIX + '/tok123/d/alpha/'] },
+    { api: 'pushState', args: [null, '', PREFIX + '/d/beta/'] },
+    { api: 'replaceState', args: [null, ''] }
+  ]);
+});
+
+test('shim keeps the page alive when an opaque origin refuses a history URL', () => {
+  const { window, historyCalls } = browser({ opaqueHistory: true });
+  const history = window.history as { replaceState: (...args: unknown[]) => void };
+  // The current URL is the rewritten one; a different route throws in an opaque-origin document.
+  assert.doesNotThrow(() => history.replaceState({ design: 'beta' }, '', '/tok123/d/beta/'));
+  assert.deepEqual(historyCalls, [{ api: 'replaceState', args: [{ design: 'beta' }, ''] }]);
 });

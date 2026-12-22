@@ -238,6 +238,12 @@ impl Registry {
         self.end_where(|endpoint| matches!(endpoint.caller, Caller::Device(_)) && endpoint.session_id == session_id);
     }
 
+    /// One device's tokens for one session, when the session's device ACL drops it.
+    pub fn revoke_device_session(&mut self, device_id: &str, session_id: &str) {
+        let holder = Caller::Device(device_id.to_string());
+        self.end_where(|endpoint| endpoint.caller == holder && endpoint.session_id == session_id);
+    }
+
     /// Every token a device holds, when it is revoked.
     pub fn revoke_device(&mut self, device_id: &str) {
         *self.device_generations.entry(device_id.to_string()).or_default() += 1;
@@ -501,8 +507,8 @@ async fn ensure_bridgeable_session(state: &AppState, session_id: &str) -> ApiRes
     ensure_pi_connected(state, session_id).await
 }
 
-/// A stopped or reconnecting session has no connected Pi. Do not open new
-/// bridge links or copies using historical agent output until Pi reconnects.
+/// A session without a connected Pi has no live bridge. Do not open new
+/// links or copies using historical agent output until Pi reconnects.
 async fn ensure_pi_connected(state: &AppState, session_id: &str) -> ApiResult<()> {
     let sessions = state.sessions.read().await;
     let session = sessions.get(session_id).ok_or((StatusCode::NOT_FOUND, "Session not found.".to_string()))?;
@@ -510,7 +516,13 @@ async fn ensure_pi_connected(state: &AppState, session_id: &str) -> ApiResult<()
     if status == Some("reconnecting") {
         return Err((StatusCode::CONFLICT, "Pi is reconnecting for this session. Wait for it to reconnect.".into()));
     }
-    if matches!(status, Some("stopped" | "disconnected")) {
+    if matches!(status, Some("disconnected_live")) {
+        return Err((StatusCode::CONFLICT, "Pi is not connected for this session. Reconnect it to use the bridge.".into()));
+    }
+    if matches!(status, Some("sharing_off")) {
+        return Err((StatusCode::CONFLICT, "This session is not shared. Turn sharing back on to use the bridge.".into()));
+    }
+    if matches!(status, Some("ended" | "stopped" | "disconnected")) {
         return Err((StatusCode::CONFLICT, "Pi is not connected for this session. Start it again to use the bridge.".into()));
     }
     Ok(())
@@ -533,9 +545,9 @@ pub async fn fetch_file_remote(
     Json(request): Json<FileRequest>,
 ) -> ApiResult<Json<TempFile>> {
     let device_id = crate::authorize_device(&state, crate::bearer_token(&headers)?).await?;
+    crate::require_remote_session_for_device(&state, &device_id, &session_id).await?;
     let caller = Caller::Device(device_id);
     let generation = current_generation(&state, &session_id, &caller).await;
-    crate::require_remote_session(&state, &session_id).await?;
     bridge_file(&state, &session_id, &request.reference, caller, generation).await.map(Json)
 }
 
@@ -556,10 +568,10 @@ pub async fn open_endpoint_remote(
     Json(request): Json<EndpointRequest>,
 ) -> ApiResult<Json<Value>> {
     let device_id = crate::authorize_device(&state, crate::bearer_token(&headers)?).await?;
-    let caller = Caller::Device(device_id);
     // Read before checks: a relevant revocation after this makes the mint fail.
+    let caller = Caller::Device(device_id.clone());
     let generation = current_generation(&state, &session_id, &caller).await;
-    crate::require_remote_session(&state, &session_id).await?;
+    crate::require_remote_session_for_device(&state, &device_id, &session_id).await?;
     open_endpoint(&state, &session_id, &request.url, caller, generation).await.map(Json)
 }
 
@@ -662,7 +674,7 @@ async fn still_permitted(state: &AppState, session_id: &str, caller: &Caller) ->
         if !state.devices.read().await.contains_key(device_id) {
             return Err((StatusCode::UNAUTHORIZED, "This device is no longer paired.".into()));
         }
-        crate::require_remote_session(state, session_id).await?;
+        crate::require_remote_session_for_device(state, device_id, session_id).await?;
     }
     Ok(())
 }
@@ -1013,10 +1025,16 @@ fn preflight(request_headers: &HeaderMap) -> Response {
 
 /// Headers every bridge response carries. `sandbox` gives the document an opaque origin, so
 /// proxied pages can never read the Companion app's storage or device credential.
+///
+/// There is deliberately no `frame-ancestors 'self'`: the sandbox makes the bridged document's
+/// origin opaque, and an opaque origin never matches `'self'`, so the directive blocked every
+/// nested frame inside a bridged page — the design canvas of Gentle Shell could not show its
+/// artboards. The sandbox is the isolation (opaque origin, no same-origin, no cookies); the
+/// unguessable short-lived token is the credential.
 fn add_isolation_headers(headers: &mut HeaderMap) {
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static("sandbox allow-scripts allow-forms allow-modals; frame-ancestors 'self'"),
+        HeaderValue::from_static("sandbox allow-scripts allow-forms allow-modals"),
     );
     headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     headers.insert(header::ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static("*"));
@@ -1043,7 +1061,7 @@ async fn authorize_endpoint(state: &AppState, remote: bool, token: &str) -> ApiR
             if !state.devices.read().await.contains_key(device_id) {
                 return Err((StatusCode::UNAUTHORIZED, "This device is no longer paired.".into()));
             }
-            crate::require_remote_session(state, &endpoint.session_id).await?;
+            crate::require_remote_session_for_device(state, device_id, &endpoint.session_id).await?;
             Ok(endpoint)
         }
         _ => Err(expired),

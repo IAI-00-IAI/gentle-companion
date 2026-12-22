@@ -26,7 +26,7 @@ Las capturas de pantalla usan sesiones de demostración, no datos de conversaci�
 **Requisitos:** Node **22.19+** — el mismo mínimo que declara Gentle Shell 1.4.0 — y Rust estable sólo si
 compilas desde el código; el paquete npm trae el binario del daemon, así que instalar no necesita toolchain.
 
-**Dos paquetes, dos versiones, y ninguna es «la más nueva».** Companion va por la **0.9.19**. El canal entre
+**Dos paquetes, dos versiones, y ninguna es «la más nueva».** Companion va por la **0.9.20**. El canal entre
 agentes es **Gentle Intercom, 0.20.6**, en npm como `gentle-intercom` y en [su propio
 repositorio](https://github.com/IAI-00-IAI/gentle-intercom); su README lleva la línea de instalación y el
 requisito para que las respuestas se correlacionen: **ambos extremos necesitan 0.20.3 o superior**. Son
@@ -38,8 +38,8 @@ código modificado a quien lo usa. Ejecutarlo sin modificar, para ti o para tu e
 
     gentle-shell install npm:gentle-companion
 
-**Los dos paquetes están en el registro de npm.** `npm:gentle-companion` resuelve a la **0.9.19**, y la
-línea de abajo instala esa misma 0.9.19 desde el repositorio, que es donde está la etiqueta:
+**Los dos paquetes están en el registro de npm.** `npm:gentle-companion` resuelve a la **0.9.20**, y la
+línea de abajo instala esa misma 0.9.20 desde el repositorio, que es donde está la etiqueta:
 
     gentle-shell install git:github.com/IAI-00-IAI/gentle-companion
 
@@ -212,6 +212,15 @@ Dentro de cualquier sesión de Gentle Shell:
 
 Un dispositivo asociado no puede acceder a sesiones que no hayan habilitado explícitamente el control remoto. Apagar `/remote-control` o ejecutar `/companion off` cierra el canal del daemon de esta sesión: desaparece de los dispositivos asociados y se convierte en **Finalizada** en el panel local. Gentle Shell continúa localmente; el historial local de Gentle Shell no se toca. El compartir no se reconecta por sí solo mientras esté deshabilitado. `/remote-control` puede habilitar el compartir directamente, incluso en una sesión nueva; `/companion` también puede reanudarla. Las subidas temporales siguen la limpieza habitual de sesiones desconectadas a continuación.
 
+
+### Ciclo de vida de la sesión: reactivar, reanudar, terminar
+
+Una sesión que deja de compartir aparece como `sharing_off` en vez de desaparecer. La consola local puede **reactivarla** con `POST /api/sessions/{id}/reactivate`: el daemon la reanuda como sesión RPC headless con `GENTLE_COMPANION_SHARE=1`, con guarda de pid y lockfile y acotada por `maxManagedSessions`. Las sesiones gestionadas se anuncian con `session.managed` en el snapshot y se reanudan solas tras reiniciar el daemon; `POST /api/sessions/{id}/terminate` termina una gestionada. Lo condiciona `allowHeadlessSessions` (apagado por defecto; la consola local siempre puede reactivar, un dispositivo asociado solo si está encendido), y `dialogTimeoutSeconds` (600; `0` lo desactiva) limita los diálogos en sesiones headless — un timeout se anuncia en el feed y un `ctx.ui.custom` por RPC avisa de que necesita TUI.
+
+**Nuevas sesiones desde el cliente**: `POST /api/sessions {cwd, name?, model?, prompt?}` crea una si `cwd` cae dentro de la lista `sessionRoots` (vacía por defecto, lo que desactiva la creación; las entradas se canonicalizan), dentro de `maxManagedSessions` (por defecto 4). Un dispositivo asociado necesita además la capacidad `sessionsCreate` — casilla al asociar, interruptor en el panel de Dispositivos, `PATCH /api/devices/{id}` —, apagada por defecto para los ya asociados.
+
+**Acceso por dispositivo a cada sesión** (consola local): `GET/PUT /api/sessions/{id}/devices` con `mode: "all" | "selected"` y `deviceIds` (por defecto `all`; lista vacía = solo la consola local). Se aplica a las rutas HTTP de dispositivo, a los WebSockets y a los tokens del puente (un token denegado responde 404); revocar acceso emite `session.removed` y un dispositivo al que se concede se resincroniza.
+
 ## Preguntas desde Gentle Shell
 
 La herramienta `companion_ask_user` de Gentle Shell hace una a cuatro preguntas a la vez. Cada pregunta puede ofrecer opciones con descripciones, permitir varias selecciones (`multiSelect`) y aceptar una respuesta libre de texto "Otra"; una pregunta sin opciones es de texto libre. El navegador las muestra en una hoja inferior (bottom sheet) al alcance del pulgar; "Después" la oculta hasta que toques la insignia de la pregunta en espera.
@@ -254,6 +263,8 @@ Cada dispositivo asociado muestra un estado en vivo de **Conectado** / **Descone
 
 - **Desconectar**: termina las conexiones en vivo del dispositivo (código de cierre de WebSocket 4001). Sigue asociado y puede reconectar cuando su usuario lo elija.
 - **Revocar**: elimina su credencial y corta sus conexiones (código de cierre 4003). El dispositivo limpia su credencial guardada y debe escanear un código nuevo.
+
+- **Crear sesiones** (`sessionsCreate`, apagado por defecto; también interruptor en el panel de Dispositivos y `PATCH /api/devices/{id}`): deja que el dispositivo cree sesiones con `POST /api/sessions`, dentro de `sessionRoots`.
 
 Los dispositivos asociados (nombre, agente de usuario del navegador, horas de asociación y última vista, hash de la credencial) y los ajustes sobreviven a los reinicios del daemon. Se guardan en `~/.pi/agent/gentle-companion/state.json`, creados con modo 0600 dentro de un directorio 0700 y reemplazados de forma atómica; un modo más permisivo encontrado al inicio se restringe. Sobrescribe el directorio con `GENTLE_COMPANION_HOME`.
 
@@ -526,6 +537,11 @@ La página **Configuración → General** proporciona apariencia y permisos de d
 | Archivo más grande | 25 MB | 1 a 100 MB por subida. |
 | Tipos de archivo permitidos | cualquier | Lista blanca de MIME opcional como `image/*, application/pdf`. Las subidas fuera de ella reciben HTTP 415. |
 
+| `allowHeadlessSessions` | apagado | Permite a un dispositivo asociado reactivar o reanudar una sesión como proceso headless por RPC. La consola local siempre puede. |
+| `dialogTimeoutSeconds` | 600 | Temporizador para los diálogos en sesiones headless; `0` lo desactiva. |
+| `maxManagedSessions` | 4 | Tope de sesiones gestionadas por el daemon (reanudadas o creadas). |
+| `sessionRoots` | vacío | Lista blanca de raíces donde `POST /api/sessions` puede crear una sesión; vacía = creación desactivada. |
+
 También muestra la versión del daemon, ambas direcciones y dónde se guardan los archivos de ajustes y de sesión.
 
 ## Archivos temporales
@@ -583,6 +599,8 @@ Límites, todos aplicados por el daemon, no por la interfaz:
 - Cada vista previa obtiene su propio enlace, de modo que dos vistas previas de un mismo servidor nunca lo comparten (16 por dispositivo por sesión). Los puentes están limitados a 32 a la vez; las respuestas transmitidas a 100 MiB, cinco minutos y 60 segundos de inactividad; las páginas que se reescriben deben llegar en 30 segundos (10 de inactividad) o fallan con 504.
 - Archivos: la ruta (resolviendo enlaces simbólicos) debe estar dentro del directorio de trabajo de la sesión, la propia carpeta temporal de Companion de esa sesión, o `<temp>/pi-companion/.shared`. Las carpetas de otras sesiones nunca son alcanzables. Debe aparecer en la salida del agente de la sesión como una ruta completa (`report.html.bak` no avala `report.html`), ser un archivo regular dentro del límite de subida y la lista permitida de MIME, y no parecer credenciales (`.env*`, `.git`, `.ssh`, `.aws`, `*.pem`, `secrets.json`, `.git-credentials`, el propio estado de Companion, y similares). Las reglas de nombre de archivo son una red de seguridad best-effort, no una garantía; el prompt de confirmación es el control real. Una sesión que no reporta un directorio de trabajo usable no puede recuperar archivos. Lo que escribiste en un prompt no puede avalar una ruta ni un servidor. Las rutas con espacios funcionan cuando se escriben en plano o codificadas por porcentaje.
 - Las páginas proxyadas se ejecutan en un origen opaco: no se retransmiten cookies y los WebSockets no se proxyan. Las URLs raíz-relativas y las URLs absolutas al puerto puenteado (`http://localhost:3000/app.js` en `src`/`href`/`url()`/`@import`) se reescriben en HTML, CSS y JS; `fetch`/`Request`, XHR, `EventSource` y `sendBeacon` se redirigen en tiempo de ejecución. Esto es best-effort (`srcset` y las URLs construidas en script no están cubiertas). Los WebSockets (incluidos los sockets HMR) y los Web Workers no están soportados: el marco aislado tiene un origen opaco, por lo que los servidores de desarrollo con recarga caliente pueden renderizarse pero no actualizarse en vivo.
+
+- Un **canvas de diseño** se dibuja integrado en la vista previa del puente: la CSP del puente ya no fija `frame-ancestors` (el sandbox sigue) y el shim del puente sobrevive a `replaceState` en el origen opaco, así que el canvas se abre dentro del marco en vez de en otra pestaña.
 - Las sesiones de automatización no pueden usar el puente.
 
 Ver [Modelo de seguridad](SECURITY_es-ES.md#puente-de-companion).
@@ -619,13 +637,13 @@ Cada sesión de Gentle Shell registrada publica un modelo de display compacto al
 
 - nombre de la sesión
 - título corto
-- estado: activo, inactivo o detenido
+- estado: `active`, `idle`, `sharing_off`, `reconnecting`, `disconnected_live` o `ended`
 - modelo principal
 - esfuerzo de razonamiento
 - directorio de trabajo e ID del proceso
 - estado del control remoto
 
-Las sesiones detenidas permanecen visibles en el registro del daemon para que el panel no pierda contexto cuando un proceso de Gentle Shell termina. Sus controles se deshabilitan y su sandbox temporal se limpia después del período de gracia de reconexión. Usa **Archivar sesión** en la lista o en el menú de la sesión para eliminar una entrada desconectada/detendida. El daemon rechaza la eliminación de sesiones activas, inactivas, en espera o de otro modo conectadas. Archivar elimina solo la entrada del daemon; nunca elimina el historial de Gentle Shell, los archivos del proyecto ni otros archivos en disco. Las subidas temporales siguen aún el ciclo de limpieza de desconexión existente. Reabrir una sesión de Gentle Shell previamente compartida la registra automáticamente otra vez; de otro modo, usa `/companion`. Las entradas creadas por versiones más antiguas con IDs aleatorias pueden archivarse una vez desconectadas.
+Cada estado tiene su cara en la interfaz y las sesiones vivas no se ocultan: `sharing_off` es una sesión que existe pero no comparte ahora, `reconnecting` es un socket vivo que reintenta, y **`disconnected_live`** es una sesión cuyo WebSocket se perdió durante más de 30 segundos mientras su proceso Pi sigue vivo — no ha terminado. Solo **`ended`** (apagado real o proceso muerto) deshabilita los controles y limpia el sandbox; las sesiones terminadas siguen en el registro del daemon para no perder contexto, y **Archivar sesión** oculta una de la página de Sesiones. `/reload` vuelve a registrar la sesión en vez de terminarla, y el daemon y el puente negocian capacidades (`register` anuncia `features: ["settings"]`; a los puentes viejos no se les manda `settings`, y un mensaje desconocido ya no rompe el socket).
 
 ## Interfaz
 
@@ -639,6 +657,9 @@ Una aplicación SvelteKit de una sola página, integrada en el binario del daemo
 | Dispositivos | solo la consola local | Asociación, estado de conexión, desconectar y revocar |
 | Configuración | todos | Tema, permisos de notificación y cámara; en la consola también la configuración del daemon con una barra de guardado que aparece solo para ediciones no guardadas |
 | Ayuda, Privacidad, Términos | todos | Asistente de configuración, comandos, herramientas, solución de problemas; manejo de datos; términos de uso. La Ayuda se abre desde General |
+
+
+Las notificaciones de un comando de extensión llegan al feed como entrada **Command** (`command.notice`), así que una URL impresa por un comando como `/gentle:design` es pinchable. La interfaz en español usa español neutro (`tú`, sin voseo).
 
 El indicador Live del encabezado y la barra lateral abre la hoja de conexión (estado, versión y, en esta computadora, las direcciones de la consola y del dispositivo y las carpetas de datos).
 
@@ -719,7 +740,7 @@ Clona el repositorio y luego:
 
 `npm run serve` construye la interfaz Svelte integrada y inicia el daemon Rust en primer plano. Imprime:
 
-      Gentle Companion v0.9.19
+      Gentle Companion v0.9.20
 
       Console          http://127.0.0.1:43721
       Paired devices   http://127.0.0.1:43722
@@ -775,6 +796,9 @@ El paquete lleva la palabra clave requerida `pi-package`, lo que hace que el paq
 
 CI se ejecuta en cada push y en cada petición de pull (con Node 25), y también puede iniciarse a mano con workflow_dispatch. El flujo de liberación se dispara solo con una etiqueta `vX.Y.Z`, y `Publish client` es manual.
 
+
+`npm run check:readme` (`tools/check-readme-version.mjs`) compara las afirmaciones de versión de README.md y README_es-ES.md con `package.json`; es una comprobación local e informativa de pretag, no un job de CI.
+
 Antes de publicar, el flujo de trabajo requiere que X.Y.Z coincida tanto con package.json como con server/Cargo.toml. Luego ejecuta las comprobaciones de TypeScript y Rust, construye archivos nativos del daemon para Linux x86_64 y arm64, macOS arm64, macOS x86_64 y Windows x86_64, genera sumas de verificación SHA-256 y crea una liberación de GitHub.
 
 Solo después de que exista la liberación de GitHub, la misma etiqueta publica gentle-companion en npm con procedencia (provenance) a través de la publicación confiable de npm (GitHub OIDC). No se requiere un NPM_TOKEN de larga vida. El publicador confiable debe apuntar al propietario de GitHub IAI-00-IAI, repositorio gentle-companion, flujo de trabajo release.yml. Las instalaciones por git no requieren credencial de npm.
@@ -806,7 +830,9 @@ El diseño sigue algunas reglas innegociables:
 
 ## Cambios
 
-**Nuevo en 0.9.19:** el directorio de datos de Companion pasa a ser `gentle-companion` (se mueve desde `pi-companion` en el primer arranque, anunciándolo) y las variables de entorno se renombran a `GENTLE_COMPANION_*` — el nombre viejo `PI_COMPANION_*` se sigue leyendo con un aviso. La unidad de systemd, el LaunchAgent de macOS y la tarea de Windows llevan también el nombre nuevo. El servicio de fondo por usuario es ahora una elección explícita (`GENTLE_COMPANION_SERVICE=1`) y se retira con `/companion uninstall [--purge]`; las peticiones de cuota están apagadas salvo que se ponga `GENTLE_COMPANION_QUOTAS=1`; una automatización que ejecuta comandos pide el token de confirmación (`GENTLE_COMPANION_AUTOMATION_TOKEN`, enviado como `X-Companion-Automation-Token`). El daemon de Linux ARM64 también se construye y se publica — cinco objetivos — y la extensión conoce el nombre de su asset. Ajustes → Túnel añade dos formas más de salir: el **túnel portal** (relay propio, TLS terminando en nuestro lado) y el **túnel SSH inverso** (`ssh -R`), con la guía del operador en `docs/connection-methods-guide_es-ES.md` y el plan detrás en `docs/connection-methods_es-ES.md`. CI corre en cada push y petición de pull. Además: la hoja de preguntas flota y habla español, el chip de modelo abre un selector con búsqueda, la paleta se puede personalizar, y el oyente TLS reintenta y dice por qué no está corriendo.
+**Nuevo en 0.9.20:** **ciclo de vida de la sesión**. Las sesiones publican uno de seis estados — `active`, `idle`, `sharing_off`, `reconnecting`, `disconnected_live`, `ended` — y solo `ended` bloquea o archiva; un WebSocket perdido más de 30 segundos con Pi vivo es `disconnected_live`, no una sesión terminada. Una sesión dormida `sharing_off` puede **reactivarse** desde la consola (`POST /api/sessions/{id}/reactivate`: sesión RPC headless con `GENTLE_COMPANION_SHARE=1`, guarda de pid + lockfile, `maxManagedSessions`), una gestionada **terminarse** (`POST /api/sessions/{id}/terminate`), y las gestionadas se reanudan solas tras reiniciar el daemon (`session.managed` en el snapshot; `allowHeadlessSessions` apagado por defecto, `dialogTimeoutSeconds` 600, 0 lo desactiva). Un cliente puede crear una **sesión nueva** con `POST /api/sessions {cwd, name?, model?, prompt?}` dentro de `sessionRoots` (vacía = desactivado), `maxManagedSessions` (4) y la capacidad por dispositivo `sessionsCreate`. El **acceso por dispositivo a cada sesión** (`GET/PUT /api/sessions/{id}/devices`: `all` o dispositivos seleccionados; vacío = solo consola) cubre rutas de dispositivo, WebSockets y tokens del puente (404 si se deniega; `session.removed` al revocar; resync al conceder). El **canvas de diseño** se dibuja integrado en la vista previa del puente en vez de en otra pestaña (sin `frame-ancestors` en la CSP del puente, el sandbox sigue; el shim sobrevive a `replaceState`), las notificaciones de comandos de extensión llegan al feed como entrada **Command** (`command.notice`), el daemon y el puente negocian la capacidad `settings` para que los puentes viejos sigan funcionando y un mensaje desconocido no rompa el socket, `/reload` ya no marca la sesión como `ended`, la interfaz en español es neutra (`tú`, sin voseo), y `npm run check:readme` compara las versiones de los READMEs con `package.json` antes de etiquetar.
+
+**En 0.9.19:** el directorio de datos de Companion pasa a ser `gentle-companion` (se mueve desde `pi-companion` en el primer arranque, anunciándolo) y las variables de entorno se renombran a `GENTLE_COMPANION_*` — el nombre viejo `PI_COMPANION_*` se sigue leyendo con un aviso. La unidad de systemd, el LaunchAgent de macOS y la tarea de Windows llevan también el nombre nuevo. El servicio de fondo por usuario es ahora una elección explícita (`GENTLE_COMPANION_SERVICE=1`) y se retira con `/companion uninstall [--purge]`; las peticiones de cuota están apagadas salvo que se ponga `GENTLE_COMPANION_QUOTAS=1`; una automatización que ejecuta comandos pide el token de confirmación (`GENTLE_COMPANION_AUTOMATION_TOKEN`, enviado como `X-Companion-Automation-Token`). El daemon de Linux ARM64 también se construye y se publica — cinco objetivos — y la extensión conoce el nombre de su asset. Ajustes → Túnel añade dos formas más de salir: el **túnel portal** (relay propio, TLS terminando en nuestro lado) y el **túnel SSH inverso** (`ssh -R`), con la guía del operador en `docs/connection-methods-guide_es-ES.md` y el plan detrás en `docs/connection-methods_es-ES.md`. CI corre en cada push y petición de pull. Además: la hoja de preguntas flota y habla español, el chip de modelo abre un selector con búsqueda, la paleta se puede personalizar, y el oyente TLS reintenta y dice por qué no está corriendo.
 
 **En 0.9.13:** lo que ha traído la línea 0.9 desde la 0.9.0. Un turno en marcha se puede detener con Esc o desde el control junto al trío — un peer compartido con `write` también puede pararlo, y el registro dice quién lo hizo. El **trabajo en segundo plano** lee la instantánea de escritorio de Gentle Shell y conserva en pestañas lo detenido. La fila de una sesión **federada** muestra el semáforo del peer y cuándo otra máquina espera tu respuesta, el historial federado retrocede por páginas, y las respuestas llevan la sesión del emisor como dirección de vuelta. La consola remota puede teclear el **código de autorización** que pide el servidor, y solo un rechazo de credencial desempareja el dispositivo. La **densidad** es un modo compacto para toda la consola. Un socket de Pi perdido entra en una ventana de gracia para reconectar en vez de pararse; el daemon prefiere el binario release al de depuración; un prompt federado está limitado a 32 KiB y se nombra el campo cuando se rechaza; y la lista de preguntas pendientes marca la lista obsoleta como obsoleta. El código también compila en Windows.
 

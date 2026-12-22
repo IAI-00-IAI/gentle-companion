@@ -80,7 +80,7 @@ test('the settings page input rule does not paint checkboxes as 44px text fields
 
 test('the test button launches both shapes: one normal alert and one with requireInteraction', () => {
 	// Ricardo: the ask notification popped, the test one did not; a desktop that drops transient
-	// notifications hides the normal one. So the test fires both shapes — normal (idle/stopped)
+	// notifications hides the normal one. So the test fires both shapes — normal (idle/ended)
 	// and interactive (ask) — with distinct tags, and warns when either call fails.
 	const test = permissions.match(/async function testNotification\(\) \{[\s\S]*?\n  \}/);
 	assert.ok(test, 'testNotification must exist');

@@ -312,7 +312,12 @@ async fn endpoint_proxy_rewrites_pages_and_strips_dangerous_headers() {
     assert!(page.contains(&format!("src=\"{prefix}/main.js\"")), "{page}");
     assert!(page.contains(&format!("href=\"{prefix}/about\"")), "{page}");
     assert!(page.contains("window.fetch"), "request shim injected: {page}");
-    assert!(headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap().starts_with("sandbox"));
+    let csp = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+    assert!(csp.starts_with("sandbox"));
+    // An opaque-origin document (the sandbox) never matches frame-ancestors 'self', so carrying
+    // it blocked every nested frame inside a bridged page (a design canvas's artboards). The
+    // sandbox alone isolates the page.
+    assert!(!csp.contains("frame-ancestors"), "bridged responses must stay frameable by their sandboxed parent: {csp}");
     assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
     for dropped in ["set-cookie", "x-frame-options", "clear-site-data"] {
         assert!(headers.get(dropped).is_none(), "{dropped} must not reach the browser");
@@ -970,3 +975,4 @@ async fn a_file_copy_in_flight_when_the_session_is_unshared_or_pi_stops_is_not_k
     let _ = fs::remove_dir_all(&root).await;
     let _ = fs::remove_dir_all(&state.temp_root).await;
 }
+

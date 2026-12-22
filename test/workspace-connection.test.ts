@@ -180,3 +180,39 @@ test('a refusal that is not JSON has no body, and does not pretend to have one',
     }
   );
 });
+
+test('a gateway status the daemon answered itself keeps its outcome and sentence', async () => {
+  // 502 means "the tunnel is down" only when a proxy sent it. The reactivate endpoint answers its
+  // own 502s (`spawn_failed`, `terminate_failed`) with JSON naming an outcome, and reading that body
+  // is what keeps a failed spawn from reporting a tunnel that is fine -- and from taking the whole
+  // console offline over one refused action.
+  const body = {
+    sessionId: 'abc',
+    outcome: 'terminate_failed',
+    message: 'The session process did not stop.',
+    status: 'disconnected_live'
+  };
+  await withFetch(
+    async () => Response.json(body, { status: 502 }),
+    async () => {
+      const error = await workspaceRequest('/api/sessions/abc/reactivate', { method: 'POST' }).then(
+        () => assert.fail('a 502 must reject'),
+        (rejection: unknown) => rejection
+      );
+      assert.ok(error instanceof ApiError, 'the daemon speaking is not a dead tunnel');
+      assert.equal(error.status, 502);
+      assert.equal(error.body?.outcome, 'terminate_failed', 'the outcome is readable as a field');
+      assert.equal(error.message, 'The session process did not stop.', 'the sentence is kept verbatim');
+    }
+  );
+  // A gateway status whose JSON names no outcome is still the tunnel failing.
+  await withFetch(
+    async () => Response.json({ retry: true }, { status: 503 }),
+    async () => {
+      await assert.rejects(workspaceRequest('/api/sessions'), (error: unknown) => {
+        assert.ok(error instanceof WorkspaceConnectionError, 'no outcome means no daemon answer');
+        return true;
+      });
+    }
+  );
+});

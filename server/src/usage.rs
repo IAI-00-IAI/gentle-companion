@@ -152,7 +152,9 @@ impl Store {
         if providers.is_empty() { return false; }
         let snapshot = Snapshot {
             id: id.to_string(),
-            status: if session["status"].as_str() == Some("stopped") { "stopped" } else { "idle" }.to_string(),
+            // Historical usage snapshots keep the old two-state vocabulary: any non-live
+            // session state is cached as stopped (the archived/ended marker the UI reads).
+            status: if matches!(session["status"].as_str(), Some("ended" | "sharing_off" | "disconnected_live" | "stopped" | "disconnected")) { "stopped" } else { "idle" }.to_string(),
             remote_enabled: session["remoteEnabled"].as_bool() == Some(true),
             telemetry: Telemetry { providers },
         };

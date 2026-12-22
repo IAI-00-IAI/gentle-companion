@@ -363,7 +363,7 @@ async fn settings_roundtrip_preserves_portal_fields() {
     };
     assert!(settings.validate().is_ok());
 
-    let persisted = Persisted { settings: settings.clone(), devices: Vec::new() };
+    let persisted = Persisted { settings: settings.clone(), devices: Vec::new(), session_device_grants: Default::default() };
     let _ = config::save(&tmp, &persisted).await;
     let loaded = config::load(&tmp).await;
     assert!(loaded.settings.portal_enabled);

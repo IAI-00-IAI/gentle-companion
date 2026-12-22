@@ -42,6 +42,10 @@ class Companion {
   connectionError = $state('');
   uploadPolicy = $state<UploadPolicy>({ maxUploadMb: 25, allowedUploadTypes: [] });
   remote = $state(false);
+  /** Whether this surface may open/resume sessions: the device's capability, always true locally. */
+  sessionsCreate = $state(true);
+  /** The daemon-wide switch for headless sessions; it gates the device route only. */
+  allowHeadlessSessions = $state(true);
   version = $state('');
   /** Port of the daemon's HTTPS surface, or 0 when it has none. */
   httpsPort = $state(0);
@@ -196,7 +200,7 @@ class Companion {
   get asks(): Record<string, AskRequest[]> {
     const result: Record<string, AskRequest[]> = {};
     for (const session of this.sessions) {
-      if (session.status !== 'stopped' && session.asks?.length) result[session.id] = session.asks;
+      if (session.status !== 'ended' && session.asks?.length) result[session.id] = session.asks;
     }
     return result;
   }
@@ -292,7 +296,7 @@ class Companion {
       // No explicit timeout: workspaceRequest already gives tunnel transports 30s and
       // direct requests 10s. Pinning the LAN value here aborts a cold tunnel boot, whose
       // runtime load runs through the relay before this request is even sent.
-      const context = await workspaceRequest<{ remote: boolean; version: string; uploadPolicy?: UploadPolicy; tailcatStatus?: TailcatStatus; httpsPort?: number }>('/api/context', {}, undefined, 'json', this.effectiveTransport());
+      const context = await workspaceRequest<{ remote: boolean; version: string; uploadPolicy?: UploadPolicy; tailcatStatus?: TailcatStatus; httpsPort?: number; sessionsCreate?: boolean; allowHeadlessSessions?: boolean }>('/api/context', {}, undefined, 'json', this.effectiveTransport());
       if (this.directUsable === false && tunnelConfig()) {
         // Tunnel worked: re-probe direct on the next boot (the phone may have moved).
         this.directUsable = null;
@@ -303,6 +307,9 @@ class Companion {
       }
       this.setUploadPolicy(context.uploadPolicy);
       this.remote = context.remote;
+      // Absent means an older daemon that did not gate anything: do not disable the controls.
+      this.sessionsCreate = context.sessionsCreate !== false;
+      this.allowHeadlessSessions = context.allowHeadlessSessions !== false;
       this.version = context.version;
       this.token = this.remote ? localStorage.getItem(TOKEN_KEY) : null;
       if (context.tailcatStatus && typeof context.tailcatStatus.running === 'boolean') this.onTailcatUpdate?.(context.tailcatStatus);
@@ -546,7 +553,7 @@ class Companion {
   /** Archive only the daemon's ended-session record; never Pi's local history. */
   async archiveSession(sessionId: string) {
     const session = this.session(sessionId);
-    if (!session || session.status !== 'stopped') throw new Error('Only ended sessions can be archived.');
+    if (!session || session.status !== 'ended') throw new Error('Only ended sessions can be archived.');
     await this.request('/api/sessions/' + encodeURIComponent(sessionId), { method: 'DELETE' });
     this.dropSession(sessionId);
   }
@@ -557,8 +564,10 @@ class Companion {
   }
 
   async refreshUploadPolicy() {
-    const context = await this.request<{ uploadPolicy?: UploadPolicy }>('/api/context');
+    const context = await this.request<{ uploadPolicy?: UploadPolicy; sessionsCreate?: boolean; allowHeadlessSessions?: boolean }>('/api/context');
     this.setUploadPolicy(context.uploadPolicy);
+    if (typeof context.sessionsCreate === 'boolean') this.sessionsCreate = context.sessionsCreate;
+    if (typeof context.allowHeadlessSessions === 'boolean') this.allowHeadlessSessions = context.allowHeadlessSessions;
     return this.uploadPolicy;
   }
 
@@ -908,8 +917,19 @@ class Companion {
     await this.refreshFiles(sessionId);
   }
 
-  startPairing() {
-    return this.request<Pairing>('/api/pairing/start', { method: 'POST' });
+  /**
+   * Mint a pairing invitation.
+   *
+   * The body always carries `sessionsCreate`, including `false`: the daemon defaults the field to
+   * false for an empty body, and an explicit value states the console's choice instead of relying
+   * on that default (see `start_pairing`). The response echoes the value it stored on the invite.
+   */
+  startPairing(sessionsCreate = false) {
+    return this.request<Pairing>('/api/pairing/start', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionsCreate: Boolean(sessionsCreate) })
+    });
   }
 
   async claim(source: { invite: string } | { code: string }, deviceName: string) {
@@ -944,6 +964,30 @@ class Companion {
 
   async disconnectDevice(id: string) {
     await this.request('/api/devices/' + encodeURIComponent(id) + '/disconnect', { method: 'POST' });
+  }
+
+  /**
+   * Grant or withdraw the create/manage sessions capability on one device.
+   *
+   * The row is updated from the answer the daemon sent, not from the flag this console asked for:
+   * a daemon that refused would otherwise leave a switch showing a permission nobody has. A 404
+   * ("Device not found.") and a 400 ("sessionsCreate is required.") reach the caller as `ApiError`
+   * with the daemon's sentence, which is what the devices page shows.
+   */
+  async setDeviceSessionsCreate(id: string, sessionsCreate: boolean): Promise<boolean> {
+    const answer = await this.request<{ deviceId: string; sessionsCreate: boolean }>(
+      '/api/devices/' + encodeURIComponent(id),
+      {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sessionsCreate: Boolean(sessionsCreate) })
+      }
+    );
+    const stored = typeof answer?.sessionsCreate === 'boolean' ? answer.sessionsCreate : Boolean(sessionsCreate);
+    this.devices = this.devices.map((device) =>
+      device.id === id ? { ...device, sessionsCreate: stored } : device
+    );
+    return stored;
   }
 
   getSettings() {

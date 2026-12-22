@@ -17,10 +17,26 @@ const RELAYED = Symbol.for("pi-companion.dialog-relay");
  *
  * Pi hands every extension the same ui object, so patching it once per object covers all of
  * them. The terminal dialog stays open; whichever side answers first wins and the other is
- * dismissed. `editor` takes no AbortSignal, so it stays terminal-only. Known custom question
+ * dismissed. `editor` takes no AbortSignal, so the relay gives it the configured timeout but no
+ * companion counterpart. `ui.custom` in an RPC (headless) session is not rendered: the relay
+ * cancels it and posts a visible notice instead of losing it silently. Known custom question
  * tools use native sheets (ToolDialogRelay); other custom components use terminal mirroring.
  */
-export function relayDialogs(ui: ExtensionUIContext, channel: AskChannel, tools: ToolDialogRelay, popups?: PopupRelay) {
+export type RelayDialogsOptions = {
+  /** Milliseconds before an unanswered dialog resolves with its default; 0/undefined waits forever. */
+  dialogTimeoutMs?: () => number;
+  /** The current Pi session mode; "rpc" cannot render ui.custom surfaces. */
+  mode?: () => string | undefined;
+  /** A feed notice when a dialog is abandoned (timeout or an RPC custom surface). */
+  onNotice?: (text: string) => void;
+};
+
+function formatWait(ms: number): string {
+  if (ms >= 60_000) return `${Math.round(ms / 6000) / 10} min`;
+  return `${Math.max(1, Math.round(ms / 1000))} s`;
+}
+
+export function relayDialogs(ui: ExtensionUIContext, channel: AskChannel, tools: ToolDialogRelay, popups?: PopupRelay, options: RelayDialogsOptions = {}) {
   const target = ui as ExtensionUIContext & { [RELAYED]?: true };
   if (target[RELAYED]) return;
   target[RELAYED] = true;
@@ -29,52 +45,106 @@ export function relayDialogs(ui: ExtensionUIContext, channel: AskChannel, tools:
   const confirm = ui.confirm.bind(ui);
   const input = ui.input.bind(ui);
   const custom = ui.custom.bind(ui);
-  const originals = { select: ui.select, confirm: ui.confirm, input: ui.input, custom: ui.custom };
+  const editor = ui.editor?.bind(ui);
+  const originals = { select: ui.select, confirm: ui.confirm, input: ui.input, custom: ui.custom, editor: ui.editor };
 
-  ui.custom = (factory, options) => {
+  /** Combine the caller's signal with the configured dialog timeout; notice only when it really expired. */
+  const timeoutFor = (title: string, outer?: AbortSignal) => {
+    const ms = options.dialogTimeoutMs?.() ?? 0;
+    if (!(ms > 0)) return { signal: outer, done: () => {} };
+    const timeout = AbortSignal.timeout(ms);
+    const signal = outer ? AbortSignal.any([outer, timeout]) : timeout;
+    let notified = false;
+    const done = () => {
+      if (notified || !timeout.aborted || outer?.aborted) return;
+      notified = true;
+      options.onNotice?.(`Unanswered question: "${title}" — cancelled after ${formatWait(ms)}.`);
+    };
+    return { signal, done };
+  };
+
+  ui.custom = (factory, opts) => {
+    if (options.mode?.() === "rpc") {
+      options.onNotice?.("This command needs the TUI to show its interface; not available in a headless (RPC) session.");
+      return Promise.resolve(undefined as never);
+    }
     const complete = tools.claim();
-    if (!complete) return custom(popups ? popups.wrap(factory) : factory, options);
+    if (!complete) return custom(popups ? popups.wrap(factory) : factory, opts);
     return custom((tui, theme, keybindings, done) => {
       complete((result) => done(result as never));
       return factory(tui, theme, keybindings, done);
-    }, options);
+    }, opts);
   };
-  ui.select = (title, options, opts) =>
-    race(
-      channel,
-      { source: "select", questions: [{ id: "answer", question: title, options: options.map(label => ({ label })) }] },
-      signal => select(title, options, { ...opts, signal }),
-      answers => {
-        const value = answers.answer?.[0];
-        return value !== undefined && options.includes(value) ? value : undefined;
-      },
-      undefined,
-      opts?.signal
+  const timed = <T>(title: string, outer: AbortSignal | undefined, start: (signal: AbortSignal | undefined) => Promise<T>): Promise<T> => {
+    const { signal, done } = timeoutFor(title, outer);
+    return start(signal).then(
+      value => { done(); return value; },
+      error => { done(); throw error; }
+    );
+  };
+  ui.select = (title, opts, dialogOptions) =>
+    timed(title, dialogOptions?.signal, signal =>
+      race(
+        channel,
+        { source: "select", questions: [{ id: "answer", question: title, options: opts.map(label => ({ label })) }] },
+        s => select(title, opts, { ...dialogOptions, signal: s }),
+        answers => {
+          const value = answers.answer?.[0];
+          return value !== undefined && opts.includes(value) ? value : undefined;
+        },
+        undefined,
+        signal
+      )
     );
 
-  ui.confirm = (title, message, opts) =>
-    race(
-      channel,
-      {
-        source: "confirm",
-        title,
-        questions: [{ id: "answer", question: message || title, options: [{ label: "Yes" }, { label: "No" }] }]
-      },
-      signal => confirm(title, message, { ...opts, signal }),
-      answers => answers.answer?.[0] === "Yes",
-      false,
-      opts?.signal
+  ui.confirm = (title, message, dialogOptions) =>
+    timed(title, dialogOptions?.signal, signal =>
+      race(
+        channel,
+        {
+          source: "confirm",
+          title,
+          questions: [{ id: "answer", question: message || title, options: [{ label: "Yes" }, { label: "No" }] }]
+        },
+        s => confirm(title, message, { ...dialogOptions, signal: s }),
+        answers => answers.answer?.[0] === "Yes",
+        false,
+        signal
+      )
     );
 
-  ui.input = (title, placeholder, opts) =>
-    race(
-      channel,
-      { source: "input", questions: [{ id: "answer", question: title, options: [], allowCustom: true, placeholder }] },
-      signal => input(title, placeholder, { ...opts, signal }),
-      answers => answers.answer?.[0],
-      undefined,
-      opts?.signal
+  ui.input = (title, placeholder, dialogOptions) =>
+    timed(title, dialogOptions?.signal, signal =>
+      race(
+        channel,
+        { source: "input", questions: [{ id: "answer", question: title, options: [], allowCustom: true, placeholder }] },
+        s => input(title, placeholder, { ...dialogOptions, signal: s }),
+        answers => answers.answer?.[0],
+        undefined,
+        signal
+      )
     );
+  if (editor) {
+    ui.editor = ((title: string, prefill?: string) => {
+      const show = editor(title, prefill);
+      const ms = options.dialogTimeoutMs?.() ?? 0;
+      if (!(ms > 0)) return show;
+      return new Promise((resolve, reject) => {
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          options.onNotice?.(`Unanswered question: "${title}" — cancelled after ${formatWait(ms)}.`);
+          resolve(undefined);
+        }, ms);
+        timer.unref?.();
+        show.then(
+          (value: unknown) => { if (settled) return; settled = true; clearTimeout(timer); resolve(value as string | undefined); },
+          (error: unknown) => { if (settled) return; settled = true; clearTimeout(timer); reject(error); }
+        );
+      });
+    }) as typeof ui.editor;
+  }
 
   return () => {
     Object.assign(ui, originals);

@@ -73,6 +73,31 @@ export function unreachableMessage(online = typeof navigator === 'undefined' || 
  */
 export type RequestTransport = (path: string, init: RequestInit, responseType: 'json' | 'blob') => Promise<Response>;
 
+/**
+ * The statuses a tunnel or reverse proxy answers when it cannot reach the workspace.
+ *
+ * They are a connection failure by default; a body naming an `outcome` is the daemon speaking
+ * through one of them, and `workspaceRequest` reads it as `ApiError` instead.
+ */
+const GATEWAY_STATUSES = [502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 527, 530];
+
+/**
+ * A refusal body, when the text is a JSON object. `null` for an HTML page or anything else that is
+ * not an object: a reverse-proxy page and a bare string carry no fields to read.
+ */
+function jsonRefusal(text: string, contentType: string | null): Record<string, unknown> | null {
+  if (contentType?.includes('text/html') || /<!doctype|<html|<head/i.test(text)) return null;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    // Not JSON: the flattened text is all the daemon gave.
+    return null;
+  }
+}
+
 /** Never expose a reverse proxy's HTML error page as an API error or JSON parse error. */
 export async function workspaceRequest<T>(path: string, init: RequestInit = {}, timeoutMs?: number, responseType: 'json' | 'blob' = 'json', transport?: RequestTransport): Promise<T> {
   // Tunnel dials are slow (DERP relay handshake: 0.5-6s observed) and every tunnel
@@ -86,7 +111,18 @@ export async function workspaceRequest<T>(path: string, init: RequestInit = {}, 
     const response = transport
       ? await transport(path, { ...init, signal }, responseType)
       : await fetch(path, { ...init, signal, cache: 'no-store' });
-    if ([502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 527, 530].includes(response.status)) {
+    if (GATEWAY_STATUSES.includes(response.status)) {
+      // A tunnel or reverse proxy answers these with a page or plain text. The daemon itself
+      // answers one of them too, and when it does it sends JSON naming an `outcome` (the
+      // reactivate endpoint's `spawn_failed` and `terminate_failed`). Reading the body first is
+      // what keeps that sentence: classified as a connection failure it would report a tunnel
+      // that is fine, and would take the whole console offline over one refused action.
+      const text = await response.text();
+      const body = jsonRefusal(text, response.headers.get('content-type'));
+      if (body && typeof body.outcome === 'string') {
+        const message = typeof body.message === 'string' && body.message ? body.message : text.replace(/\s+/g, ' ').trim().slice(0, 300);
+        throw new ApiError(response.status, message, body);
+      }
       throw new WorkspaceConnectionError(`Workspace unavailable (HTTP ${response.status}). The tunnel or its connection to your workspace may be down.`);
     }
     if (!response.ok) {
@@ -95,17 +131,7 @@ export async function workspaceRequest<T>(path: string, init: RequestInit = {}, 
       const message = html ? '' : text.replace(/\s+/g, ' ').trim().slice(0, 300);
       // Parsed from the SAME text the message came from, so the two cannot describe different
       // answers. An object only: a JSON array or a bare string is not a refusal with fields.
-      let body: Record<string, unknown> | null = null;
-      if (!html) {
-        try {
-          const parsed: unknown = JSON.parse(text);
-          if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
-            body = parsed as Record<string, unknown>;
-          }
-        } catch {
-          // Not JSON: `body` stays null and the sentence above is all the daemon gave.
-        }
-      }
+      const body = jsonRefusal(text, response.headers.get('content-type'));
       throw new ApiError(response.status, message || `The workspace rejected this request (HTTP ${response.status}).`, body);
     }
     if (response.status === 204) return undefined as T;

@@ -140,11 +140,30 @@ pub struct Settings {
     /// rewrote it would turn "what new peers get" into a silent permission change.
     #[serde(default = "federation_default_level_default")]
     pub federation_default_level: String,
+    /// Whether clients other than the local console may resume an ended session as a
+    /// headless RPC process (and stop its live process to do so). Off by default: the local
+    /// console may always do it; devices and the UI offer are gated by this switch.
+    #[serde(default)]
+    pub allow_headless_sessions: bool,
+    /// How long an extension dialog waits for an answer in a shared session, in seconds;
+    /// 0 disables the timeout. Pushed to bridges so a headless session never hangs forever.
+    #[serde(default = "default_dialog_timeout_seconds")]
+    pub dialog_timeout_seconds: u64,
+    /// How many headless sessions the daemon may manage at once.
+    #[serde(default = "default_max_managed_sessions")]
+    pub max_managed_sessions: usize,
+    /// Directories under which companion may start NEW sessions. Empty denies new
+    /// sessions. Saved canonicalized; validated when saved.
+    #[serde(default)]
+    pub session_roots: Vec<String>,
 }
+
+fn default_dialog_timeout_seconds() -> u64 { 600 }
+fn default_max_managed_sessions() -> usize { 4 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { public_url: String::new(), pairing_ttl_minutes: 5, max_upload_mb: 25, allowed_upload_types: Vec::new(), bridge_enabled: true, tailcat_enabled: false, tailcat_address: String::new(), tailcat_port: 0, portal_enabled: false, relay_url: String::new(), portal_name: String::new(), portal_url: String::new(), allowed_origins: Vec::new(), ssh_enabled: false, ssh_host: String::new(), ssh_user: String::new(), ssh_port: 0, ssh_key_path: String::new(), ssh_remote_bind: String::new(), device_bind: String::new(), pairing_https: false, tls_self_signed: false, federation_enabled: federation_enabled_default(), federation_default_level: federation_default_level_default() }
+        Self { public_url: String::new(), pairing_ttl_minutes: 5, max_upload_mb: 25, allowed_upload_types: Vec::new(), bridge_enabled: true, tailcat_enabled: false, tailcat_address: String::new(), tailcat_port: 0, portal_enabled: false, relay_url: String::new(), portal_name: String::new(), portal_url: String::new(), allowed_origins: Vec::new(), ssh_enabled: false, ssh_host: String::new(), ssh_user: String::new(), ssh_port: 0, ssh_key_path: String::new(), ssh_remote_bind: String::new(), device_bind: String::new(), pairing_https: false, tls_self_signed: false, federation_enabled: federation_enabled_default(), federation_default_level: federation_default_level_default(), allow_headless_sessions: false, dialog_timeout_seconds: default_dialog_timeout_seconds(), max_managed_sessions: default_max_managed_sessions(), session_roots: Vec::new() }
     }
 }
 
@@ -234,6 +253,12 @@ impl Settings {
             }
         }
         let (ssh_host, ssh_user, ssh_remote_bind, ssh_key_path) = self.validate_ssh()?;
+        if self.dialog_timeout_seconds > 86_400 {
+            return Err("Dialog timeout must be at most 86400 seconds (0 disables it).".into());
+        }
+        if !(1..=64).contains(&self.max_managed_sessions) {
+            return Err("Max managed sessions must be between 1 and 64.".into());
+        }
         Ok(Settings { public_url, allowed_upload_types, device_bind, relay_url, portal_name, allowed_origins, ssh_host, ssh_user, ssh_remote_bind, ssh_key_path, ..self.clone() })
     }
 
@@ -320,6 +345,30 @@ pub struct StoredDevice {
     /// Browser user agent at pairing time, shortened. Helps tell devices apart.
     #[serde(default)]
     pub user_agent: String,
+    /// Whether this device may create, resume and terminate sessions from the device
+    /// surface (capability chosen at pairing or toggled in the devices panel). Default
+    /// false: existing paired devices keep only their previous abilities.
+    #[serde(default)]
+    pub sessions_create: bool,
+}
+
+/// Per-session visibility of a shared session for paired devices. Absent or `mode: "all"`
+/// means every paired device (the historical behavior); `mode: "selected"` restricts it to
+/// the listed device ids. The console always sees every session.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionDeviceGrant {
+    /// "all" or "selected".
+    #[serde(default = "grant_mode_default")]
+    pub mode: String,
+    #[serde(default)]
+    pub device_ids: Vec<String>,
+}
+
+fn grant_mode_default() -> String { "all".to_string() }
+
+impl Default for SessionDeviceGrant {
+    fn default() -> Self { Self { mode: "all".to_string(), device_ids: Vec::new() } }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -327,6 +376,8 @@ pub struct StoredDevice {
 pub struct Persisted {
     pub settings: Settings,
     pub devices: Vec<StoredDevice>,
+    /// Per-session device allowlists, keyed by session id. Missing means all devices.
+    pub session_device_grants: std::collections::HashMap<String, SessionDeviceGrant>,
 }
 
 /// The base agent home under which companion state lives. Gentle-shell sets

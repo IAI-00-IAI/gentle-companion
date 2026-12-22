@@ -10,9 +10,28 @@
   import { companion } from '#lib/companion.svelte.ts';
   import { prettyPath, sessionTitle } from '#lib/format.ts';
   import { t , langStore} from '#lib/i18n.svelte.ts';;
-  import type { SessionStatus } from '#lib/types.ts';
+  import { goto } from '$app/navigation';
+  import {
+    createSessionAnswerState,
+    createSessionBody,
+    createSessionErrorState,
+    createSessionPath,
+    createdSessionVisible,
+    cwdPickerMode,
+    modelSuggestions,
+    sessionRootOptions,
+    type CreateSessionAnswer,
+    type NewSessionState
+  } from '#lib/new-session.ts';
+  import { HEADLESS_LOSS_KEYS, dialogTimeoutNotice } from '#lib/reactivate.ts';
+  import { CAPABILITY_REASON_KEY, sessionCapabilityReason } from '#lib/session-capability.ts';
 
-  type Filter = 'all' | SessionStatus;
+  /**
+   * The filter values this screen offers, and only those: `all` plus the three states worth
+   * separating. `sharing_off`, `reconnecting` and `disconnected_live` are alive and stay in `all` --
+   * they are states to read on a row, not reasons to hide a session here.
+   */
+  type Filter = 'all' | 'active' | 'idle' | 'ended';
   let filter = $state<Filter>('all');
 
   /**
@@ -80,18 +99,115 @@
   );
   let query = $state('');
 
+  /**
+   * The «Nueva sesión» dialog.
+   *
+   * The daemon spawns the process and answers 201 before the bridge registers the session, so a
+   * `goto` on the 201 would land on the detail page's «not found» card. The dialog therefore waits
+   * for the id it was given to appear in the session list and navigates then, with its own
+   * «Open session» button for a session that registers late or never.
+   */
+  let newDialog = $state<HTMLDialogElement | null>(null);
+  let creating = $state(false);
+  let newState = $state<NewSessionState | null>(null);
+  let newCwd = $state('');
+  let newName = $state('');
+  let newModel = $state('');
+  let newPrompt = $state('');
+  /**
+   * The directories the daemon allows, from `sessionRoots`.
+   *
+   * `/api/settings` is admin-only, so a device reads nothing here: the cwd is free text there and
+   * the daemon's own `cwd_not_allowed` sentence is the only answer it gets.
+   */
+  let roots = $state<string[]>([]);
+  let rootsRead = $state(false);
+  /** The dialog timeout the headless warning names; null while unknown (a device, or no settings). */
+  let dialogTimeoutSeconds = $state<number | null>(null);
+  /** Why this console may not open a session right now, or null when it may. */
+  const capabilityReason = $derived(sessionCapabilityReason({ sessionsCreate: companion.sessionsCreate, allowHeadlessSessions: companion.allowHeadlessSessions, remote: companion.remote }));
+  const cwdMode = $derived(cwdPickerMode(roots));
+  const modelChoices = $derived(modelSuggestions(companion.sessions));
+  /** The dialog-timeout line of the headless notice, in the three states the setting can be in. */
+  const headlessTimeout = $derived(dialogTimeoutNotice(dialogTimeoutSeconds));
+
+  $effect(() => {
+    if (rootsRead || !companion.booted || !companion.isAdmin) return;
+    rootsRead = true;
+    void companion
+      .getSettings()
+      .then((response) => {
+        roots = sessionRootOptions(response?.settings?.sessionRoots);
+        const seconds = Number(response?.settings?.dialogTimeoutSeconds);
+        dialogTimeoutSeconds = Number.isFinite(seconds) ? seconds : null;
+      })
+      .catch(() => {
+        // Unreadable settings are «nothing known»: free text and the unknown-timeout sentence.
+        roots = [];
+        dialogTimeoutSeconds = null;
+      });
+  });
+
+  function openNew() {
+    if (capabilityReason !== null) return;
+    newState = null;
+    newCwd = '';
+    newName = '';
+    newModel = '';
+    newPrompt = '';
+    newDialog?.showModal();
+  }
+
+  function closeNew() {
+    newDialog?.close();
+  }
+
+  async function submitNew() {
+    if (creating) return;
+    newState = null;
+    creating = true;
+    try {
+      const answer = await companion.request<CreateSessionAnswer>(createSessionPath(), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(createSessionBody({ cwd: newCwd, name: newName, model: newModel, prompt: newPrompt }))
+      });
+      newState = createSessionAnswerState(answer);
+    } catch (error) {
+      newState = createSessionErrorState(error);
+    } finally {
+      creating = false;
+    }
+  }
+
+  /** The created session is in the list: nothing left to wait for, so open it. */
+  $effect(() => {
+    if (!createdSessionVisible(newState, companion.sessions)) return;
+    const id = newState?.sessionId;
+    if (!id) return;
+    closeNew();
+    void goto('/sessions/' + encodeURIComponent(id));
+  });
+
+  function openCreated() {
+    const id = newState?.sessionId;
+    if (!id) return;
+    closeNew();
+    void goto('/sessions/' + encodeURIComponent(id));
+  }
+
   const counts = $derived({
     all: companion.sessions.length,
     active: companion.sessions.filter((s) => s.status === 'active').length,
     idle: companion.sessions.filter((s) => s.status === 'idle').length,
-    stopped: companion.sessions.filter((s) => s.status === 'stopped').length
+    ended: companion.sessions.filter((s) => s.status === 'ended').length
   });
 
   const filters = $derived([
     { value: 'all' as Filter, label: t('sessions.filter.all') },
     { value: 'active' as Filter, label: t('sessions.filter.working') },
     { value: 'idle' as Filter, label: t('sessions.filter.waiting') },
-    { value: 'stopped' as Filter, label: t('sessions.filter.ended') }
+    { value: 'ended' as Filter, label: t('sessions.filter.ended') }
   ]);
 
   const shown = $derived.by(() => {
@@ -112,7 +228,10 @@ $effect(() => { $langStore; });
 
 <PullToRefresh onrefresh={() => Promise.all([companion.refresh(), loadFederated()])} />
 <div class="page automation-workspace">
-  <PageHero icon={clayIcon} eyebrow={t('sessions.eyebrow')} title={t('sessions.title')} subtitle={t('sessions.subtitle')} />
+  <PageHero icon={clayIcon} eyebrow={t('sessions.eyebrow')} title={t('sessions.title')} subtitle={t('sessions.subtitle')}>
+    <button class="btn-bento primary" disabled={capabilityReason !== null} onclick={openNew}><Icon name="plus" />{t('sessions.new.action')}</button>
+    {#if capabilityReason}<p class="subtle" role="status">{t(CAPABILITY_REASON_KEY[capabilityReason])}</p>{/if}
+  </PageHero>
 
   <div class="toolbar clay">
     <label class="search">
@@ -188,6 +307,95 @@ $effect(() => { $langStore; });
   {/if}
 </div>
 
+<!-- Starting a session here. Every refusal is the daemon's, verbatim: it names the directory,
+     the limit or the switched-off setting, and this dialog never guesses a different reason. -->
+<dialog bind:this={newDialog} class="dialog new-session" aria-labelledby="new-session-title">
+  <form onsubmit={(event) => { event.preventDefault(); void submitNew(); }}>
+    <h2 id="new-session-title">{t('sessions.new.title')}</h2>
+    <p class="muted">{t('sessions.new.hint')}</p>
+
+    <div class="field">
+      <label for="new-session-cwd">{t('sessions.new.cwd.label')}</label>
+      {#if cwdMode === 'select'}
+        <!-- The daemon's own allowed directories: anything else is refused, so the operator is not
+             asked to type a path the daemon will reject. -->
+        <select id="new-session-cwd" class="input" bind:value={newCwd} required>
+          <option value="">—</option>
+          {#each roots as root (root)}<option value={root}>{root}</option>{/each}
+        </select>
+      {:else}
+        <input id="new-session-cwd" class="input" type="text" placeholder={t('sessions.new.cwd.placeholder')}
+          bind:value={newCwd} autocomplete="off" spellcheck="false" required />
+      {/if}
+      <span class="hint">{t('sessions.new.cwd.hint')}</span>
+      {#if rootsRead && companion.isAdmin && roots.length === 0}
+        <!-- Only when this console read the settings: a device knows nothing about the roots. -->
+        <p class="hint warn" role="status">{t('sessions.new.cwd.noroots')}</p>
+      {/if}
+    </div>
+
+    <div class="field">
+      <label for="new-session-name">{t('sessions.new.name.label')}</label>
+      <input id="new-session-name" class="input" type="text" placeholder={t('sessions.new.name.placeholder')}
+        bind:value={newName} autocomplete="off" maxlength="120" />
+    </div>
+
+    <div class="field">
+      <label for="new-session-model">{t('sessions.new.model.label')}</label>
+      <!-- A datalist, not a select: the only model list this API has travels in a session
+           snapshot, so on a machine with no sessions there is nothing to offer and a model id
+           still has to be typeable. -->
+      <input id="new-session-model" class="input" type="text" list="new-session-models"
+        placeholder={t('sessions.new.model.placeholder')} bind:value={newModel} autocomplete="off" spellcheck="false" />
+      <datalist id="new-session-models">
+        {#each modelChoices as choice (choice.value)}<option value={choice.value}>{choice.label}</option>{/each}
+      </datalist>
+      <span class="hint">{t('sessions.new.model.hint')}</span>
+    </div>
+
+    <div class="field">
+      <label for="new-session-prompt">{t('sessions.new.prompt.label')}</label>
+      <textarea id="new-session-prompt" class="input textarea" rows="3"
+        placeholder={t('sessions.new.prompt.placeholder')} bind:value={newPrompt}></textarea>
+    </div>
+
+    <!-- What the daemon will start: the same warning the session page shows for a resume, because
+         a new session is spawned headless too. -->
+    <div class="headless-notice" role="note">
+      <strong>{t('session.reactivate.headless.title')}</strong>
+      <p>{t('sessions.new.headless.hint')}</p>
+      <ul>
+        {#each HEADLESS_LOSS_KEYS as key (key)}<li>{t(key)}</li>{/each}
+        <li>{t(headlessTimeout.key, headlessTimeout.params)}</li>
+      </ul>
+    </div>
+
+    {#if newState}
+      <p class="new-session-state {newState.phase}" role={newState.phase === 'error' ? 'alert' : 'status'}>
+        <span>{t(newState.messageKey, { limit: newState.limit })}</span>
+        <!-- The daemon's own sentence, verbatim: it names the path, the limit or the process. -->
+        {#if newState.detail}<span class="detail">{newState.detail}</span>{/if}
+        {#if newState.pid}<span class="mono">{t('sessions.new.pid', { pid: newState.pid })}</span>{/if}
+      </p>
+      {#if newState.phase === 'created'}
+        <p class="muted" role="status">{t('sessions.new.waiting')}</p>
+      {/if}
+    {/if}
+
+    <div class="dialog-actions">
+      <button type="button" class="btn" onclick={closeNew}>{t('sessions.new.cancel')}</button>
+      {#if newState?.phase === 'created' && newState.sessionId}
+        <button type="button" class="btn" onclick={openCreated}><Icon name="chevron" size={16} />{t('sessions.new.open')}</button>
+      {/if}
+      <!-- Once the daemon answered 201 the session exists: submitting again would spawn a second
+           one, so the action stays disabled while the dialog waits to open it. -->
+      <button class="btn btn-primary" disabled={creating || newState?.phase === 'created'} aria-busy={creating}>
+        <Icon name="plus" size={16} />{creating ? t('sessions.new.busy') : t('sessions.new.submit')}
+      </button>
+    </div>
+  </form>
+</dialog>
+
 <style>
   .federated-block {
     display: grid;
@@ -220,5 +428,97 @@ $effect(() => { $langStore; });
     .toolbar { grid-template-columns: minmax(0, 1fr); gap: calc(16px * var(--dens)); padding: calc(16px * var(--dens)); }
     .segmented { width: 100%; }
     .segmented button { flex: 1 0 auto; }
+  }
+
+  /* The new-session dialog. Narrow enough to stay a sheet on a phone, where the keyboard takes
+     half the screen. */
+  .dialog.new-session {
+    width: min(520px, calc(100vw - 24px));
+    max-height: calc(100dvh - 48px);
+    overflow: auto;
+    padding: calc(20px * var(--dens));
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-lg);
+    background: var(--surface);
+    color: var(--text);
+    box-shadow: var(--shadow);
+  }
+
+  .dialog.new-session::backdrop {
+    background: var(--overlay);
+    backdrop-filter: blur(2px);
+  }
+
+  .dialog.new-session form {
+    display: grid;
+    gap: calc(10px * var(--dens));
+  }
+
+  .dialog.new-session h2 {
+    margin: 0;
+  }
+
+  .dialog.new-session .dialog-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: calc(8px * var(--dens));
+    flex-wrap: wrap;
+    margin-top: calc(4px * var(--dens));
+  }
+
+  .new-session-state {
+    display: grid;
+    gap: calc(4px * var(--dens));
+    margin: 0;
+    padding: calc(10px * var(--dens)) calc(12px * var(--dens));
+    border-radius: 12px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface-2);
+    font-size: 0.86rem;
+  }
+
+  .new-session-state.error {
+    border-color: var(--danger);
+  }
+
+  .new-session-state .detail {
+    color: var(--text-2);
+    font-size: 0.82rem;
+  }
+
+  .new-session-state .mono {
+    font-family: var(--mono);
+    color: var(--text-3);
+    font-size: 0.8rem;
+  }
+
+  /* The headless notice: a list, because each line is its own absence (voice, the three relayed
+     dialogs, an extension's own dialog, the timeout). */
+  .headless-notice {
+    display: grid;
+    gap: calc(6px * var(--dens));
+    padding: calc(10px * var(--dens)) calc(12px * var(--dens));
+    border: 1px solid var(--border-strong);
+    border-radius: 12px;
+    background: var(--surface-2);
+    font-size: 0.84rem;
+  }
+
+  .headless-notice ul {
+    margin: 0;
+    padding-left: calc(18px * var(--dens));
+    color: var(--text-2);
+    display: grid;
+    gap: calc(3px * var(--dens));
+  }
+
+  .headless-notice p {
+    margin: 0;
+    color: var(--text-2);
+    font-size: 0.82rem;
+  }
+
+  .field .hint.warn {
+    color: var(--warning);
   }
 </style>

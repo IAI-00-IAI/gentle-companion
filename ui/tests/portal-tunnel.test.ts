@@ -192,7 +192,8 @@ test('the portal address shows its pairing QR when the daemon sends one, and the
   const errorBranch = page.indexOf('{:else if portalStatus && portalStatus.error}');
   assert.ok(urlBranch > 0 && qrBlock > urlBranch && qrBlock < errorBranch, 'the QR sits inside the ready branch only');
   assert.equal(i18n.match(/'settings\.portal\.qr\.hint':/g)?.length, 2, 'the hint exists in en and es');
-  assert.match(i18n, /settings\.portal\.qr\.hint': 'Escaneá con el teléfono[^']*caduca con el TTL de emparejamiento/, 'es says it is a fresh invite that expires');
+  // Was: 'Escaneá con el teléfono…' — the es catalogue uses neutral tú forms now (ORQ: «Activa», not «Activá»).
+  assert.match(i18n, /settings\.portal\.qr\.hint': 'Escanea con el teléfono[^']*caduca con el TTL de emparejamiento/, 'es says it is a fresh invite that expires');
   const types = readFileSync(new URL('../src/lib/types.ts', import.meta.url), 'utf8');
   assert.match(types, /portalQrSvg\?: string \| null;/, 'the response type carries the field, nullable');
 });

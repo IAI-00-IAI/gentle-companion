@@ -2,7 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Type } from "typebox";
 import { formatAnswers, toQuestions } from "./ask.js";
 import { CompanionBridge } from "./bridge.js";
-import { envRenamed } from "./env.ts";
+import { envRenamed, envSwitch } from "./env.ts";
 import { adminHttpUrl, ensureDaemon } from "./daemon.js";
 import { ProviderQuotaPoller, providerError } from "./provider-status.ts";
 import { DESKTOP_FEED_TOOL, desktopFeedPath, desktopFeedStamp, readDesktopFeed } from "./background-feed.ts";
@@ -118,13 +118,15 @@ export default function companionExtension(pi: ExtensionAPI) {
     quotas = new ProviderQuotaPoller(value => bridge.ingestTelemetry(value, 'subscription limits'));
     bridge.close();
     bridge = new CompanionBridge(pi, ctx.sessionManager?.getSessionId?.());
+    bridge.setReactivateHandler(async (reactivateCtx) => { await setSharing(true, reactivateCtx, true); });
     bridge.setContext(ctx);
     bridge.emit("session.start", { cwd: ctx.cwd });
     const sharing = ctx.sessionManager?.getEntries?.().filter(entry =>
       entry.type === "custom" && entry.customType === "companion:sharing"
     ).at(-1);
     const saved = sharing?.type === "custom" ? sharing.data as { enabled?: boolean; sessionId?: string } | undefined : undefined;
-    if (saved?.enabled === true && saved.sessionId === bridge.sessionId) {
+    const autoShare = envSwitch("GENTLE_COMPANION_SHARE", "PI_COMPANION_SHARE");
+    if (autoShare || (saved?.enabled === true && saved.sessionId === bridge.sessionId)) {
       void setSharing(true, ctx, false);
     } else {
       void checkDaemon(ctx);
@@ -240,8 +242,12 @@ export default function companionExtension(pi: ExtensionAPI) {
     if (desktopFeedPoller) clearInterval(desktopFeedPoller);
     desktopFeedPoller = undefined;
     sharingGeneration += 1;
-    bridge.updateStatus("stopped");
-    bridge.emit("session.shutdown", event);
+    // The explicit terminal signal: a lost WebSocket is not one, and `/reload` is not a
+    // real end either -- it tears down this extension instance and the same session starts
+    // again right away (sharing is restored from the saved companion:sharing entry). Only
+    // quit and session replacement (new/resume/fork) announce the end.
+    const reason = (event as { reason?: string } | undefined)?.reason;
+    if (reason !== "reload") bridge.emit("session.shutdown", event);
     bridge.close();
   });
 

@@ -229,8 +229,8 @@ class DevicePermissions {
     }
     if (previous.status === 'active' && next.status === 'idle') {
       void this.notify(`Pi finished · ${title}`, 'The session is idle and ready for your next message.', { tag: `idle-${next.id}`, url });
-    } else if (previous.status !== 'stopped' && next.status === 'stopped') {
-      void this.notify(`Session ended · ${title}`, 'Pi closed this session on your computer.', { tag: `stopped-${next.id}`, url });
+    } else if (previous.status !== 'ended' && next.status === 'ended') {
+      void this.notify(`Session ended · ${title}`, 'Pi closed this session on your computer.', { tag: `ended-${next.id}`, url });
     }
   }
 }

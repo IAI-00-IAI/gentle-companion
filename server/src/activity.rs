@@ -682,4 +682,18 @@ mod tests {
         let page = log.page(Some(2), Some(8), Some(3));
         assert_eq!(seqs(&page), vec![3, 4, 5], "since wins inside page(); the route must refuse first");
     }
+
+    #[test]
+    fn a_command_notice_vouches_for_an_origin_but_typed_text_does_not() {
+        let mut log = ActivityLog::default();
+        log.record(json!({"type":"event","event":"command.notice","payload":{
+            "text":"Design canvas: http://127.0.0.1:44983/tok/d/gentle-graph/","level":"info"
+        }}));
+        assert!(log.mentions("http://127.0.0.1:44983", MentionKind::Origin));
+
+        let mut typed = ActivityLog::default();
+        typed.record(json!({"type":"event","event":"user.message","payload":{"title":"You","text":"open http://127.0.0.1:5000/"}}));
+        assert!(!typed.mentions("http://127.0.0.1:5000", MentionKind::Origin));
+    }
+
 }

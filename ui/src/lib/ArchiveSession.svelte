@@ -11,7 +11,7 @@
   let busy = $state(false);
 
   async function archive() {
-    if (busy || session.status !== 'stopped') return;
+    if (busy || session.status !== 'ended') return;
     if (!confirm(t('session.detail.archive.confirm', { name: sessionTitle(session) }))) return;
     busy = true;
     try {
@@ -30,8 +30,8 @@ $effect(() => { $langStore; });
 
 <button
   class="archive btn btn-ghost btn-sm"
-  disabled={busy || session.status !== 'stopped'}
-  title={session.status === 'stopped' ? t('session.detail.archive.title.disabled') : t('session.detail.archive.title.working')}
+  disabled={busy || session.status !== 'ended'}
+  title={session.status === 'ended' ? t('session.detail.archive.title.disabled') : t('session.detail.archive.title.working')}
   aria-label={label + ': ' + sessionTitle(session)}
   onclick={archive}><Icon name="archive" size={16} />{busy ? t('session.detail.archive.busy') : label}</button>
 

@@ -52,7 +52,15 @@ export function prettyPath(path: string) {
   return path.replace(/^\/(Users|home)\/[^/]+/, '~');
 }
 
-const order: Record<SessionStatus, number> = { active: 0, idle: 1, stopped: 2 };
+/**
+ * Reading order for the list: what is working first, then what is reachable, and what is over last.
+ *
+ * Every status has an entry on purpose -- a missing one would read as `undefined`, and `undefined`
+ * would put that session after `ended` without anyone deciding it.
+ */
+const order: Record<SessionStatus, number> = {
+  active: 0, idle: 1, reconnecting: 2, disconnected_live: 3, sharing_off: 4, ended: 5
+};
 
 export function sortSessions(sessions: Session[]) {
   return [...sessions].sort(

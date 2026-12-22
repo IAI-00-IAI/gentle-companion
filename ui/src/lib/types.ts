@@ -1,4 +1,13 @@
-export type SessionStatus = 'active' | 'idle' | 'stopped';
+/**
+ * The session's own state, as the daemon reports it (mirrors `src/protocol.ts`).
+ *
+ * `active`/`idle`: Pi is connected and shared. `sharing_off`: the process is alive and sharing was
+ * turned off on purpose. `reconnecting`: the bridge socket is lost and still inside the 30 s grace.
+ * `disconnected_live`: the grace expired without a socket, but the process is alive.
+ * `ended`: an explicit `session.shutdown`, or a process that is gone. **Only `ended` means the
+ * session is over** -- the other four are a live session in a different condition.
+ */
+export type SessionStatus = 'active' | 'idle' | 'sharing_off' | 'reconnecting' | 'disconnected_live' | 'ended';
 
 export type AutomationAction =
   | { type: 'command'; command: string; args: string[]; cwd?: string; timeoutSeconds?: number }
@@ -67,6 +76,10 @@ export type Session = {
   cwd: string;
   pid: number;
   status: SessionStatus;
+  /** Epoch seconds when the bridge socket was last lost (reconnecting, disconnected_live, or an end that came from a drop). */
+  disconnectedAt?: number;
+  /** Epoch seconds of the explicit end, for the statuses that carry one. */
+  endedAt?: number;
   mainModel?: string | null;
   mainModelProvider?: string | null;
   /** Models this Pi session can switch to (≤500, see src/bridge.ts `availableModels`). */
@@ -81,6 +94,13 @@ export type Session = {
   remoteEnabled: boolean;
   commands?: { name: string; description?: string; source: 'extension' | 'prompt' | 'skill' }[];
   readOnly?: boolean;
+  /**
+   * True when the daemon spawned this session itself (a headless resume, see `maxManagedSessions`).
+   * **Absent today**: `list_sessions` returns the bridge snapshot and the snapshot carries no such
+   * field yet, so nothing here may infer it from a status, a pid or a name. Optional for that
+   * reason: the control it gates appears only once the daemon starts sending it.
+   */
+  managed?: boolean;
   automationId?: string;
   automationRunId?: string;
   connectedAt: string;
@@ -149,6 +169,13 @@ export type PairedDevice = {
   userAgent?: string;
   connected: boolean;
   connections: number;
+  /**
+   * Whether this device may create and manage sessions (`PATCH /api/devices/{id}`).
+   *
+   * Always sent by `list_devices`, and separate from `allowHeadlessSessions`: either one off is
+   * enough for the daemon to refuse a create with its own 403 outcome.
+   */
+  sessionsCreate: boolean;
 };
 
 export type Pairing = {
@@ -160,6 +187,8 @@ export type Pairing = {
   tunnelAddr?: string;
   /** Device port encoded next to the tunnel address (T3); undefined means the default. */
   tunnelPort?: number;
+  /** Whether this invitation grants the device the create/manage sessions capability. */
+  sessionsCreate: boolean;
 };
 
 export type Settings = {
@@ -215,6 +244,22 @@ export type Settings = {
    * the environment variable, which the supervisor rewrites on every upgrade.
    */
   tlsSelfSigned: boolean;
+  /**
+   * Whether a device (or this console) may resume an ended session as a headless RPC process.
+   * Off by default; the local console can always reactivate and the daemon answers 403 otherwise.
+   */
+  allowHeadlessSessions: boolean;
+  /** How long a dialog waits for an answer in a shared session. 0 disables it; at most 86400. */
+  dialogTimeoutSeconds: number;
+  /** How many headless sessions the daemon may manage at once, 1..64. */
+  maxManagedSessions: number;
+  /**
+   * Directories a NEW session may start in, stored canonicalised by the daemon.
+   *
+   * Empty denies every new session: the daemon answers `cwd_not_allowed` ("No session roots are
+   * configured. Add allowed directories in Settings.") before it looks at the requested path.
+   */
+  sessionRoots: string[];
 };
 
 export type TailcatStatus = {

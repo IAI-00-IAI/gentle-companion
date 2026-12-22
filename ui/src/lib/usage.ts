@@ -1,5 +1,5 @@
 import { getLang, t } from './i18n.svelte.ts';
-import type { ProviderUsage, Session, SessionTelemetry, UsageWindow } from './types.ts';
+import type { ProviderUsage, Session, SessionStatus, SessionTelemetry, UsageWindow } from './types.ts';
 
 const nonnegative = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0;
 const count = (value: number) => Math.round(value).toLocaleString();
@@ -58,7 +58,15 @@ export function sourceLabel(source: string | undefined): string {
   return trimmed === 'Pi session' ? t('settings.usage.source.session') : trimmed;
 }
 
-export type UsageSnapshot = Pick<Session, 'id' | 'status' | 'remoteEnabled' | 'telemetry'>;
+/**
+ * A cached usage report, not a session snapshot.
+ *
+ * The daemon's usage store keeps the old two-state vocabulary here -- any non-live session state is
+ * cached as `stopped`, which this module has always read as «over» -- so this type is deliberately
+ * NOT `SessionStatus`. Live sessions still arrive with their real status, which is why the union
+ * keeps both.
+ */
+export type UsageSnapshot = Pick<Session, 'id' | 'remoteEnabled' | 'telemetry'> & { status: SessionStatus | 'stopped' };
 export type ProviderSnapshot = ProviderUsage & { ended: boolean; sessionEnded?: boolean; sessionId?: string };
 
 /** Keep usage independent of the live session list. Account reports are never summed. */
@@ -80,7 +88,12 @@ export function retainUsageSnapshots(cached: UsageSnapshot[], incoming: UsageSna
   return [...retained.values()].filter(snapshot => !remote || snapshot.remoteEnabled).slice(-500);
 }
 
-/** Account limits are snapshots, not additive session usage. The newest report wins. */
+/**
+ * Account limits are snapshots, not additive session usage. The newest report wins.
+ *
+ * A cached entry is marked `ended` before it is read: it is a historical report, not a live
+ * reading, and that mark is what lets an equal-timestamp live report replace it.
+ */
 export function providerSnapshots(sessions: UsageSnapshot[], cached: UsageSnapshot[] = []): ProviderSnapshot[] {
   const quota = new Map<string, ProviderSnapshot>();
   const local = new Map<string, ProviderSnapshot>();
@@ -91,14 +104,16 @@ export function providerSnapshots(sessions: UsageSnapshot[], cached: UsageSnapsh
     return Number.isFinite(nextTime) &&
       (!Number.isFinite(oldTime) || nextTime > oldTime || nextTime === oldTime && old.ended && !next.ended);
   };
-  for (const session of [...cached.map(snapshot => ({ ...snapshot, status: 'stopped' as const })), ...sessions]) {
+  for (const session of [...cached.map(snapshot => ({ ...snapshot, status: 'ended' as const })), ...sessions]) {
     const snapshots = session.telemetry?.providers;
     if (!Array.isArray(snapshots)) continue;
     for (const snapshot of snapshots) {
       if (typeof snapshot?.provider !== 'string' || !snapshot.provider.trim()) continue;
       const provider = snapshot.provider.trim();
       const key = provider.toLowerCase();
-      const next = { ...snapshot, provider, ended: session.status === 'stopped' };
+      // The daemon's usage store still reports `stopped` for a session that is not live
+      // (server/src/usage.rs); `ended` is the session status for the same fact. Both mean «over».
+      const next = { ...snapshot, provider, ended: session.status === 'ended' || session.status === 'stopped' };
       if ((snapshot.weekly || snapshot.fiveHour) && newer(next, quota.get(key))) quota.set(key, next);
       const consumption = { ...next, sessionId: session.id, updatedAt: snapshot.sessionUpdatedAt ?? snapshot.updatedAt };
       if ((nonnegative(snapshot.sessionTokens) || nonnegative(snapshot.sessionCost)) && newer(consumption, local.get(key))) local.set(key, consumption);

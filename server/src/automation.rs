@@ -1545,7 +1545,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
         .await
         .unwrap();
         assert!(state.sessions.read().await[&session].snapshot["readOnly"] == true);
-        forward_browser_command(&state,&serde_json::json!({"sessionId":session,"command":{"type":"ask_answer","requestId":"ask-1","answers":{"ask-1":["Ship"]}}}).to_string(),false).await;
+        forward_browser_command(&state,&serde_json::json!({"sessionId":session,"command":{"type":"ask_answer","requestId":"ask-1","answers":{"ask-1":["Ship"]}}}).to_string(),None).await;
         let result = task.await.unwrap().unwrap();
         assert!(result.contains("Final summary"));
         assert!(!result.contains("Not settled yet"));

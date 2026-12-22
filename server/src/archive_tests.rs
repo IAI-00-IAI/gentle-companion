@@ -32,7 +32,7 @@ async fn archive_requires_credential_origin_and_remote_sharing() {
     assert_eq!(call(&remote, remove("session", Some(DEVICE_ORIGIN), Some(&token))).await.0, StatusCode::NO_CONTENT);
     let event = events.recv().await.unwrap();
     assert_eq!(event["type"], "session.removed");
-    assert!(visible_to_device(&state, &event).await);
+    assert!(visible_to_device(&state, &event, Some("device")).await);
     assert_eq!(call(&remote, remove("session", Some(DEVICE_ORIGIN), Some(&token))).await.0, StatusCode::NOT_FOUND);
 }
 

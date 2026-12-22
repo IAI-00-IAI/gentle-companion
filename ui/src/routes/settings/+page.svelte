@@ -12,6 +12,7 @@
   import type { PortalStatus, Settings, SettingsResponse, SshStatus, TailcatStatus } from '#lib/types.ts';
   import { portalLight, PORTAL_LIGHT_KEY, seedPortalStatus } from '#lib/portal-tunnel.ts';
   import { sshLight, SSH_LIGHT_KEY, seedSshStatus } from '#lib/ssh-tunnel.ts';
+  import { HEADLESS_LOSS_KEYS, dialogTimeoutNotice } from '#lib/reactivate.ts';
   import { estimatedCost, providerSnapshots, reportedTime, snapshotStatus, sourceLabel, usagePercent, weeklyConsumption } from '#lib/usage.ts';
 
   let tab = $state<'general' | 'usage'>('general');
@@ -35,7 +36,12 @@
   }
 
   let data = $state<SettingsResponse | null>(null);
-  let draft = $state<Settings>({ publicUrl: '', pairingTtlMinutes: 5, maxUploadMb: 25, allowedUploadTypes: [], bridgeEnabled: true, tailcatEnabled: false, tailcatAddress: '', tailcatPort: 0, deviceBind: '', pairingHttps: false, tlsSelfSigned: false, portalEnabled: false, relayUrl: '', portalName: '', portalUrl: '', allowedOrigins: [], sshEnabled: false, sshHost: '', sshUser: '', sshPort: 0, sshKeyPath: '', sshRemoteBind: '' });
+  let draft = $state<Settings>({ publicUrl: '', pairingTtlMinutes: 5, maxUploadMb: 25, allowedUploadTypes: [], bridgeEnabled: true, tailcatEnabled: false, tailcatAddress: '', tailcatPort: 0, deviceBind: '', pairingHttps: false, tlsSelfSigned: false, portalEnabled: false, relayUrl: '', portalName: '', portalUrl: '', allowedOrigins: [], sshEnabled: false, sshHost: '', sshUser: '', sshPort: 0, sshKeyPath: '', sshRemoteBind: '', allowHeadlessSessions: false, dialogTimeoutSeconds: 600, maxManagedSessions: 4, sessionRoots: [] });
+  /**
+   * The path being typed into the session-roots editor. Only a staging value: a root reaches the
+   * daemon by being added to the draft and then saved, which is what validates it.
+   */
+  let rootDraft = $state('');
   /** Comma or newline separated MIME patterns, edited as text. */
   let typesText = $state('');
   /** Comma or newline separated origins, edited as text like the upload types. */
@@ -105,6 +111,16 @@
         Number(draft.sshPort) !== Number(data!.settings.sshPort) ||
         draft.sshKeyPath.trim() !== data!.settings.sshKeyPath ||
         draft.sshRemoteBind.trim() !== data!.settings.sshRemoteBind ||
+        // Sessions the daemon may revive. Every field save() sends is compared here, for the same
+        // reason as the two blocks above: a field outside this check is one whose edit never shows
+        // the save bar and is dropped in silence.
+        draft.allowHeadlessSessions !== data!.settings.allowHeadlessSessions ||
+        Number(draft.dialogTimeoutSeconds) !== Number(data!.settings.dialogTimeoutSeconds) ||
+        Number(draft.maxManagedSessions) !== Number(data!.settings.maxManagedSessions) ||
+        // The session roots, compared as the list they are: order matters (the daemon keeps it)
+        // and a NUL separator cannot appear in a canonical path, so two different lists can
+        // never compare equal here.
+        (draft.sessionRoots ?? []).join('\u0000') !== (data!.settings.sessionRoots ?? []).join('\u0000') ||
         parseTypes(typesText).join(',') !== (data!.settings.allowedUploadTypes ?? []).join(','))
   );
 
@@ -238,15 +254,43 @@
       sshUser: response.settings?.sshUser ?? '',
       sshPort: Number(response.settings?.sshPort ?? 0),
       sshKeyPath: response.settings?.sshKeyPath ?? '',
-      sshRemoteBind: response.settings?.sshRemoteBind ?? ''
+      sshRemoteBind: response.settings?.sshRemoteBind ?? '',
+      allowHeadlessSessions: response.settings?.allowHeadlessSessions ?? false,
+      dialogTimeoutSeconds: Number(response.settings?.dialogTimeoutSeconds ?? 600),
+      maxManagedSessions: Number(response.settings?.maxManagedSessions ?? 4),
+      // The daemon answers with what it stored, canonicalised: the editor shows the daemon's
+      // paths, never the text that was typed here.
+      sessionRoots: Array.isArray(response.settings?.sessionRoots)
+        ? response.settings.sessionRoots.filter((root): root is string => typeof root === 'string')
+        : []
     };
     tailcatStatus = response.tailcatStatus ?? null;
     portalStatus = response.portalStatus ?? seedPortalStatus(settings);
     sshStatus = response.sshStatus ?? seedSshStatus(settings);
     data = { ...response, settings };
     draft = { ...settings };
+    rootDraft = '';
     typesText = settings.allowedUploadTypes.join(', ');
     originsText = settings.allowedOrigins.join(', ');
+  }
+
+  /**
+   * Add the typed directory to the draft.
+   *
+   * Nothing is validated here: the daemon canonicalises the list and refuses a relative, missing,
+   * non-directory or system root path with its own sentence, and that sentence is what the save
+   * bar shows. Duplicates are skipped because the daemon would drop them silently on save and the
+   * editor would then look like it lost an entry.
+   */
+  function addRoot() {
+    const path = rootDraft.trim();
+    if (!path) return;
+    if (!draft.sessionRoots.includes(path)) draft.sessionRoots = [...draft.sessionRoots, path];
+    rootDraft = '';
+  }
+
+  function removeRoot(path: string) {
+    draft.sessionRoots = draft.sessionRoots.filter((root) => root !== path);
   }
 
   onMount(() => {
@@ -297,7 +341,17 @@
           sshUser: draft.sshUser.trim(),
           sshPort: Number(draft.sshPort),
           sshKeyPath: draft.sshKeyPath.trim(),
-          sshRemoteBind: draft.sshRemoteBind.trim()
+          sshRemoteBind: draft.sshRemoteBind.trim(),
+          allowHeadlessSessions: draft.allowHeadlessSessions,
+          // Sent as a number because the daemon refuses a string for a `u64` with its own field
+          // name ("dialogTimeoutSeconds must be a non-negative whole number."), and that sentence
+          // is what the save bar shows.
+          dialogTimeoutSeconds: Number(draft.dialogTimeoutSeconds),
+          maxManagedSessions: Number(draft.maxManagedSessions),
+          // Sent as typed: the daemon canonicalises each entry and answers a 400 with its own
+          // sentence for a relative, missing, file or system-root path, and that sentence is
+          // what the save bar shows verbatim.
+          sessionRoots: [...draft.sessionRoots]
         })
       );
       toasts.show(t('settings.toast.saved'), 'success');
@@ -764,6 +818,99 @@
           {:else}
             <span class="hint" id="ssh-hint">{t('settings.ssh.disabled.hint')}</span>
           {/if}
+        </div>
+      </section>
+
+      <!-- Sessions the daemon may revive without anyone at the keyboard. The three fields are the
+           daemon's own contract (server/src/config.rs `validate()`): allowHeadlessSessions off,
+           dialogTimeoutSeconds 600, maxManagedSessions 4, with 86400 and 1..64 as the limits it
+           refuses outside. A refusal names the field and reaches the save bar verbatim. -->
+      <section class="card tile section" aria-labelledby="sessions">
+        <div class="section-copy">
+          <h2 id="sessions">{t('settings.sessions.title')}</h2>
+          <p class="muted">{t('settings.sessions.hint')}</p>
+          {#if draft.allowHeadlessSessions}
+            {@const timeout = dialogTimeoutNotice(draft.dialogTimeoutSeconds)}
+            <!-- The same warning the session page shows. Turning the switch on is what makes a
+                 resume headless possible at all, so it belongs where the switch lives. -->
+            <p class="headless-notice">{t('session.reactivate.headless.title')}</p>
+            <ul class="headless-losses">
+              {#each HEADLESS_LOSS_KEYS as key (key)}<li>{t(key)}</li>{/each}
+              <li>{t(timeout.key, timeout.params)}</li>
+            </ul>
+          {/if}
+        </div>
+        <div class="fields">
+          <!-- Which directories a NEW session may start in. Saved through the same PUT as the rest
+               of the page, so the daemon's own refusal (relative path, missing, a file, a system
+               root) arrives in the save bar verbatim. Without any root the daemon creates
+               nothing, and the sentence below says so where the list would be empty. -->
+          <div class="field roots-field">
+            <span class="roots-label" id="session-roots-label">{t('settings.sessions.roots.label')}</span>
+            {#if draft.sessionRoots.length === 0}
+              <p class="hint warn" role="status">{t('settings.sessions.roots.empty')}</p>
+            {:else}
+              <ul class="roots" aria-labelledby="session-roots-label">
+                {#each draft.sessionRoots as root (root)}
+                  <li>
+                    <code title={root}>{root}</code>
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-sm roots-remove"
+                      aria-label={t('settings.sessions.roots.remove', { path: root })}
+                      title={t('settings.sessions.roots.remove', { path: root })}
+                      onclick={() => removeRoot(root)}>
+                      <Icon name="trash" size={14} />
+                    </button>
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+            <label for="session-root-add">{t('settings.sessions.roots.add.label')}</label>
+            <div class="unit">
+              <input
+                id="session-root-add"
+                class="input"
+                type="text"
+                placeholder={t('settings.sessions.roots.add.placeholder')}
+                bind:value={rootDraft}
+                autocomplete="off"
+                spellcheck="false"
+                aria-describedby="session-roots-hint"
+                onkeydown={(event) => {
+                  // Enter stages the path instead of submitting the whole form: an unsaved page
+                  // has no business saving because someone finished typing a directory.
+                  if (event.key !== 'Enter') return;
+                  event.preventDefault();
+                  addRoot();
+                }} />
+              <button type="button" class="btn roots-add" onclick={addRoot}>
+                <Icon name="plus" size={14} />{t('settings.sessions.roots.add.action')}
+              </button>
+            </div>
+            <span class="hint" id="session-roots-hint">{t('settings.sessions.roots.hint')}</span>
+          </div>
+          <div class="field">
+            <label class="check-field" for="allow-headless">
+              <input id="allow-headless" type="checkbox" bind:checked={draft.allowHeadlessSessions} aria-describedby="allow-headless-hint" />
+              <span>{t('settings.sessions.headless.label')}</span>
+            </label>
+            <span class="hint" id="allow-headless-hint">{t('settings.sessions.headless.hint')}</span>
+          </div>
+          <div class="field short">
+            <label for="dialog-timeout">{t('settings.sessions.timeout.label')}</label>
+            <div class="unit">
+              <!-- 0 is a value, not an absence: it disables the timeout. -->
+              <input id="dialog-timeout" class="input" type="number" min="0" max="86400" inputmode="numeric" bind:value={draft.dialogTimeoutSeconds} aria-describedby="dialog-timeout-hint" />
+              <span>{t('settings.sessions.timeout.unit')}</span>
+            </div>
+            <span class="hint" id="dialog-timeout-hint">{t('settings.sessions.timeout.hint')}</span>
+          </div>
+          <div class="field short">
+            <label for="max-managed">{t('settings.sessions.max.label')}</label>
+            <input id="max-managed" class="input" type="number" min="1" max="64" inputmode="numeric" bind:value={draft.maxManagedSessions} aria-describedby="max-managed-hint" />
+            <span class="hint" id="max-managed-hint">{t('settings.sessions.max.hint')}</span>
+          </div>
         </div>
       </section>
 
@@ -1354,4 +1501,74 @@
   .tailcat-status.off .dot { background: #94a3b8; }
   .tailcat-status-hint { margin-top: calc(2px * var(--dens)); font-size: 0.85rem; }
   .field-error .hint { color: var(--danger); }
+
+  /* The session-roots editor: one row per allowed directory, each with its own remove button. A
+     canonical path is not editable in place -- the daemon would re-canonicalise whatever was
+     typed -- so a wrong root is removed and added again. */
+  .roots-field .roots-label {
+    font-size: 0.85rem;
+    font-weight: 600;
+  }
+
+  .roots {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    gap: calc(6px * var(--dens));
+  }
+
+  .roots li {
+    display: flex;
+    align-items: center;
+    gap: calc(8px * var(--dens));
+    min-width: 0;
+    padding: calc(4px * var(--dens)) calc(4px * var(--dens)) calc(4px * var(--dens)) calc(12px * var(--dens));
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg-sunken);
+  }
+
+  .roots li code {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text-2);
+  }
+
+  .roots-remove {
+    flex: none;
+  }
+
+  .roots-add {
+    flex: none;
+  }
+
+  .field .hint.warn {
+    color: var(--warning);
+  }
+
+  /* The headless warning inside the Sessions section: a nested list, because each line is its own
+     absence (voice, the three relayed dialogs, an extension's own dialog, the timeout). */
+  .headless-notice {
+    margin: 0;
+    padding: calc(10px * var(--dens)) calc(12px * var(--dens));
+    border: 1px solid var(--border-strong);
+    border-radius: 12px;
+    color: var(--text);
+    background: var(--surface-2);
+    font-size: 0.84rem;
+    font-weight: 600;
+  }
+
+  .headless-losses {
+    margin: 0;
+    padding-left: calc(20px * var(--dens));
+    color: var(--text-2);
+    font-size: 0.82rem;
+    display: grid;
+    gap: calc(4px * var(--dens));
+  }
 </style>

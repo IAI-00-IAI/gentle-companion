@@ -38,6 +38,25 @@
     };
   }
 
+  // History URLs: a sandboxed bridged document has an opaque origin, and a history call with
+  // a different URL throws "cannot be created in a document with origin 'null'". Pages that
+  // reflect their route with pushState/replaceState (a design canvas opening a design) would
+  // abort on that exception and render nothing. Rewrite the URL into the bridge; if the opaque
+  // origin still refuses a different URL, set the state and keep the current URL instead.
+  ['pushState', 'replaceState'].forEach(function (name) {
+    var native = window.history && window.history[name];
+    if (typeof native !== 'function') return;
+    window.history[name] = function (state, title, url) {
+      if (url === undefined || url === null) return native.call(window.history, state, title);
+      var target = rewrite(String(url));
+      try {
+        return native.call(window.history, state, title, target);
+      } catch (error) {
+        return native.call(window.history, state, title);
+      }
+    };
+  });
+
   var nativeOpen = window.XMLHttpRequest && XMLHttpRequest.prototype.open;
   if (nativeOpen) {
     XMLHttpRequest.prototype.open = function (method, url) {

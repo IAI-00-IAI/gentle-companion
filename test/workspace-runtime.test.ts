@@ -39,7 +39,11 @@ test('actual connection store preserves pairing/drafts safety and handles recove
   let fail = true;
   let acceptUpload = false;
   let uploadPosts = 0;
+  /** Every HTTP read the store makes, so `resync` can be seen re-reading the snapshots. */
+  let reads = 0;
   const acceptedFile = { id: 'upload-one', name: 'note.txt', path: '/tmp/session/upload-one', size: 4, mime: 'text/plain', createdAt: '2026-10-07T12:00:00Z' };
+  // `stopped` stays here on purpose: it is the daemon's usage-store vocabulary for a cached report
+  // from a session that is not live, which Phase 0 left alone (see `UsageSnapshot` in usage.ts).
   const savedUsage = { id: 'archived', status: 'stopped', remoteEnabled: true, telemetry: { providers: [{ provider: 'openai-codex', updatedAt: '2026-10-07T12:00:00Z', weekly: { usedPercent: 16 } }] } };
   const sockets: FakeSocket[] = [];
   class FakeSocket {
@@ -59,6 +63,7 @@ test('actual connection store preserves pairing/drafts safety and handles recove
     localStorage: { getItem: (key: string) => storage.get(key) ?? null, setItem: (key: string, value: string) => storage.set(key, value), removeItem: (key: string) => storage.delete(key) },
     WebSocket: FakeSocket,
     fetch: async (path: string, init?: RequestInit) => {
+      reads++;
       if (path === '/api/pairing/claim') return new Response('Invalid invitation code', { status: 401 });
       if (acceptUpload && init?.method === 'POST' && path.endsWith('/files')) { uploadPosts++; return Response.json(acceptedFile); }
       if (fail) return new Response('<html>tunnel down</html>', { status: 530 });
@@ -138,6 +143,22 @@ test('actual connection store preserves pairing/drafts safety and handles recove
     assert.deepEqual(store.receipts, {}, 'a consumed receipt does not stay for the life of the tab');
     replacement.onmessage?.({ data: JSON.stringify({ type: 'session.update', sessionId: 'archived', patch: { remoteEnabled: false } }) });
     assert.equal(store.usageSnapshots.length, 0, 'revocation removes cached reports even if the session is no longer live');
+    // A device that loses access to a session is told `session.removed` (`put_session_devices` in
+    // server/src/main.rs): the console drops it, and everything cached for it, instead of drawing a
+    // session the daemon will no longer answer for.
+    assert.equal(store.sessions.some((session: { id: string }) => session.id === 'workspace'), true, 'the session is known before the frame');
+    assert.equal(store.diffs.workspace?.text, 'current response', 'and so is its cached diff');
+    replacement.onmessage?.({ data: JSON.stringify({ type: 'session.removed', sessionId: 'workspace', remoteEnabled: true }) });
+    assert.equal(store.sessions.some((session: { id: string }) => session.id === 'workspace'), false, 'the session is gone the moment the daemon says so');
+    assert.equal(store.diffs.workspace, undefined, 'its cached diff goes with it');
+    assert.equal(store.connection, 'online', 'a denied session is not a broken connection');
+    // `resync` means this socket fell behind: the console re-reads the snapshots instead of guessing
+    // what it missed, which is also how a newly granted session or device appears.
+    const readsBefore = reads;
+    replacement.onmessage?.({ data: JSON.stringify({ type: 'resync' }) });
+    await tick();
+    assert.ok(reads > readsBefore, 'a resync re-reads the snapshots over HTTP');
+    assert.equal(store.connection, 'online', 'and leaves the connection alone');
 
     await assert.rejects(store.claim({ code: 'bad-code' }, 'Phone'), /Invalid invitation/);
     assert.equal(storage.get('piCompanionDeviceToken'), 'device-token', 'bad invite is not credential revocation');

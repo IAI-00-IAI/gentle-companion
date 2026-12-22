@@ -120,6 +120,17 @@ pub(crate) fn serve_args_with_allow(
     ]
 }
 
+/// A child that outlives its manager outlives the daemon or the test that started it: an
+/// orphaned `tailcat serve` keeps holding the tunnel and its port. Dropping the manager (a
+/// test ending, a state going away, the startup task being aborted mid-read) kills the child.
+impl Drop for TailcatManager {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.start_kill();
+        }
+    }
+}
+
 impl TailcatManager {
     pub fn new() -> Self {
         Self {
@@ -219,6 +230,7 @@ impl TailcatManager {
             .ok();
         let mut output = Command::new(&tailcat_bin)
             .args(args)
+            .kill_on_drop(true)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(match serve_log {

@@ -72,7 +72,17 @@ export type SessionSnapshot = {
   cwd: string;
   pid: number;
   shortTitle: string;
-  status: "active" | "idle" | "stopped";
+  /**
+   * Live states: `active` / `idle`. Non-live states, owned by the daemon:
+   * `sharing_off` (process alive, sharing turned off), `reconnecting` (bridge socket lost,
+   * inside the grace period), `disconnected_live` (grace expired, process still alive),
+   * `ended` (explicit session shutdown or the process is gone).
+   */
+  status: "active" | "idle" | "sharing_off" | "reconnecting" | "disconnected_live" | "ended";
+  /** Epoch seconds when the bridge socket was last lost (reconnecting/disconnected_live/ended). */
+  disconnectedAt?: number;
+  /** Epoch seconds when the session ended (ended). */
+  endedAt?: number;
   mainModel?: string | null;
   /** The model's provider, separate from its id: two providers can serve the same id. */
   mainModelProvider?: string | null;
@@ -138,10 +148,11 @@ export type BrowserCommand =
   | { type: "thinking_level"; level: string }
   | { type: "permission_mode"; mode: string }
   | { type: "ask_answer"; requestId: string; answers: AskAnswers }
-  | { type: "ask_cancel"; requestId: string };
+  | { type: "ask_cancel"; requestId: string }
+  | { type: "session.reactivate" };
 
 export type BridgeMessage =
-  | { type: "register"; session: SessionSnapshot }
+  | { type: "register"; session: SessionSnapshot; features?: string[] }
   | { type: "session.update"; session: Partial<SessionSnapshot> }
   | { type: "event"; event: string; payload: unknown }
   | ({ type: "git.diff"; staged: boolean; diff: string; error?: string; requestId?: string } & Partial<Omit<GitChanges, 'diff'>>)
@@ -154,4 +165,5 @@ export type ServerMessage =
   | { type: "command"; command: BrowserCommand; requestId?: string }
   | { type: "temp.files"; files: TempFile[] }
   | { type: "file.delete.result"; requestId: string; ok: boolean; error?: string }
+  | { type: "settings"; dialogTimeoutSeconds: number }
   | { type: "ping" };

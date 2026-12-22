@@ -55,11 +55,33 @@ graph TD
 El mention check es la capa anti-prompt-injection, y su sutileza está en que **el texto
 escrito por el usuario no avala nada**. Si lo avalara, un atacante que pueda poner texto
 delante del usuario podría lograr que una ruta se mencione y que luego el teléfono la
-traiga. Solo la actividad propia del agente avala una ruta.
+traiga. Solo la actividad propia del agente avala una ruta. Un **aviso de comando** (`command.notice`, la salida que un comando de extensión
+comunica con `ctx.ui.notify` al lanzarse desde Companion) cuenta como actividad del agente: lo
+produce una extensión instalada en el host, no lo escribe el usuario. También aparece en el feed
+como entrada *Command*, así que una URL de loopback que imprima un comando (la dirección del
+canvas de diseño) queda pinchable para la vista previa del puente.
 
 El open seguro contra TOCTOU usa `O_NOFOLLOW | O_NONBLOCK`, y después de abrir re-verifica
 device e inode. Chequear una ruta y luego abrirla por nombre es una carrera; abrir y
 verificar el handle no lo es.
+
+### Comandos lanzados desde Companion
+
+Pi no tiene una API `runCommand` separada para extensiones. El camino que usa el TUI es
+`AgentSession.prompt()`: con `expandPromptTemplates`, un texto que empieza por `/` se busca
+primero como comando de extensión y su handler se ejecuta de inmediato (también durante
+streaming); las skills y plantillas de prompt se expanden, y el resto se encola como texto. Por
+tanto el puente manda `prompt`/`steer` con `pi.sendUserMessage(text, { expandPromptTemplates: true })`
+— el mismo camino. Mientras un comando remoto de extensión es dueño de la sesión, el puente
+envuelve `ctx.ui.notify` (la misma costura de ui compartida que usa `relayDialogs`) y reenvía
+cada aviso como evento `command.notice`; la notificación de la terminal sigue ocurriendo. El
+`sendUserMessage` de Pi devuelve antes de que un handler asíncrono notifique (el canvas de
+diseño se abre y notifica ~20 ms después), así que la atribución es una ventana — termina por
+timeout (60 s), con el siguiente prompt remoto, o al dejar de compartir —, no al volver de la
+llamada. Los comandos que
+responden con `pi.sendMessage`/`sendUserMessage` ya entran en el transcript. Los que fallan
+dentro de Pi (`_tryExecuteExtensionCommand` lo captura y lo reporta por el canal de errores de
+extensiones) no se reenvían: Pi no expone ese error a otra extensión.
 
 ### Cuotas
 
@@ -92,7 +114,7 @@ capacidad viva para siempre.
 Las respuestas proxyadas llevan (`add_isolation_headers`, `:1330`):
 
 ```
-Content-Security-Policy: sandbox allow-scripts allow-forms allow-modals; frame-ancestors 'self'
+Content-Security-Policy: sandbox allow-scripts allow-forms allow-modals
 Referrer-Policy: no-referrer
 Cache-Control: no-store
 Permissions-Policy: <lockout>
@@ -103,6 +125,11 @@ storage de la app de Companion, ni su IndexedDB, ni el token del dispositivo. Si
 dev server proxiado correría same-origin con la UI de Companion y podría llevarse la
 credencial.
 
+No lleva a propósito **`frame-ancestors 'self'`**: un origen opaco nunca coincide con `'self'`,
+así que la directiva bloqueaba cualquier marco anidado dentro de una página proxiada (el
+canvas de diseño de Gentle Shell no podía mostrar sus artboards en la vista previa). El
+aislamiento es el `sandbox`; la credencial es el token inadivinable y de vida corta.
+
 CORS está deliberadamente abierto (`Access-Control-Allow-Origin: *`) porque el token
 inadivinable *es* la capacidad — y esas rutas están fuera del chequeo de origen de la
 consola por la misma razón.
@@ -112,8 +139,10 @@ consola por la misma razón.
 Los headers de la petición se filtran (hop-by-hop más cookie, origin, range — `:1390`); las
 respuestas pasan por una allow-list de 11 headers (`:1402`). Las URLs dentro del HTML, CSS
 y JS se reescriben para que los enlaces relativos se queden dentro del proxy, y se inyecta
-un pequeño shim de fetch (`bridge_shim.js`). Los redirects se mantienen dentro del bridge
-(`:1597`).
+un pequeño shim de fetch (`bridge_shim.js`). El shim también envuelve
+`history.pushState`/`replaceState`: reescribe la URL al bridge y, como el origen opaco de un
+documento sandbox rechaza cualquier URL distinta, mantiene la URL actual y sólo fija el
+estado en vez de lanzar. Los redirects se mantienen dentro del bridge (`:1597`).
 
 ## Épocas de revocación
 

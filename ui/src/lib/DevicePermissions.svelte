@@ -35,7 +35,7 @@
   }
 
   async function testNotification() {
-    // Two notifications on purpose (Ricardo): one normal, like the idle/stopped alerts, and one
+    // Two notifications on purpose (Ricardo): one normal, like the idle/ended alerts, and one
     // with requireInteraction: true, like the ask alerts. A desktop that drops transient
     // notifications hides the first and keeps the second, so the test shows what this browser
     // actually does with both shapes instead of assuming one.

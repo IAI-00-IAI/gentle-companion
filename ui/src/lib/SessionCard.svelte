@@ -24,7 +24,7 @@
 $effect(() => { $langStore; });
 </script>
 
-<article class="session-row clay" class:stopped={session.status === 'stopped'} class:highlighted>
+<article class="session-row clay" class:ended={session.status === 'ended'} class:highlighted>
   <div class="row-main">
     <header class="row-head">
       <div class="title-copy">
@@ -46,11 +46,13 @@ $effect(() => { $langStore; });
       <div><dt>{t('session.started')}</dt><dd>{relativeTime(session.connectedAt)}</dd></div>
       <div><dt>{t('session.sharing')}</dt><dd>{session.remoteEnabled ? t('session.sharing.shared') : t('session.sharing.local')}</dd></div>
     </dl>
-    <!-- THREE reasons for the foot, not two. `waiting` counts local questions and `stopped` offers
+    <!-- THREE reasons for the foot, not two. `waiting` counts local questions and `ended` offers
          the archive action; a federated ask needs neither, so with two conditions the badge below
          was inside a block that never rendered -- correct, and absent from the DOM. Measured by ORQ:
-         idle session, no local questions, the field in the snapshot, and nothing on screen. -->
-    {#if waiting || session.status === 'stopped' || federatedWaiting.length > 0}
+         idle session, no local questions, the field in the snapshot, and nothing on screen.
+         Only `ended` is one of the reasons: a sharing_off or disconnected_live session is alive and
+         keeps its row out of the ended styling. -->
+    {#if waiting || session.status === 'ended' || federatedWaiting.length > 0}
       <div class="row-foot">
         {#if waiting}<p class="questions"><Icon name="question" size={15} /><span class="badge count">{waiting}</span><strong>{waiting === 1 ? t('session.questions.1') : t('session.questions.plural')}</strong></p>{/if}
         {#if federatedWaiting.length > 0}
@@ -64,7 +66,7 @@ $effect(() => { $langStore; });
             {#if federatedPeer !== ''}<code class="mono peer-tail" title={federatedPeer}>{federatedPeer.slice(0, 8)}</code>{/if}
           </p>
         {/if}
-        {#if session.status === 'stopped'}<div class="row-actions"><ArchiveSession {session} /></div>{/if}
+        {#if session.status === 'ended'}<div class="row-actions"><ArchiveSession {session} /></div>{/if}
       </div>
     {/if}
   </div>
@@ -76,7 +78,7 @@ $effect(() => { $langStore; });
   .session-row:active { box-shadow: var(--clay-pressed); }
   .session-row:has(.title-link:focus-visible) { outline: 2px solid var(--accent); outline-offset: 3px; }
   .session-row.highlighted { border-color: var(--accent-line); background: linear-gradient(115deg, var(--accent-soft), transparent 58%), var(--surface); }
-  .stopped .row-main { opacity: 0.78; }
+  .ended .row-main { opacity: 0.78; }
   .row-main { display: grid; gap: calc(12px * var(--dens)); min-width: 0; }
   /* Title takes the free space; the status badge always sits top-right. */
   .row-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: calc(12px * var(--dens)); min-width: 0; }

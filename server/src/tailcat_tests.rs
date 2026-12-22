@@ -388,6 +388,7 @@ async fn settings_roundtrip_preserves_tailcat_fields() {
     let persisted = Persisted {
         settings: settings.clone(),
         devices: Vec::new(),
+        session_device_grants: Default::default(),
     };
     let _ = config::save(&tmp, &persisted).await;
 
@@ -561,4 +562,49 @@ fn federation_has_its_own_loopback_surface_not_the_device_one() {
         !federation.ends_with(":43722"),
         "43722 is the device port; the federation surface needs its own"
     );
+}
+
+/// Dropping the manager (what happens when a test returns without calling `stop`) must kill
+/// the `tailcat serve` it started; otherwise every test run leaves orphaned children behind.
+#[tokio::test]
+async fn dropping_the_manager_kills_the_child_it_started() {
+    let (_serial, _path) = isolated_fake_binary();
+    let tmp = scratch("tailcat-drop-test");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let data_dir = scratch("tailcat-drop-data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let pid_file = tmp.join("child.pid");
+    let fake = tmp.join("tailcat");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in\n  genkey) exit 0 ;;\nesac\necho '{{\"listenAddr\":\"tc-drop\"}}'\nprintf '%s' $$ > {}\nexec /bin/sleep 30\n",
+            pid_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let _link = CwdTailcatLink::to(&fake);
+
+    let mut manager = TailcatManager::new();
+    assert_eq!(manager.start(43722, &data_dir).await.unwrap(), "tc-drop");
+    // The fake prints the address and then execs sleep, so its pid is written by the time
+    // start returns; still poll briefly so the test never races the filesystem.
+    let mut pid = 0i32;
+    for _ in 0..100 {
+        if let Ok(text) = std::fs::read_to_string(&pid_file) {
+            if let Ok(parsed) = text.trim().parse() { pid = parsed; break; }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(pid > 0, "the fake recorded no pid");
+    drop(manager);
+    let mut gone = false;
+    for _ in 0..100 {
+        if !std::path::Path::new(&format!("/proc/{pid}")).exists() { gone = true; break; }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(gone, "dropping the TailcatManager must kill the child it started (pid {pid})");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&data_dir);
 }

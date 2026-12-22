@@ -54,11 +54,32 @@ graph TD
 The mention check is the anti-prompt-injection layer, and its subtlety is that **user-typed
 text does not vouch**. If it did, an attacker who can put text in front of the user could
 get a path mentioned and then have the phone fetch it. Only the agent's own activity
-vouches for a path.
+vouches for a path. A **command notice** (`command.notice`, the output an extension command
+reports through `ctx.ui.notify` when launched from Companion) counts as agent activity: it is
+produced by installed extensions on the host, not typed by the user. It also appears in the
+feed as a *Command* entry, so a loopback URL a command prints (the design canvas address) is
+clickable for the bridge preview.
 
 The TOCTOU open uses `O_NOFOLLOW | O_NONBLOCK`, then re-verifies device and inode after
 opening. Checking a path and then opening it by name is a race; opening and then verifying
 the handle is not.
+
+### Commands launched from Companion
+
+Pi has no separate `runCommand` API for extensions. The path the TUI uses is
+`AgentSession.prompt()`: with `expandPromptTemplates`, a text starting with `/` is first looked
+up as an extension command and its handler runs immediately (also while streaming); skills and
+prompt templates are expanded, and anything else is queued as text. The bridge therefore sends
+`prompt`/`steer` through `pi.sendUserMessage(text, { expandPromptTemplates: true })` — the same
+path. While a remote extension command owns the session, the bridge wraps `ctx.ui.notify` (the
+same shared-ui seam `relayDialogs` uses) and forwards each notice as a `command.notice` event;
+the terminal notification still happens. Pi's `sendUserMessage` returns before an async handler
+notifies (the design canvas opens, then notifies some 20 ms later), so the attribution is a
+window — it ends on a timeout (60 s), on the next remote prompt, or when sharing ends — not at
+the call's return. Commands that answer through `pi.sendMessage`/
+`sendUserMessage` already land in the transcript. Commands that fail inside Pi (`_tryExecuteExtensionCommand`
+catches and reports through the extension error channel) are not relayed: Pi does not expose
+that error to another extension.
 
 ### Quotas
 
@@ -89,7 +110,7 @@ minute. If mere use renewed it, a page kept open would hold the capability forev
 Proxied responses carry (`add_isolation_headers`, `:1330`):
 
 ```
-Content-Security-Policy: sandbox allow-scripts allow-forms allow-modals; frame-ancestors 'self'
+Content-Security-Policy: sandbox allow-scripts allow-forms allow-modals
 Referrer-Policy: no-referrer
 Cache-Control: no-store
 Permissions-Policy: <lockout>
@@ -98,6 +119,11 @@ Permissions-Policy: <lockout>
 The `sandbox` directive gives the proxied page an **opaque origin**. It cannot read the
 Companion app's storage, its IndexedDB, or the device token. Without it, a proxied dev
 server would run same-origin with the Companion UI and could take the credential.
+
+There is deliberately **no `frame-ancestors 'self'`**: an opaque origin never matches `'self'`,
+so the directive blocked every nested frame inside a bridged page (the Gentle Shell design
+canvas could not show its artboards inside the preview). The sandbox is the isolation; the
+unguessable, short-lived token is the credential.
 
 CORS is deliberately open (`Access-Control-Allow-Origin: *`) because the unguessable token
 *is* the capability — and those routes sit outside the console origin check for the same
@@ -108,7 +134,10 @@ reason.
 Request headers are filtered (hop-by-hop plus cookie, origin, range — `:1390`); responses
 pass an allow-list of 11 headers (`:1402`). URLs in HTML, CSS and JS are rewritten so
 relative links stay inside the proxy, and a small fetch shim (`bridge_shim.js`) is
-injected. Redirects are kept inside the bridge (`:1597`).
+injected. The shim also wraps `history.pushState`/`replaceState`: it rewrites the URL into
+the bridge and, since a sandboxed document's opaque origin refuses any different URL, keeps
+the current URL and only sets the state instead of throwing. Redirects are kept inside the
+bridge (`:1597`).
 
 ## Revocation epochs
 

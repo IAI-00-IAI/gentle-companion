@@ -162,7 +162,7 @@ test('daemon-owned RPC automation can ask without activating a companion bridge'
   }
 });
 
-async function sharedLifecycleSession(options: { models?: Array<{ id: string; provider: string; name: string }>; permissionMode?: any } = {}) {
+async function sharedLifecycleSession(options: { models?: Array<{ id: string; provider: string; name: string }>; permissionMode?: any; commands?: Array<{ name: string; description?: string; source: string }>; onUserMessage?: (text: string, ctx: any, sendOptions: any) => void; shareEnv?: boolean } = {}) {
   const socketCount = state.sockets.length;
   const probeCount = state.probes;
   (globalThis as any).__companionLifecycleTest = state;
@@ -176,17 +176,19 @@ async function sharedLifecycleSession(options: { models?: Array<{ id: string; pr
   if (options.permissionMode) bus['gentle:yolo:host-ui'] = (request: any) => request.respond(options.permissionMode);
   let idle = true;
   let aborts = 0;
+  let pendingNotify: NodeJS.Timeout | undefined;
+  const notices: string[] = [];
   const ctx: any = {
     cwd: '/project/demo', hasUI: true, isIdle: () => idle,
     modelRegistry: { getAvailable: () => options.models ?? [] },
     // The session's own abort: the bridge calls `ctx.abort()` for the `abort` command, and a fake
     // ctx without it made that frame indistinguishable from one nobody handled.
     abort: () => { aborts += 1; },
-    ui: { notify() {}, select: async () => undefined, confirm: async () => false,
+    ui: { notify(message: string) { notices.push(String(message)); }, select: async () => undefined, confirm: async () => false,
       input: async () => undefined, custom: async () => undefined, setStatus() {} }
   };
   install({
-    getSessionName: () => undefined, getCommands: () => [], appendEntry() {},
+    getSessionName: () => undefined, getCommands: () => options.commands ?? [], appendEntry() {},
     setModel: async (model: any) => { modelChanges.push(model); ctx.model = model; return true; },
     setThinkingLevel: (level: string) => { thinkingLevelChanges.push(level); ctx.thinkingLevel = level; },
     events: {
@@ -196,22 +198,39 @@ async function sharedLifecycleSession(options: { models?: Array<{ id: string; pr
     on: (name: string, handler: any) => { events[name] = handler; },
     registerCommand: (name: string, command: any) => { commands[name] = command; },
     registerTool() {},
-    sendUserMessage: async (text: string, options: any) => {
-      if (!idle && !options?.deliverAs) throw new Error('Busy submissions require deliverAs');
-      submissions.push({ text, options });
+    sendUserMessage: async (text: string, sendOptions: any) => {
+      if (!idle && !sendOptions?.deliverAs) throw new Error('Busy submissions require deliverAs');
+      submissions.push({ text, options: sendOptions });
+      // Like Pi's runtime: pi.sendUserMessage resolves before an async extension command
+      // handler notifies, so a notice relay that ends at the return would miss it.
+      pendingNotify = setTimeout(() => options.onUserMessage?.(text, ctx, sendOptions), 5);
     }
   });
-  events.session_start({}, ctx);
-  await commands.companion.handler('', ctx);
+  const previousShare = process.env.GENTLE_COMPANION_SHARE;
+  if (options.shareEnv) process.env.GENTLE_COMPANION_SHARE = '1';
+  try {
+    events.session_start({}, ctx);
+  } finally {
+    if (options.shareEnv) {
+      if (previousShare === undefined) delete process.env.GENTLE_COMPANION_SHARE;
+      else process.env.GENTLE_COMPANION_SHARE = previousShare;
+    }
+  }
+  if (options.shareEnv) {
+    for (let i = 0; i < 200 && state.sockets.length === socketCount; i++) await new Promise(resolve => setTimeout(resolve, 5));
+  } else {
+    await commands.companion.handler('', ctx);
+  }
   await nextTurn();
   const socket = state.sockets.at(-1);
   socket.readyState = 1;
   socket.emit('open');
   return {
-    events, ctx, socket, submissions, modelChanges, thinkingLevelChanges, bus,
+    events, ctx, commands, socket, submissions, notices, modelChanges, thinkingLevelChanges, bus,
     get aborts() { return aborts; },
     setIdle(value: boolean) { idle = value; },
     close() {
+      if (pendingNotify) clearTimeout(pendingNotify);
       events.session_shutdown({}, ctx);
       state.sockets.splice(socketCount);
       state.probes = probeCount;
@@ -269,6 +288,126 @@ for (const command of [
     } finally { app.close(); }
   });
 }
+
+test('a remote extension command runs through Pi and its notices return as command.notice', async () => {
+  const app = await sharedLifecycleSession({
+    commands: [{ name: 'gentle:design', description: 'Design canvas', source: 'extension' }],
+    onUserMessage: (text, ctx) => {
+      if (text.startsWith('/gentle:design')) ctx.ui.notify('Design canvas: http://127.0.0.1:44983/tok/d/gentle-graph/', 'info');
+      else ctx.ui.notify('ordinary notice during a prompt', 'info');
+    }
+  });
+  try {
+    app.socket.emit('message', JSON.stringify({ type: 'command', command: { type: 'prompt', text: '/gentle:design ' } }));
+    await nextTurn();
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.equal(app.submissions.at(-1)!.text, '/gentle:design ');
+    assert.equal(app.submissions.at(-1)!.options.expandPromptTemplates, true);
+    const notices = () => app.socket.frames.filter((frame: any) => frame.event === 'command.notice');
+    assert.deepEqual(notices().at(-1)!.payload, { text: 'Design canvas: http://127.0.0.1:44983/tok/d/gentle-graph/', level: 'info' });
+    assert.ok(app.notices.includes('Design canvas: http://127.0.0.1:44983/tok/d/gentle-graph/'), 'the terminal notification still happens');
+
+    app.socket.emit('message', JSON.stringify({ type: 'command', command: { type: 'steer', text: '/gentle:design open' } }));
+    await nextTurn();
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.equal(app.submissions.at(-1)!.options.deliverAs, 'steer');
+    assert.equal(notices().length, 2);
+
+    app.socket.emit('message', JSON.stringify({ type: 'command', command: { type: 'prompt', text: 'hello' } }));
+    await nextTurn();
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.equal(notices().length, 2);
+    assert.ok(app.notices.includes('ordinary notice during a prompt'));
+  } finally { app.close(); }
+});
+
+test('sharing off is sharing_off and a real session shutdown emits session.shutdown', async () => {
+  const app = await sharedLifecycleSession();
+  try {
+    await app.commands['remote-control'].handler('off', app.ctx);
+    await nextTurn();
+    assert.deepEqual(app.socket.frames.at(-1).session, { remoteEnabled: false, status: 'sharing_off' });
+
+    await app.commands['remote-control'].handler('on', app.ctx);
+    await nextTurn();
+    const resumed = state.sockets.at(-1);
+    resumed.readyState = 1;
+    resumed.emit('open');
+    await nextTurn();
+    assert.equal(resumed.frames[0].session.status, 'idle');
+
+    app.events.session_shutdown({ type: 'session_shutdown', reason: 'quit' }, app.ctx);
+    await nextTurn();
+    const shutdown = resumed.frames.findLast((frame: any) => frame.type === 'event' && frame.event === 'session.shutdown');
+    assert.equal(shutdown?.payload?.reason, 'quit');
+    assert.equal(resumed.frames.some((frame: any) => frame.session?.status === 'stopped'), false, 'shutdown is an explicit event, not the legacy stopped status');
+    // Phase 0 renamed the one over-status: `stopped` became `ended`, and the bridge still does not
+    // claim either one. The daemon derives `ended` from the `session.shutdown` event asserted above.
+    assert.equal(resumed.frames.some((frame: any) => frame.session?.status === 'ended'), false, 'the bridge sends no ended status of its own');
+  } finally { app.close(); }
+});
+
+test('GENTLE_COMPANION_SHARE=1 shares the session at startup without a command', async () => {
+  const before = state.sockets.length;
+  const app = await sharedLifecycleSession({ shareEnv: true });
+  try {
+    assert.equal(state.sockets.length, before + 1, 'the session connects on its own');
+    assert.equal(app.socket.frames[0].type, 'register');
+    assert.equal(app.socket.frames[0].session.remoteEnabled, true);
+    assert.equal(app.socket.frames[0].session.status, 'idle');
+  } finally { app.close(); }
+});
+
+test('in an RPC session ui.custom cancels with a visible notice instead of disappearing', async () => {
+  const app = await sharedLifecycleSession();
+  try {
+    app.ctx.mode = 'rpc';
+    let built = false;
+    const result = await app.ctx.ui.custom(() => { built = true; return undefined; });
+    assert.equal(result, undefined);
+    assert.equal(built, false, 'the custom component never runs in RPC');
+    const notice = app.socket.frames.findLast((frame: any) => frame.type === 'event' && frame.event === 'command.notice');
+    assert.match(notice.payload.text, /needs the TUI/);
+  } finally { app.close(); }
+});
+
+test('unknown server messages and a malformed command do not break the bridge', async () => {
+  const app = await sharedLifecycleSession();
+  try {
+    app.socket.emit('message', JSON.stringify({ type: 'future.event', payload: {} }));
+    app.socket.emit('message', JSON.stringify({ type: 'command' }));
+    app.socket.emit('message', JSON.stringify({ type: 'command', command: { nope: 1 } }));
+    await nextTurn();
+    assert.equal(app.socket.frames.some((frame: any) => frame.type === 'error'), false, 'an unknown message must not become an error frame');
+    app.socket.emit('message', JSON.stringify({ type: 'command', command: { type: 'prompt', text: 'still works' } }));
+    await nextTurn();
+    assert.equal(app.submissions.at(-1)!.text, 'still works');
+  } finally { app.close(); }
+});
+
+test('register announces the settings capability to the daemon', async () => {
+  const app = await sharedLifecycleSession();
+  try {
+    const register = app.socket.frames.find((frame: any) => frame.type === 'register');
+    assert.equal(register?.type, 'register');
+    assert.ok(register.features.includes('settings'));
+  } finally { app.close(); }
+});
+
+test('a reload shutdown does not announce a terminal session end; a real quit does', async () => {
+  const reloaded = await sharedLifecycleSession();
+  try {
+    reloaded.events.session_shutdown({ type: 'session_shutdown', reason: 'reload' }, reloaded.ctx);
+    await nextTurn();
+    assert.equal(reloaded.socket.frames.some((frame: any) => frame.type === 'event' && frame.event === 'session.shutdown'), false, 'reload must not end the session');
+  } finally { reloaded.close(); }
+  const quit = await sharedLifecycleSession();
+  try {
+    quit.events.session_shutdown({ type: 'session_shutdown', reason: 'quit' }, quit.ctx);
+    await nextTurn();
+    assert.equal(quit.socket.frames.some((frame: any) => frame.type === 'event' && frame.event === 'session.shutdown'), true, 'quit still announces the explicit end');
+  } finally { quit.close(); }
+});
 
 test('remote abort stops the turn instead of submitting anything', async () => {
   // The console's Stop control and Esc both send this frame, and what makes them honest is that
@@ -431,34 +570,34 @@ test('daemon starts privately and remote-control alone shares with safe session 
 
   const probes = state.probes;
   await commands['remote-control'].handler('', ctx);
-  assert.deepEqual(live.frames.at(-1).session, { remoteEnabled: false, status: 'stopped' });
-  assert.equal(live.readyState, 3, 'remote off closes the daemon channel so local UI ends the session too');
+  assert.deepEqual(live.frames.at(-1).session, { remoteEnabled: false, status: 'sharing_off' });
+  assert.equal(live.readyState, 1, 'sharing off keeps the WebSocket open as a dormant control channel');
   assert.equal(ctx.ui.select, originalSelect, 'remote off restores local dialogs');
   assert.equal(ctx.ui.setStatus, originalStatus, 'remote off restores extension status producers');
   live.emit('message', JSON.stringify({ type: 'command', command: { type: 'prompt', text: 'stale control' } }));
-  await new Promise(resolve => setTimeout(resolve, 1100));
-  assert.equal(prompts, 0, 'retired transport cannot execute queued controls');
-  assert.equal(state.probes, probes);
-  assert.equal(state.sockets.length, 1, 'disabled sharing never reconnects itself');
-  await commands['remote-control'].handler('', ctx);
   await nextTurn();
-  const resumed = state.sockets[1];
-  resumed.readyState = 1;
-  resumed.emit('open');
-  assert.equal(resumed.frames[0].session.remoteEnabled, true);
-  assert.equal(resumed.frames[0].session.status, 'idle');
+  assert.equal(prompts, 0, 'a dormant channel ignores queued controls');
+  assert.equal(state.probes, probes);
+  assert.equal(state.sockets.length, 1, 'dormant channel does not reconnect or spawn');
+  const beforeEnable = live.frames.length;
+  live.emit('message', JSON.stringify({ type: 'command', command: { type: 'session.reactivate' } }));
+  for (let i = 0; i < 100 && !live.frames.slice(beforeEnable).some((frame: any) => frame.session?.remoteEnabled === true); i++) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(state.sockets.length, 1, 're-enabling uses the dormant socket instead of opening another');
+  const enabled = live.frames.slice(beforeEnable).findLast((frame: any) => frame.session?.remoteEnabled === true);
+  assert.equal(enabled.session.status, 'idle');
+  assert.ok(live.frames.slice(beforeEnable).some((frame: any) => frame.session?.remoteEnabled === true));
   assert.notEqual(ctx.ui.select, originalSelect);
-  live.emit('close');
-  assert.equal(state.sockets.length, 2, 'stale close cannot replace the resumed channel');
   await commands.companion.handler('off', ctx);
-  assert.equal(resumed.readyState, 3, '/companion off has the same end-sharing semantics');
+  assert.equal(live.readyState, 1, '/companion off keeps the same dormant channel');
   events.session_start({}, ctx);
+  assert.equal(live.readyState, 3, 'a session switch closes the old bridge socket');
   assert.equal(ctx.ui.select, originalSelect, 'switch restores terminal dialogs');
   events.agent_start({}, ctx);
   await nextTurn();
   assert.ok(state.probes > probes, 'new session checks daemon availability without inheriting sharing');
-  assert.equal(state.sockets.length, 2);
-  assert.equal(live.readyState, 3);
+  assert.equal(state.sockets.length, 1);
   state.deferProbe = true;
   const pendingEnable = commands.companion.handler('', ctx);
   await nextTurn();
@@ -468,7 +607,7 @@ test('daemon starts privately and remote-control alone shares with safe session 
   state.resolveProbe();
   await pendingEnable;
   await nextTurn();
-  assert.equal(state.sockets.length, 2, 'a late daemon probe cannot undo a newer sharing-off command');
+  assert.equal(state.sockets.length, 1, 'a late daemon probe cannot undo a newer sharing-off command');
   assert.equal(ctx.ui.select, originalSelect);
   events.session_shutdown({}, ctx);
   delete (globalThis as any).__companionLifecycleTest;

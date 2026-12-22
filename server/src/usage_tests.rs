@@ -21,9 +21,9 @@ async fn usage_publishes_weekly_counters_to_connected_devices_without_reload() {
         assert_eq!(event["type"], "usage.snapshot");
         assert_eq!(event["session"]["id"], "live");
         assert_eq!(event["session"]["telemetry"]["providers"][0]["weeklyUsage"]["tokens"].as_f64(), Some(tokens as f64));
-        assert!(visible_to_device(&state, &event).await);
+        assert!(visible_to_device(&state, &event, Some("device")).await);
         state.sessions.write().await.get_mut("live").unwrap().snapshot["remoteEnabled"] = json!(false);
-        assert!(!visible_to_device(&state, &event).await);
+        assert!(!visible_to_device(&state, &event, Some("device")).await);
     }
     fs::remove_dir_all(&state.data_dir).await.unwrap();
 }

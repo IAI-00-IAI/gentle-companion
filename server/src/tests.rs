@@ -387,7 +387,7 @@ async fn the_https_switch_lives_in_settings_not_only_in_the_environment() {
         settings.tls_self_signed = true;
     }
     // Persisted, so a supervisor rewrite cannot drop it.
-    let persisted = config::Persisted { settings: state.settings.read().await.clone(), devices: Vec::new() };
+    let persisted = config::Persisted { settings: state.settings.read().await.clone(), devices: Vec::new(), session_device_grants: Default::default() };
     let json = serde_json::to_value(&persisted).unwrap();
     assert_eq!(json["settings"]["tlsSelfSigned"], json!(true));
 
@@ -565,9 +565,28 @@ async fn send_json(ws: &mut Ws, value: Value) {
 /// A Pi bridge that registered `id`; returns once the daemon acknowledged with temp.files.
 async fn bridge(addr: SocketAddr, id: &str, remote: bool) -> Ws {
     let mut ws = ws_connect(addr, &format!("/ws/bridge/{id}"), None, None).await.unwrap();
-    send_json(&mut ws, json!({ "type": "register", "session": { "id": id, "remoteEnabled": remote, "status": "idle" } })).await;
+    send_json(&mut ws, json!({ "type": "register", "session": { "id": id, "remoteEnabled": remote, "status": "idle" }, "features": ["settings"] })).await;
     next_matching(&mut ws, |v| v["type"] == "temp.files").await;
     ws
+}
+
+async fn bridge_snapshot(addr: SocketAddr, id: &str, snapshot: Value) -> Ws {
+    let mut ws = ws_connect(addr, &format!("/ws/bridge/{id}"), None, None).await.unwrap();
+    send_json(&mut ws, json!({ "type": "register", "session": snapshot, "features": ["settings"] })).await;
+    next_matching(&mut ws, |v| v["type"] == "temp.files").await;
+    ws
+}
+
+fn dead_process_pid() -> u32 {
+    #[cfg(unix)]
+    // Absolute: other tests mutate PATH in parallel and a bare "true" can go missing mid-run.
+    let program = ["/bin/true", "/usr/bin/true"].into_iter().find(|path| std::path::Path::new(path).exists()).expect("a true binary");
+    let mut child = std::process::Command::new(program).spawn().expect("spawn true");
+    #[cfg(windows)]
+    let mut child = std::process::Command::new("cmd").args(["/C", "exit", "0"]).spawn().expect("spawn cmd");
+    let pid = child.id();
+    let _ = child.wait();
+    pid
 }
 
 async fn start_pairing_via(local: &Router) -> Value {
@@ -9225,12 +9244,137 @@ async fn only_the_current_disconnected_epoch_can_expire_the_grace() {
     assert_eq!(fs::read(&files[0].path).await.unwrap(), b"second epoch");
 
     finish_bridge_disconnect(&state, "s1", &second_epoch).await;
-    let stopped = next_matching(&mut browser, |v| v["patch"]["status"] == "stopped").await;
-    assert_eq!(stopped["sessionId"], "s1");
-    assert!(stopped["patch"]["disconnectedAt"].as_u64().is_some());
+    // The fixture has no pid, so the process cannot be proven alive: the session ended.
+    let ended = next_matching(&mut browser, |v| v["patch"]["status"] == "ended").await;
+    assert_eq!(ended["sessionId"], "s1");
+    assert!(ended["patch"]["disconnectedAt"].as_u64().is_some());
+    assert_eq!(ended["patch"]["remoteEnabled"], false);
+    assert!(ended["patch"]["endedAt"].as_u64().is_some());
     assert!(session_files(&state, "s1").await.is_empty());
     assert!(!state.temp_root.join("s1").exists());
     assert_eq!(delete_session(&state, "s1", false).await.unwrap(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn a_lost_ws_with_a_live_process_is_disconnected_live_and_reconnect_is_idle() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let address = serve(local.clone()).await;
+    let mut browser = ws_connect(address, "/ws/browser", Some(CONSOLE_ORIGIN), None).await.unwrap();
+    let pid = std::process::id();
+    let mut pi = bridge_snapshot(address, "live", json!({ "id": "live", "remoteEnabled": true, "status": "idle", "pid": pid })).await;
+    next_matching(&mut browser, |v| v["type"] == "session.register").await;
+    pi.close(None).await.unwrap();
+    let reconnecting = next_matching(&mut browser, |v| v["patch"]["status"] == "reconnecting").await;
+    assert!(reconnecting["patch"]["disconnectedAt"].as_u64().is_some());
+    let epoch = state.reconnect_epochs.lock().await["live"].clone();
+    finish_bridge_disconnect(&state, "live", &epoch).await;
+    let live = next_matching(&mut browser, |v| v["patch"]["status"] == "disconnected_live").await;
+    assert_eq!(live["sessionId"], "live");
+    assert!(live.to_string().find("ended").is_none(), "a live process is not an ended session: {live}");
+    let session = state.sessions.read().await["live"].snapshot.clone();
+    assert_eq!(session["status"], "disconnected_live");
+    assert_eq!(session["remoteEnabled"], true);
+    assert!(session.get("endedAt").is_none());
+    assert_eq!(delete_session(&state, "live", false).await.unwrap_err().0, StatusCode::CONFLICT, "a disconnected_live session is not archived as ended");
+
+    // The same session reconnecting returns to idle.
+    let _pi = bridge_snapshot(address, "live", json!({ "id": "live", "remoteEnabled": true, "status": "idle", "pid": pid })).await;
+    let registered = next_matching(&mut browser, |v| v["type"] == "session.register").await;
+    assert_eq!(registered["session"]["status"], "idle");
+    let session = state.sessions.read().await["live"].snapshot.clone();
+    assert_eq!(session["status"], "idle");
+    assert!(session.get("disconnectedAt").is_none());
+}
+
+#[tokio::test]
+async fn a_lost_ws_with_a_dead_process_ends_the_session() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let address = serve(local.clone()).await;
+    let mut browser = ws_connect(address, "/ws/browser", Some(CONSOLE_ORIGIN), None).await.unwrap();
+    let mut pi = bridge_snapshot(address, "dead", json!({ "id": "dead", "remoteEnabled": true, "status": "idle", "pid": dead_process_pid() })).await;
+    pi.close(None).await.unwrap();
+    next_matching(&mut browser, |v| v["patch"]["status"] == "reconnecting").await;
+    let epoch = state.reconnect_epochs.lock().await["dead"].clone();
+    finish_bridge_disconnect(&state, "dead", &epoch).await;
+    let ended = next_matching(&mut browser, |v| v["patch"]["status"] == "ended").await;
+    assert_eq!(ended["sessionId"], "dead");
+    assert_eq!(ended["patch"]["remoteEnabled"], false);
+    assert!(ended["patch"]["endedAt"].as_u64().is_some());
+    assert!(ended["patch"]["disconnectedAt"].as_u64().is_some());
+    let session = state.sessions.read().await["dead"].snapshot.clone();
+    assert_eq!(session["status"], "ended");
+    assert_eq!(session["remoteEnabled"], false);
+    assert!(session.get("endedAt").and_then(Value::as_u64).is_some());
+    assert_eq!(delete_session(&state, "dead", false).await.unwrap(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn sharing_off_and_legacy_stopped_are_not_ended() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let address = serve(local.clone()).await;
+    let mut browser = ws_connect(address, "/ws/browser", Some(CONSOLE_ORIGIN), None).await.unwrap();
+    let mut pi = bridge(address, "shared", true).await;
+    next_matching(&mut browser, |v| v["type"] == "session.register").await;
+    send_json(&mut pi, json!({ "type": "session.update", "session": { "remoteEnabled": false, "status": "sharing_off" } })).await;
+    let off = next_matching(&mut browser, |v| v["patch"]["status"] == "sharing_off").await;
+    assert_eq!(off["sessionId"], "shared");
+    assert_eq!(off["patch"]["remoteEnabled"], false);
+    pi.close(None).await.unwrap();
+    let disconnected = next_matching(&mut browser, |v| v["patch"]["status"] == "sharing_off" && v["patch"]["disconnectedAt"].as_u64().is_some()).await;
+    assert_eq!(disconnected["patch"]["status"], "sharing_off");
+    let epoch = state.reconnect_epochs.lock().await["shared"].clone();
+    finish_bridge_disconnect(&state, "shared", &epoch).await;
+    let session = state.sessions.read().await["shared"].snapshot.clone();
+    assert_eq!(session["status"], "sharing_off", "sharing off must not decay into ended after the grace");
+    assert_eq!(session["remoteEnabled"], false);
+    assert!(session.get("endedAt").is_none());
+
+    // An old bridge's stopped+remoteEnabled:false is normalized to sharing_off, never ended.
+    let mut legacy = bridge(address, "legacy-off", false).await;
+    send_json(&mut legacy, json!({ "type": "session.update", "session": { "remoteEnabled": false, "status": "stopped" } })).await;
+    let legacy_off = next_matching(&mut browser, |v| v["sessionId"] == "legacy-off" && v["patch"]["status"] == "sharing_off").await;
+    assert_eq!(legacy_off["patch"]["remoteEnabled"], false);
+    assert_eq!(state.sessions.read().await["legacy-off"].snapshot["status"], "sharing_off");
+}
+
+#[tokio::test]
+async fn an_explicit_session_shutdown_ends_the_session_even_with_a_live_process() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let address = serve(local.clone()).await;
+    let mut browser = ws_connect(address, "/ws/browser", Some(CONSOLE_ORIGIN), None).await.unwrap();
+    let pid = std::process::id();
+    let mut pi = bridge_snapshot(address, "quit", json!({ "id": "quit", "remoteEnabled": true, "status": "idle", "pid": pid })).await;
+    next_matching(&mut browser, |v| v["type"] == "session.register").await;
+    send_json(&mut pi, json!({ "type": "event", "event": "session.shutdown", "payload": { "type": "session_shutdown", "reason": "quit" } })).await;
+    let ended = next_matching(&mut browser, |v| v["patch"]["status"] == "ended").await;
+    assert_eq!(ended["sessionId"], "quit");
+    assert_eq!(ended["patch"]["remoteEnabled"], false);
+    assert!(ended["patch"]["endedAt"].as_u64().is_some());
+    let session = state.sessions.read().await["quit"].snapshot.clone();
+    assert_eq!(session["status"], "ended");
+    assert_eq!(session["remoteEnabled"], false);
+    pi.close(None).await.unwrap();
+    // The socket closing afterwards must not turn the explicit end into a live/reconnect state.
+    let epoch = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(epoch) = state.reconnect_epochs.lock().await.get("quit").cloned() { break epoch; }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.expect("the closing socket starts the bounded cleanup epoch");
+    finish_bridge_disconnect(&state, "quit", &epoch).await;
+    assert_eq!(state.sessions.read().await["quit"].snapshot["status"], "ended");
+
+    // An old bridge that only sent status stopped without a sharing-off flag is an end too.
+    let mut legacy = bridge(address, "legacy-end", true).await;
+    send_json(&mut legacy, json!({ "type": "session.update", "session": { "status": "stopped" } })).await;
+    let legacy_ended = next_matching(&mut browser, |v| v["sessionId"] == "legacy-end" && v["patch"]["status"] == "ended").await;
+    assert_eq!(legacy_ended["patch"]["remoteEnabled"], false);
+    assert!(legacy_ended["patch"]["endedAt"].as_u64().is_some());
+    assert_eq!(state.sessions.read().await["legacy-end"].snapshot["status"], "ended");
 }
 
 #[tokio::test]
@@ -9405,4 +9549,887 @@ async fn https_listener_retries_a_port_held_by_the_previous_process() {
     }
     assert_eq!(state.tls_error.lock().unwrap().as_str(), "", "the successful bind clears the error");
     task.abort();
+}
+
+// ------------------------------------------------------- Phase 1: reactivation
+
+async fn eventually_condition(what: &str, mut condition: impl AsyncFnMut() -> bool) {
+    let waited = tokio::time::timeout(Duration::from_secs(3), async {
+        while !condition().await { tokio::time::sleep(Duration::from_millis(10)).await; }
+    }).await;
+    assert!(waited.is_ok(), "timed out waiting for {what}");
+}
+
+#[cfg(unix)]
+fn write_fake_program(dir: &FsPath) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let script = dir.join("fake-gentle-shell.sh");
+    let args = dir.join("args.txt");
+    let envs = dir.join("envs.txt");
+    let stdin = dir.join("stdin.txt");
+    let content = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\n/bin/env >> '{}'\necho '---' >> '{}'\n/bin/cat >> '{}'\n",
+        args.display(), envs.display(), envs.display(), stdin.display()
+    );
+    std::fs::write(&script, content).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+#[cfg(unix)]
+async fn wait_for_file(path: &FsPath) {
+    eventually_condition("file to be written", async || fs::metadata(path).await.is_ok()).await;
+}
+
+async fn write_test_transcript(state: &AppState, cwd: &FsPath, id: &str) -> PathBuf {
+    let dir = state.sessions_home.join("sessions").join(crate::encoded_session_cwd(&cwd.to_string_lossy()));
+    fs::create_dir_all(&dir).await.unwrap();
+    let path = dir.join(format!("2026-01-01T00-00-00Z_{id}.jsonl"));
+    let header = json!({"type":"session","version":"3","id":id,"cwd":cwd.to_string_lossy()});
+    fs::write(&path, format!("{header}\n")).await.unwrap();
+    path
+}
+
+async fn insert_test_session(state: &AppState, id: &str, cwd: &FsPath, status: &str, pid: u32, remote_enabled: bool) {
+    state.sessions.write().await.insert(
+        id.to_string(),
+        crate::Session {
+            snapshot: json!({
+                "id": id,
+                "remoteEnabled": remote_enabled,
+                "status": status,
+                "pid": pid,
+                "cwd": cwd.to_string_lossy(),
+                "name": "Test session"
+            }),
+            command_tx: None,
+        },
+    );
+}
+
+fn reactivate_request(path: &str, origin: Option<&str>, token: Option<&str>, body: &str) -> HttpRequest<Body> {
+    request("POST", path, origin, token).body(Body::from(body.to_string())).unwrap()
+}
+
+#[tokio::test]
+async fn reactivating_sharing_off_uses_the_dormant_channel_without_spawning() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let address = serve(local.clone()).await;
+    let mut pi = bridge_snapshot(address, "dormant", json!({
+        "id": "dormant", "remoteEnabled": true, "status": "idle", "pid": std::process::id()
+    })).await;
+    next_matching(&mut pi, |v| v["type"] == "settings").await;
+    send_json(&mut pi, json!({ "type": "session.update", "session": { "remoteEnabled": false, "status": "sharing_off" } })).await;
+    eventually_condition("sharing_off applied", async || state.sessions.read().await["dormant"].snapshot["status"] == json!("sharing_off")).await;
+
+    let local_clone = local.clone();
+    let reactivation = tokio::spawn(async move {
+        call(&local_clone, reactivate_request("/api/sessions/dormant/reactivate", Some(CONSOLE_ORIGIN), None, "{}")).await
+    });
+    let command = next_matching(&mut pi, |v| v["type"] == "command").await;
+    assert_eq!(command["command"]["type"], "session.reactivate");
+    send_json(&mut pi, json!({ "type": "session.update", "session": { "remoteEnabled": true, "status": "idle" } })).await;
+    let (status, body) = reactivation.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let answer: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(answer["outcome"], "shared");
+    assert_eq!(state.sessions.read().await["dormant"].snapshot["status"], "idle");
+    assert_eq!(state.managed_sessions.lock().unwrap().count(), 0, "reactivating sharing off never spawns a process");
+}
+
+#[tokio::test]
+async fn headless_reactivation_is_local_by_default_and_the_device_switch_gates_devices() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+    let (device_id, token) = pair(&state).await;
+    add_live_session(&state, "live", true).await;
+
+    let (status, body) = call(&local, reactivate_request("/api/sessions/live/reactivate", Some(CONSOLE_ORIGIN), None, "{}")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["outcome"], "already_shared");
+
+    let (status, body) = call(&remote, reactivate_request("/api/sessions/missing/reactivate", Some(DEVICE_ORIGIN), Some(&token), "{}")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["outcome"], "device_not_allowed");
+
+    state.devices.write().await.get_mut(&device_id).unwrap().sessions_create = true;
+    let (status, body) = call(&remote, reactivate_request("/api/sessions/missing/reactivate", Some(DEVICE_ORIGIN), Some(&token), "{}")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["outcome"], "headless_disabled");
+
+    state.settings.write().await.allow_headless_sessions = true;
+    let (status, body) = call(&remote, reactivate_request("/api/sessions/missing/reactivate", Some(DEVICE_ORIGIN), Some(&token), "{}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["outcome"], "not_found");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resuming_an_ended_session_spawns_rpc_with_share_env_and_a_lockfile() {
+    let _env = EnvGuard::lock(&["GENTLE_COMPANION_SESSION_PROGRAM"]);
+    let dir = scratch("resume-test");
+    let program = write_fake_program(&dir);
+    unsafe { std::env::set_var("GENTLE_COMPANION_SESSION_PROGRAM", &program); }
+    let mut state = test_state();
+    state.sessions_home = dir.join("agent-home");
+    fs::create_dir_all(&state.sessions_home).await.unwrap();
+    let cwd = dir.join("work");
+    fs::create_dir_all(&cwd).await.unwrap();
+    let transcript = write_test_transcript(&state, &cwd, "resume-1").await;
+    insert_test_session(&state, "resume-1", &cwd, "ended", dead_process_pid(), true).await;
+    let local = local_router(state.clone());
+
+    let (status, body) = call(&local, reactivate_request("/api/sessions/resume-1/reactivate", Some(CONSOLE_ORIGIN), None, "{}")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let answer: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(answer["outcome"], "resuming");
+    let pid = u32::try_from(answer["pid"].as_u64().unwrap()).unwrap();
+    assert!(managed_sessions::process_alive(pid));
+    assert!(state.managed_sessions.lock().unwrap().contains("resume-1"));
+    assert!(state.data_dir.join("locks").join("resume-1.lock").exists());
+
+    // The API exposes managed sessions with `managed: true`; plain sessions omit the field.
+    add_live_session(&state, "plain", true).await;
+    let (status, listing) = call(&local, get("/api/sessions", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "{listing}");
+    let sessions: Value = serde_json::from_str(&listing).unwrap();
+    let rows = sessions["sessions"].as_array().unwrap();
+    let managed_row = rows.iter().find(|row| row["id"] == "resume-1").expect("managed session listed");
+    assert_eq!(managed_row["managed"], json!(true));
+    let plain_row = rows.iter().find(|row| row["id"] == "plain").expect("plain session listed");
+    assert!(plain_row.get("managed").is_none(), "plain rows do not carry managed: {plain_row}");
+
+    // Registering from the bridge injects the marker even when the fresh snapshot lacks it.
+    {
+        let mut sessions = state.sessions.write().await;
+        sessions.get_mut("resume-1").unwrap().snapshot.as_object_mut().unwrap().remove("managed");
+    }
+    let address = serve(local.clone()).await;
+    let mut bridge_ws = ws_connect(address, "/ws/bridge/resume-1", None, None).await.unwrap();
+    send_json(&mut bridge_ws, json!({ "type": "register", "session": {
+        "id": "resume-1", "remoteEnabled": true, "status": "idle", "pid": pid, "cwd": cwd.to_string_lossy()
+    }, "features": ["settings"] })).await;
+    next_matching(&mut bridge_ws, |v| v["type"] == "settings").await;
+    assert_eq!(state.sessions.read().await["resume-1"].snapshot["managed"], json!(true));
+
+    let args_file = dir.join("args.txt");
+    let envs_file = dir.join("envs.txt");
+    eventually_condition("args and env written", async || fs::read_to_string(&args_file).await
+        .map(|args| args.contains("--mode") && args.contains("--session"))
+        .unwrap_or(false)
+        && fs::read_to_string(&envs_file).await
+            .map(|envs| envs.lines().any(|line| line == "GENTLE_COMPANION_SHARE=1"))
+            .unwrap_or(false)).await;
+    let args = fs::read_to_string(&args_file).await.unwrap();
+    let arg_lines: Vec<&str> = args.lines().collect();
+    assert!(arg_lines.iter().any(|line| *line == "--mode"));
+    assert!(arg_lines.iter().any(|line| *line == "rpc"));
+    assert!(arg_lines.iter().any(|line| *line == "--session"));
+    assert!(arg_lines.contains(&transcript.to_string_lossy().as_ref()));
+    assert!(arg_lines.iter().any(|line| *line == "Test session"));
+    let envs = fs::read_to_string(&envs_file).await.unwrap();
+    assert!(envs.lines().any(|line| line == "GENTLE_COMPANION_SHARE=1"), "{envs}");
+    assert!(envs.lines().any(|line| line == "GENTLE_COMPANION_AUTOSTART=0"));
+    assert!(envs.lines().any(|line| line == format!("GENTLE_COMPANION_URL=ws://{}", local_addr())));
+    assert!(envs.lines().any(|line| line == "GENTLE_COMPANION_DIALOG_TIMEOUT_SECONDS=600"));
+
+    stop_session_process(&state, "resume-1", pid).await.unwrap();
+    assert!(!managed_sessions::process_alive(pid));
+    eventually_condition("managed marker cleared", async || {
+        state.sessions.read().await.get("resume-1").is_some_and(|session| session.snapshot.get("managed") == Some(&json!(false)))
+    }).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resume_guard_lock_managed_limit_and_terminate_then_resume() {
+    let _env = EnvGuard::lock(&["GENTLE_COMPANION_SESSION_PROGRAM"]);
+    let dir = scratch("guard-test");
+    let program = write_fake_program(&dir);
+    unsafe { std::env::set_var("GENTLE_COMPANION_SESSION_PROGRAM", &program); }
+    let mut state = test_state();
+    state.sessions_home = dir.join("agent-home");
+    fs::create_dir_all(&state.sessions_home).await.unwrap();
+    let cwd = dir.join("work");
+    fs::create_dir_all(&cwd).await.unwrap();
+    write_test_transcript(&state, &cwd, "locked").await;
+    insert_test_session(&state, "locked", &cwd, "ended", dead_process_pid(), true).await;
+    let local = local_router(state.clone());
+
+    // A held lock file blocks a second process on the same transcript.
+    let locks = state.data_dir.join("locks");
+    fs::create_dir_all(&locks).await.unwrap();
+    let lock_file = std::fs::OpenOptions::new().create(true).read(true).write(true).open(locks.join("locked.lock")).unwrap();
+    lock_file.try_lock().unwrap();
+    let (status, body) = call(&local, reactivate_request("/api/sessions/locked/reactivate", Some(CONSOLE_ORIGIN), None, "{}")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["outcome"], "session_locked");
+    assert_eq!(state.managed_sessions.lock().unwrap().count(), 0);
+    drop(lock_file);
+
+    // Spawn up to the configured managed limit.
+    state.settings.write().await.max_managed_sessions = 1;
+    let (status, body) = call(&local, reactivate_request("/api/sessions/locked/reactivate", Some(CONSOLE_ORIGIN), None, "{}")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let first_pid = u32::try_from(serde_json::from_str::<Value>(&body).unwrap()["pid"].as_u64().unwrap()).unwrap();
+    write_test_transcript(&state, &cwd, "second").await;
+    insert_test_session(&state, "second", &cwd, "ended", dead_process_pid(), true).await;
+    let (status, body) = call(&local, reactivate_request("/api/sessions/second/reactivate", Some(CONSOLE_ORIGIN), None, "{}")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["outcome"], "managed_limit");
+    assert_eq!(state.managed_sessions.lock().unwrap().count(), 1);
+
+    // A live pid without a WebSocket is not resumed silently; terminate + resume replaces it.
+    {
+        let mut sessions = state.sessions.write().await;
+        let session = sessions.get_mut("locked").unwrap();
+        session.snapshot["status"] = json!("disconnected_live");
+        session.snapshot["pid"] = json!(first_pid);
+        session.command_tx = None;
+    }
+    let (status, body) = call(&local, reactivate_request("/api/sessions/locked/reactivate", Some(CONSOLE_ORIGIN), None, "{}")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let refused: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(refused["outcome"], "process_alive");
+    assert_eq!(refused["pid"], json!(first_pid));
+    assert!(managed_sessions::process_alive(first_pid));
+
+    let (status, body) = call(&local, reactivate_request("/api/sessions/locked/reactivate", Some(CONSOLE_ORIGIN), None, r#"{"terminate":true}"#)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let resumed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(resumed["outcome"], "resuming");
+    let second_pid = u32::try_from(resumed["pid"].as_u64().unwrap()).unwrap();
+    assert_ne!(second_pid, first_pid);
+    assert!(!managed_sessions::process_alive(first_pid));
+    assert_eq!(state.managed_sessions.lock().unwrap().pid_of("locked"), Some(second_pid));
+    let args_file = dir.join("args.txt");
+    eventually_condition("two spawns recorded", async || match fs::read_to_string(&args_file).await {
+        Ok(text) => text.lines().filter(|line| *line == "--mode").count() >= 2,
+        Err(_) => false,
+    }).await;
+    let args = fs::read_to_string(&args_file).await.unwrap();
+    assert_eq!(args.lines().filter(|line| *line == "--mode").count(), 2, "two spawns were recorded");
+
+    stop_session_process(&state, "locked", second_pid).await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn managed_sessions_auto_resume_after_a_daemon_restart() {
+    let _env = EnvGuard::lock(&["GENTLE_COMPANION_SESSION_PROGRAM"]);
+    let dir = scratch("auto-resume");
+    let program = write_fake_program(&dir);
+    unsafe { std::env::set_var("GENTLE_COMPANION_SESSION_PROGRAM", &program); }
+    let state = test_state();
+    let cwd = dir.join("work");
+    fs::create_dir_all(&cwd).await.unwrap();
+    let transcript = dir.join("session.jsonl");
+    fs::write(&transcript, "{\"type\":\"session\"}\n").await.unwrap();
+    let record = json!([{
+        "sessionId": "auto-1", "sessionFile": transcript.to_string_lossy(),
+        "cwd": cwd.to_string_lossy(), "name": "Auto", "startedAt": 1, "pid": dead_process_pid()
+    }]);
+    fs::create_dir_all(&state.data_dir).await.unwrap();
+    fs::write(state.data_dir.join("managed-sessions.json"), record.to_string()).await.unwrap();
+
+    auto_resume_managed(&state).await;
+    let pid = state.managed_sessions.lock().unwrap().pid_of("auto-1").expect("auto-resumed process recorded");
+    assert!(managed_sessions::process_alive(pid));
+    let envs_file = dir.join("envs.txt");
+    eventually_condition("share env written", async || fs::read_to_string(&envs_file).await
+        .map(|text| text.lines().any(|line| line == "GENTLE_COMPANION_SHARE=1"))
+        .unwrap_or(false)).await;
+    let envs = fs::read_to_string(&envs_file).await.unwrap();
+    assert!(envs.lines().any(|line| line == "GENTLE_COMPANION_SHARE=1"));
+    let persisted = fs::read_to_string(state.data_dir.join("managed-sessions.json")).await.unwrap();
+    let parsed: Value = serde_json::from_str(&persisted).unwrap();
+    assert_eq!(parsed[0]["pid"], json!(pid));
+    stop_session_process(&state, "auto-1", pid).await.unwrap();
+}
+
+#[tokio::test]
+async fn settings_push_the_dialog_timeout_to_bridges_and_validate_the_new_limits() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let address = serve(local.clone()).await;
+    let mut pi = ws_connect(address, "/ws/bridge/settings-test", None, None).await.unwrap();
+    send_json(&mut pi, json!({"type":"register","session":{"id":"settings-test","remoteEnabled":true,"status":"idle"},"features":["settings"]})).await;
+    next_matching(&mut pi, |v| v["type"] == "temp.files").await;
+    let settings = next_matching(&mut pi, |v| v["type"] == "settings").await;
+    assert_eq!(settings["dialogTimeoutSeconds"], 600);
+
+    let body = json!({"dialogTimeoutSeconds": 42, "allowHeadlessSessions": true, "maxManagedSessions": 2});
+    let (status, response) = call(&local, request("PUT", "/api/settings", Some(CONSOLE_ORIGIN), None)
+        .header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let pushed = next_matching(&mut pi, |v| v["type"] == "settings" && v["dialogTimeoutSeconds"] == 42).await;
+    assert_eq!(pushed["dialogTimeoutSeconds"], 42);
+
+    for invalid in [json!({"maxManagedSessions": 0}), json!({"maxManagedSessions": 65}), json!({"dialogTimeoutSeconds": 86401})] {
+        let (status, _) = call(&local, request("PUT", "/api/settings", Some(CONSOLE_ORIGIN), None)
+            .header("content-type", "application/json").body(Body::from(invalid.to_string())).unwrap()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn terminating_a_managed_session_stops_it_cleans_the_store_and_clears_the_marker() {
+    let _env = EnvGuard::lock(&["GENTLE_COMPANION_SESSION_PROGRAM"]);
+    let dir = scratch("terminate-test");
+    let program = write_fake_program(&dir);
+    unsafe { std::env::set_var("GENTLE_COMPANION_SESSION_PROGRAM", &program); }
+    let mut state = test_state();
+    state.sessions_home = dir.join("agent-home");
+    fs::create_dir_all(&state.sessions_home).await.unwrap();
+    let cwd = dir.join("work");
+    fs::create_dir_all(&cwd).await.unwrap();
+    write_test_transcript(&state, &cwd, "term-1").await;
+    insert_test_session(&state, "term-1", &cwd, "ended", dead_process_pid(), true).await;
+    let local = local_router(state.clone());
+
+    let (status, body) = call(&local, reactivate_request("/api/sessions/term-1/reactivate", Some(CONSOLE_ORIGIN), None, "{}")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let pid = u32::try_from(serde_json::from_str::<Value>(&body).unwrap()["pid"].as_u64().unwrap()).unwrap();
+    assert!(managed_sessions::process_alive(pid));
+    assert_eq!(state.sessions.read().await["term-1"].snapshot["managed"], json!(true));
+
+    let (status, body) = call(&local, reactivate_request("/api/sessions/term-1/terminate", Some(CONSOLE_ORIGIN), None, "{}")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let answer: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(answer["outcome"], "terminated");
+    assert_eq!(answer["pid"], json!(pid));
+    assert!(!managed_sessions::process_alive(pid));
+    assert!(!state.managed_sessions.lock().unwrap().contains("term-1"));
+    let persisted = fs::read_to_string(state.data_dir.join("managed-sessions.json")).await.unwrap_or_default();
+    assert!(!persisted.contains("term-1"), "managed-sessions.json removed the stopped session: {persisted}");
+    assert_eq!(state.sessions.read().await["term-1"].snapshot.get("managed"), Some(&json!(false)));
+
+    add_live_session(&state, "plain", true).await;
+    let (status, body) = call(&local, reactivate_request("/api/sessions/plain/terminate", Some(CONSOLE_ORIGIN), None, "{}")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["outcome"], "not_managed");
+
+    let (status, body) = call(&local, reactivate_request("/api/sessions/missing/terminate", Some(CONSOLE_ORIGIN), None, "{}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["outcome"], "not_found");
+
+    let (device_id, token) = pair(&state).await;
+    let remote = remote_router(state.clone());
+    let (status, body) = call(&remote, reactivate_request("/api/sessions/term-1/terminate", Some(DEVICE_ORIGIN), Some(&token), "{}")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["outcome"], "device_not_allowed");
+    state.devices.write().await.get_mut(&device_id).unwrap().sessions_create = true;
+    let (status, body) = call(&remote, reactivate_request("/api/sessions/term-1/terminate", Some(DEVICE_ORIGIN), Some(&token), "{}")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["outcome"], "headless_disabled");
+}
+
+// ------------------------------------------------------- Phase 2: new session
+
+async fn put_settings(state: &AppState, patch: Value) -> (StatusCode, String) {
+    let local = local_router(state.clone());
+    call(&local, request("PUT", "/api/settings", Some(CONSOLE_ORIGIN), None)
+        .header("content-type", "application/json")
+        .body(Body::from(patch.to_string())).unwrap()).await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn creating_a_session_checks_session_roots_canonically() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let root_dir = scratch("session-root");
+    std::fs::create_dir_all(root_dir.join("project")).unwrap();
+    let root = std::fs::canonicalize(&root_dir).unwrap();
+    let outside_dir = scratch("session-outside");
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let outside = std::fs::canonicalize(&outside_dir).unwrap();
+
+    for invalid in [json!({"sessionRoots": ["relative/path"]}), json!({"sessionRoots": ["/"]}), json!({"sessionRoots": [outside.join("missing")]})] {
+        let (status, body) = put_settings(&state, invalid.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}: {body}");
+    }
+    let (status, body) = put_settings(&state, json!({"sessionRoots": [root.to_string_lossy()]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let saved: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(saved["settings"]["sessionRoots"][0], json!(root.to_string_lossy()));
+
+    // A symlink inside the root that points outside is resolved before the check.
+    let link = root.join("project").join("escape");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    let dotted = root.join("..").join(outside.file_name().unwrap());
+    for cwd in [outside.clone(), dotted, PathBuf::from("/"), link] {
+        let body = json!({"cwd": cwd.to_string_lossy()});
+        let (status, response) = call(&local, request("POST", "/api/sessions", Some(CONSOLE_ORIGIN), None)
+            .body(Body::from(body.to_string())).unwrap()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{}: {response}", cwd.display());
+        assert_eq!(serde_json::from_str::<Value>(&response).unwrap()["outcome"], "cwd_not_allowed");
+    }
+
+    // An empty root list denies every new session.
+    let (status, body) = put_settings(&state, json!({"sessionRoots": []})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let body = json!({"cwd": root.join("project").to_string_lossy()});
+    let (status, response) = call(&local, request("POST", "/api/sessions", Some(CONSOLE_ORIGIN), None)
+        .body(Body::from(body.to_string())).unwrap()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{response}");
+    assert_eq!(serde_json::from_str::<Value>(&response).unwrap()["outcome"], "cwd_not_allowed");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn creating_a_session_spawns_rpc_with_share_env_prompt_and_managed_marker() {
+    let _env = EnvGuard::lock(&["GENTLE_COMPANION_SESSION_PROGRAM"]);
+    let dir = scratch("create-test");
+    let program = write_fake_program(&dir);
+    unsafe { std::env::set_var("GENTLE_COMPANION_SESSION_PROGRAM", &program); }
+    let state = test_state();
+    let local = local_router(state.clone());
+    let root_dir = dir.join("projects");
+    std::fs::create_dir_all(root_dir.join("app")).unwrap();
+    let root = std::fs::canonicalize(&root_dir).unwrap();
+    let cwd = std::fs::canonicalize(root.join("app")).unwrap();
+    let (status, body) = put_settings(&state, json!({"sessionRoots": [root.to_string_lossy()], "maxManagedSessions": 1})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let body = json!({"cwd": cwd.to_string_lossy(), "name": "New session", "model": "openai/gpt-5", "prompt": "hello from companion"});
+    let (status, response) = call(&local, request("POST", "/api/sessions", Some(CONSOLE_ORIGIN), None)
+        .body(Body::from(body.to_string())).unwrap()).await;
+    assert_eq!(status, StatusCode::CREATED, "{response}");
+    let created: Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(created["outcome"], "created");
+    assert_eq!(created["cwd"], json!(cwd.to_string_lossy()));
+    let session_id = created["sessionId"].as_str().unwrap().to_string();
+    let pid = u32::try_from(created["pid"].as_u64().unwrap()).unwrap();
+    assert!(managed_sessions::process_alive(pid));
+    assert!(state.managed_sessions.lock().unwrap().contains(&session_id));
+    assert!(state.data_dir.join("locks").join(format!("{session_id}.lock")).exists());
+
+    let args_file = dir.join("args.txt");
+    let envs_file = dir.join("envs.txt");
+    let stdin_file = dir.join("stdin.txt");
+    eventually_condition("args, env and stdin written", async || {
+        let args = fs::read_to_string(&args_file).await.unwrap_or_default();
+        let envs = fs::read_to_string(&envs_file).await.unwrap_or_default();
+        let stdin = fs::read_to_string(&stdin_file).await.unwrap_or_default();
+        args.lines().any(|line| line == "--session-id")
+            && envs.lines().any(|line| line == "GENTLE_COMPANION_SHARE=1")
+            && stdin.contains("hello from companion")
+    }).await;
+    let args = fs::read_to_string(&args_file).await.unwrap();
+    let arg_lines: Vec<&str> = args.lines().collect();
+    assert!(arg_lines.iter().any(|line| *line == "--mode"));
+    assert!(arg_lines.iter().any(|line| *line == "rpc"));
+    assert!(arg_lines.iter().any(|line| *line == "--session-id"));
+    assert!(arg_lines.contains(&session_id.as_str()), "created id passed: {args}");
+    assert!(arg_lines.iter().any(|line| *line == "--name"));
+    assert!(arg_lines.contains(&"New session"));
+    assert!(arg_lines.iter().any(|line| *line == "--model"));
+    assert!(arg_lines.contains(&"openai/gpt-5"));
+    assert!(!arg_lines.iter().any(|line| *line == "--session"), "new sessions use --session-id, not --session: {args}");
+    let envs = fs::read_to_string(&envs_file).await.unwrap();
+    assert!(envs.lines().any(|line| line == "GENTLE_COMPANION_SHARE=1"));
+    assert!(envs.lines().any(|line| line == "GENTLE_COMPANION_AUTOSTART=0"));
+    assert!(envs.lines().any(|line| line == format!("GENTLE_COMPANION_URL=ws://{}", local_addr())));
+    assert!(envs.lines().any(|line| line == "GENTLE_COMPANION_DIALOG_TIMEOUT_SECONDS=600"));
+    let stdin = fs::read_to_string(&stdin_file).await.unwrap();
+    assert!(stdin.contains("\"id\":\"initial-prompt\""), "{stdin}");
+    assert!(stdin.contains("\"type\":\"prompt\""), "{stdin}");
+
+    // When the bridge registers, the snapshot carries managed:true and the list exposes it.
+    let address = serve(local.clone()).await;
+    let mut pi = ws_connect(address, &format!("/ws/bridge/{session_id}"), None, None).await.unwrap();
+    send_json(&mut pi, json!({"type":"register","session":{
+        "id": session_id, "remoteEnabled": true, "status": "idle", "pid": pid,
+        "cwd": cwd.to_string_lossy(), "name": "New session"
+    },"features":["settings"]})).await;
+    next_matching(&mut pi, |v| v["type"] == "settings").await;
+    assert_eq!(state.sessions.read().await[&session_id].snapshot["managed"], json!(true));
+    let (status, listing) = call(&local, get("/api/sessions", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let rows: Value = serde_json::from_str(&listing).unwrap();
+    assert_eq!(rows["sessions"].as_array().unwrap().iter().find(|row| row["id"] == session_id.as_str()).unwrap()["managed"], json!(true));
+
+    // The managed limit rejects another creation with the documented shape.
+    let (status, response) = call(&local, request("POST", "/api/sessions", Some(CONSOLE_ORIGIN), None)
+        .body(Body::from(body.to_string())).unwrap()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    let limited: Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(limited["code"], "managed_limit");
+    assert_eq!(limited["limit"], 1);
+
+    stop_session_process(&state, &session_id, pid).await.unwrap();
+}
+
+#[tokio::test]
+async fn pairing_grants_session_capability_and_the_device_panel_toggles_it() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+
+    let (status, body) = call(&local, request("POST", "/api/pairing/start", Some(CONSOLE_ORIGIN), None)
+        .body(Body::from(r#"{"sessionsCreate":true}"#)).unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let pairing: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(pairing["sessionsCreate"], true);
+    let (status, body) = call(&remote, post_json("/api/pairing/claim", Some(DEVICE_ORIGIN), json!({"invite": invite_of(&pairing), "deviceName": "Capable"}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let capable_id = serde_json::from_str::<Value>(&body).unwrap()["deviceId"].as_str().unwrap().to_string();
+
+    let pairing2 = start_pairing_via(&local).await;
+    assert_eq!(pairing2["sessionsCreate"], false);
+    let (status, body) = call(&remote, post_json("/api/pairing/claim", Some(DEVICE_ORIGIN), json!({"invite": invite_of(&pairing2), "deviceName": "Plain"}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let plain_id = serde_json::from_str::<Value>(&body).unwrap()["deviceId"].as_str().unwrap().to_string();
+
+    let (status, body) = call(&local, get("/api/devices", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let devices: Value = serde_json::from_str(&body).unwrap();
+    let view = |id: &str| devices["devices"].as_array().unwrap().iter().find(|d| d["id"] == id).cloned().unwrap();
+    assert_eq!(view(&capable_id)["sessionsCreate"], true);
+    assert_eq!(view(&plain_id)["sessionsCreate"], false);
+
+    let patch = |flag: bool| request("PATCH", &format!("/api/devices/{plain_id}"), Some(CONSOLE_ORIGIN), None)
+        .header("content-type", "application/json")
+        .body(Body::from(json!({"sessionsCreate": flag}).to_string())).unwrap();
+    let (status, body) = call(&local, patch(true)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let updated: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(updated["sessionsCreate"], true);
+    assert_eq!(state.devices.read().await.get(&plain_id).unwrap().sessions_create, true);
+    let (_, body) = call(&local, get("/api/devices", Some(CONSOLE_ORIGIN), None)).await;
+    let devices: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(devices["devices"].as_array().unwrap().iter().find(|d| d["id"] == plain_id.as_str()).unwrap()["sessionsCreate"], true);
+    let (status, _) = call(&local, patch(false)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(state.devices.read().await.get(&plain_id).unwrap().sessions_create, false);
+
+    let (status, _) = call(&local, request("PATCH", "/api/devices/missing", Some(CONSOLE_ORIGIN), None)
+        .header("content-type", "application/json").body(Body::from(r#"{"sessionsCreate":true}"#)).unwrap()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(&local, request("PATCH", &format!("/api/devices/{plain_id}"), Some(CONSOLE_ORIGIN), None)
+        .header("content-type", "application/json").body(Body::from(r#"{"sessionsCreate":"yes"}"#)).unwrap()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn device_session_creation_requires_capability_switch_and_roots() {
+    let _env = EnvGuard::lock(&["GENTLE_COMPANION_SESSION_PROGRAM"]);
+    let dir = scratch("device-create-test");
+    let program = write_fake_program(&dir);
+    unsafe { std::env::set_var("GENTLE_COMPANION_SESSION_PROGRAM", &program); }
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+    let (device_id, token) = pair(&state).await;
+    let root_dir = dir.join("projects");
+    std::fs::create_dir_all(root_dir.join("app")).unwrap();
+    let root = std::fs::canonicalize(&root_dir).unwrap();
+    let cwd = std::fs::canonicalize(root.join("app")).unwrap();
+    let outside_dir = scratch("device-outside");
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let outside = std::fs::canonicalize(&outside_dir).unwrap();
+    let (status, body) = put_settings(&state, json!({"sessionRoots": [root.to_string_lossy()]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let post_session = |cwd: &FsPath| request("POST", "/api/sessions", Some(DEVICE_ORIGIN), Some(&token))
+        .header("content-type", "application/json")
+        .body(Body::from(json!({"cwd": cwd.to_string_lossy()}).to_string())).unwrap();
+
+    // No capability yet -> 403 device_not_allowed even before the headless switch check.
+    let (status, body) = call(&remote, post_session(&cwd)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["outcome"], "device_not_allowed");
+
+    let (status, body) = call(&local, request("PATCH", &format!("/api/devices/{device_id}"), Some(CONSOLE_ORIGIN), None)
+        .header("content-type", "application/json").body(Body::from(r#"{"sessionsCreate":true}"#)).unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(&remote, post_session(&cwd)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["outcome"], "headless_disabled");
+
+    let (status, body) = put_settings(&state, json!({"allowHeadlessSessions": true})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(&remote, post_session(&outside)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["outcome"], "cwd_not_allowed");
+
+    let (status, body) = call(&remote, post_session(&cwd)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let created: Value = serde_json::from_str(&body).unwrap();
+    let pid = u32::try_from(created["pid"].as_u64().unwrap()).unwrap();
+    let session_id = created["sessionId"].as_str().unwrap().to_string();
+    stop_session_process(&state, &session_id, pid).await.unwrap();
+
+    // Reactivate/terminate on the device follow the same capability + switch gates.
+    state.devices.write().await.get_mut(&device_id).unwrap().sessions_create = false;
+    let (status, body) = call(&remote, reactivate_request("/api/sessions/missing/terminate", Some(DEVICE_ORIGIN), Some(&token), "{}")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["outcome"], "device_not_allowed");
+}
+
+
+#[tokio::test]
+async fn old_bridges_without_the_settings_capability_never_receive_settings() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let address = serve(local.clone()).await;
+    let mut old = ws_connect(address, "/ws/bridge/old-bridge", None, None).await.unwrap();
+    send_json(&mut old, json!({"type":"register","session":{"id":"old-bridge","remoteEnabled":true,"status":"idle"}})).await;
+    next_matching(&mut old, |v| v["type"] == "temp.files").await;
+    assert_no_frame(&mut old, 150, |v| v["type"] == "settings").await;
+    let (status, _) = call(&local, request("PUT", "/api/settings", Some(CONSOLE_ORIGIN), None)
+        .header("content-type", "application/json").body(Body::from(r#"{"dialogTimeoutSeconds":42}"#)).unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_no_frame(&mut old, 150, |v| v["type"] == "settings").await;
+
+    let mut new = ws_connect(address, "/ws/bridge/new-bridge", None, None).await.unwrap();
+    send_json(&mut new, json!({"type":"register","session":{"id":"new-bridge","remoteEnabled":true,"status":"idle"},"features":["settings"]})).await;
+    next_matching(&mut new, |v| v["type"] == "temp.files").await;
+    let settings = next_matching(&mut new, |v| v["type"] == "settings").await;
+    assert_eq!(settings["dialogTimeoutSeconds"], 42);
+    let (status, _) = call(&local, request("PUT", "/api/settings", Some(CONSOLE_ORIGIN), None)
+        .header("content-type", "application/json").body(Body::from(r#"{"dialogTimeoutSeconds":99}"#)).unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    let pushed = next_matching(&mut new, |v| v["type"] == "settings" && v["dialogTimeoutSeconds"] == 99).await;
+    assert_eq!(pushed["dialogTimeoutSeconds"], 99);
+}
+
+#[tokio::test]
+async fn a_reload_shutdown_does_not_end_the_session_and_old_bridges_are_ignored_too() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let address = serve(local.clone()).await;
+    let mut browser = ws_connect(address, "/ws/browser", Some(CONSOLE_ORIGIN), None).await.unwrap();
+    let pid = std::process::id();
+    let mut pi = bridge_snapshot(address, "reloading", json!({
+        "id": "reloading", "remoteEnabled": true, "status": "idle", "pid": pid
+    })).await;
+    next_matching(&mut browser, |v| v["type"] == "session.register").await;
+    send_json(&mut pi, json!({"type":"event","event":"session.shutdown","payload":{"type":"session_shutdown","reason":"reload"}})).await;
+    assert_no_frame(&mut browser, 150, |v| v["type"] == "session.update" && v["patch"]["status"] == "ended").await;
+    let snapshot = state.sessions.read().await["reloading"].snapshot.clone();
+    assert_eq!(snapshot["status"], "idle");
+    assert_eq!(snapshot["remoteEnabled"], true);
+    assert!(snapshot.get("endedAt").is_none());
+
+    // Closing the socket afterwards follows the normal lost-WS path: reconnecting, then
+    // disconnected_live while the process lives — never ended.
+    pi.close(None).await.unwrap();
+    next_matching(&mut browser, |v| v["patch"]["status"] == "reconnecting").await;
+    let epoch = state.reconnect_epochs.lock().await["reloading"].clone();
+    finish_bridge_disconnect(&state, "reloading", &epoch).await;
+    let patch = next_matching(&mut browser, |v| v["patch"]["status"] == "disconnected_live").await;
+    assert_eq!(patch["sessionId"], "reloading");
+    assert_eq!(state.sessions.read().await["reloading"].snapshot["status"], "disconnected_live");
+}
+
+#[tokio::test]
+async fn context_reports_device_session_capability_and_the_headless_switch() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+    let (device_id, token) = pair(&state).await;
+    state.settings.write().await.allow_headless_sessions = true;
+
+    let (status, body) = call(&remote, get("/api/context", Some(DEVICE_ORIGIN), Some(&token))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let context: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(context["sessionsCreate"], false);
+    assert_eq!(context["allowHeadlessSessions"], true);
+
+    state.devices.write().await.get_mut(&device_id).unwrap().sessions_create = true;
+    let (_, body) = call(&remote, get("/api/context", Some(DEVICE_ORIGIN), Some(&token))).await;
+    let context: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(context["sessionsCreate"], true);
+
+    let (_, body) = call(&local, get("/api/context", Some(CONSOLE_ORIGIN), None)).await;
+    let context: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(context["sessionsCreate"], true);
+    assert_eq!(context["allowHeadlessSessions"], true);
+
+    // Without the capability the 403 carries actionable instructions.
+    state.devices.write().await.get_mut(&device_id).unwrap().sessions_create = false;
+    let (status, body) = call(&remote, reactivate_request("/api/sessions/missing/terminate", Some(DEVICE_ORIGIN), Some(&token), "{}")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let answer: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(answer["outcome"], "device_not_allowed");
+    let message = answer["message"].as_str().unwrap();
+    assert!(message.contains("Puede abrir/reanudar sesiones"), "{message}");
+    assert!(message.contains("allowHeadlessSessions"), "{message}");
+}
+
+// ------------------------------------------------------- Phase 4: per-session device ACL
+
+async fn mention_origin(state: &AppState, session_id: &str, origin: &str) {
+    let mut log = state.activity.write().await;
+    log.record(session_id, json!({
+        "type": "event", "event": "assistant.delta",
+        "payload": { "kind": "text", "delta": format!("Serving {origin}") }
+    }));
+}
+
+async fn open_bridge_link(remote: &Router, token: &str, session_id: &str, origin: &str) -> (StatusCode, String) {
+    let request = request("POST", &format!("/api/sessions/{session_id}/bridge/endpoint"), Some(DEVICE_ORIGIN), Some(token))
+        .header("content-type", "application/json")
+        .body(Body::from(json!({"url": origin}).to_string())).unwrap();
+    call(remote, request).await
+}
+
+async fn put_session_devices(local: &Router, session_id: &str, body: Value) -> (StatusCode, String) {
+    let request = request("PUT", &format!("/api/sessions/{session_id}/devices"), Some(CONSOLE_ORIGIN), None)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string())).unwrap();
+    call(local, request).await
+}
+
+#[tokio::test]
+async fn session_acl_controls_device_visibility_routes_bridge_links_and_ws() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+    let address = serve(remote.clone()).await;
+    let (device_a, token_a) = pair(&state).await;
+    let (device_b, token_b) = pair(&state).await;
+    add_live_session(&state, "shared", true).await;
+    let origin = "http://localhost:3000";
+
+    let list_remote = |token: String| {
+        let remote = remote.clone();
+        async move {
+            let (status, body) = call(&remote, get("/api/sessions", Some(DEVICE_ORIGIN), Some(&token))).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            serde_json::from_str::<Value>(&body).unwrap()
+        }
+    };
+    let contains_shared = |listing: &Value| listing["sessions"].as_array().unwrap().iter().any(|row| row["id"] == "shared");
+
+    // mode all (default): both devices see it and can mint bridge links.
+    assert!(contains_shared(&list_remote(token_a.clone()).await));
+    assert!(contains_shared(&list_remote(token_b.clone()).await));
+    mention_origin(&state, "shared", origin).await;
+    let (status, body) = open_bridge_link(&remote, &token_a, "shared", origin).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let path_a: String = serde_json::from_str::<Value>(&body).unwrap()["path"].as_str().unwrap().to_string();
+    let (status, body) = open_bridge_link(&remote, &token_b, "shared", origin).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let path_b: String = serde_json::from_str::<Value>(&body).unwrap()["path"].as_str().unwrap().to_string();
+
+    let proto_a = format!("pi-companion, token.{token_a}");
+    let proto_b = format!("pi-companion, token.{token_b}");
+    let mut ws_a = ws_connect(address, "/ws/browser", Some(DEVICE_ORIGIN), Some(&proto_a)).await.unwrap();
+    let mut ws_b = ws_connect(address, "/ws/browser", Some(DEVICE_ORIGIN), Some(&proto_b)).await.unwrap();
+
+    // Console GET shape: mode, deviceIds and device names.
+    let (status, body) = call(&local, get("/api/sessions/shared/devices", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let devices_view: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(devices_view["mode"], "all");
+    assert_eq!(devices_view["deviceIds"], json!([]));
+    assert!(devices_view["devices"].as_array().unwrap().iter().any(|d| d["id"] == device_a.as_str() && d["name"].is_string()));
+
+    // Restrict to device A.
+    let (status, body) = put_session_devices(&local, "shared", json!({"deviceIds": [device_a]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let updated: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(updated["mode"], "selected");
+    assert_eq!(updated["deviceIds"], json!([device_a]));
+    assert_eq!(updated["revokedDeviceIds"], json!([device_b]));
+
+    // B is told to hide the session and its bridge link was revoked.
+    next_matching(&mut ws_b, |v| v["type"] == "session.removed" && v["sessionId"] == "shared").await;
+    assert_eq!(call(&remote, get(&path_b, Some("null"), None)).await.0, StatusCode::NOT_FOUND);
+    let (status, body) = open_bridge_link(&remote, &token_b, "shared", origin).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, body) = open_bridge_link(&remote, &token_a, "shared", origin).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // A still sees the session and receives its broadcast; B does not.
+    assert!(contains_shared(&list_remote(token_a.clone()).await));
+    assert!(!contains_shared(&list_remote(token_b.clone()).await));
+    let (status, _) = call(&remote, get("/api/sessions/shared/activity", Some(DEVICE_ORIGIN), Some(&token_b))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(&remote, get("/api/sessions/shared/files", Some(DEVICE_ORIGIN), Some(&token_b))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(&remote, get("/api/sessions/shared/activity", Some(DEVICE_ORIGIN), Some(&token_a))).await;
+    assert_eq!(status, StatusCode::OK);
+    broadcast(&state, json!({"type":"session.update","sessionId":"shared","patch":{"name":"visible to A"}}));
+    next_matching(&mut ws_a, |v| v["sessionId"] == "shared" && v["patch"]["name"] == "visible to A").await;
+    assert_no_frame(&mut ws_b, 150, |v| v["sessionId"] == "shared").await;
+    assert_no_frame(&mut ws_a, 100, |v| v["type"] == "session.removed" && v["sessionId"] == "shared").await;
+
+    // The console always sees it.
+    let (_, body) = call(&local, get("/api/sessions", Some(CONSOLE_ORIGIN), None)).await;
+    let console: Value = serde_json::from_str(&body).unwrap();
+    assert!(console["sessions"].as_array().unwrap().iter().any(|row| row["id"] == "shared"));
+
+    // Swap: only B allowed. A loses its old link and is told to hide the session.
+    let (status, body) = put_session_devices(&local, "shared", json!({"mode": "selected", "deviceIds": [device_b]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let swapped: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(swapped["revokedDeviceIds"], json!([device_a]));
+    next_matching(&mut ws_a, |v| v["type"] == "session.removed" && v["sessionId"] == "shared").await;
+    assert_eq!(call(&remote, get(&path_a, Some("null"), None)).await.0, StatusCode::NOT_FOUND);
+    assert!(contains_shared(&list_remote(token_b.clone()).await));
+    assert!(!contains_shared(&list_remote(token_a.clone()).await));
+
+    // Back to all: both see it again.
+    let (status, body) = put_session_devices(&local, "shared", json!({"mode": "all"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(contains_shared(&list_remote(token_a.clone()).await));
+    assert!(contains_shared(&list_remote(token_b.clone()).await));
+
+    // Invalid bodies / unknown ids / unknown session.
+    for invalid in [json!({"mode": "weird"}), json!({}), json!([]), json!({"deviceIds": ["not-a-device"]}), json!({"mode": "selected"})] {
+        let (status, body) = put_session_devices(&local, "shared", invalid.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}: {body}");
+    }
+    let (status, _) = put_session_devices(&local, "missing", json!({"mode": "all"})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Removing a device cleans its id from every grant and revokes its credential.
+    let (status, body) = put_session_devices(&local, "shared", json!({"deviceIds": [device_a, device_b]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let revoke = request("DELETE", &format!("/api/devices/{device_b}"), Some(CONSOLE_ORIGIN), None).body(Body::empty()).unwrap();
+    assert_eq!(call(&local, revoke).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(state.session_device_grants.read().await["shared"].device_ids, vec![device_a.clone()]);
+    let (status, _) = call(&remote, get("/api/sessions", Some(DEVICE_ORIGIN), Some(&token_b))).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn device_management_endpoints_respect_the_session_acl() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+    let (device_a, token_a) = pair(&state).await;
+    let (device_b, token_b) = pair(&state).await;
+    {
+        let mut devices = state.devices.write().await;
+        devices.get_mut(&device_a).unwrap().sessions_create = true;
+        devices.get_mut(&device_b).unwrap().sessions_create = true;
+    }
+    state.settings.write().await.allow_headless_sessions = true;
+    add_live_session(&state, "shared", true).await;
+    let (status, body) = put_session_devices(&local, "shared", json!({"deviceIds": [device_a]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // B (no access) cannot reactivate or terminate; both hide as not found.
+    let (status, body) = call(&remote, reactivate_request("/api/sessions/shared/reactivate", Some(DEVICE_ORIGIN), Some(&token_b), "{}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["outcome"], "not_found");
+    let (status, body) = call(&remote, reactivate_request("/api/sessions/shared/terminate", Some(DEVICE_ORIGIN), Some(&token_b), "{}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    // A (allowed) passes the ACL gate; reactivating an idle shared session answers already_shared.
+    let (status, body) = call(&remote, reactivate_request("/api/sessions/shared/reactivate", Some(DEVICE_ORIGIN), Some(&token_a), "{}")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["outcome"], "already_shared");
+    let (status, body) = call(&remote, reactivate_request("/api/sessions/shared/terminate", Some(DEVICE_ORIGIN), Some(&token_a), "{}")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["outcome"], "not_managed");
 }

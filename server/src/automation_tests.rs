@@ -114,12 +114,12 @@ async fn automation_session_allows_answers_only_and_rejects_upload() {
         forward_browser_command(
             &state,
             &json!({"sessionId":"automation","command":{"type":kind}}).to_string(),
-            false,
+            None,
         )
         .await;
         assert!(rx.try_recv().is_err());
     }
-    forward_browser_command(&state,&json!({"sessionId":"automation","command":{"type":"ask_answer","requestId":"r","answers":{}}}).to_string(),false).await;
+    forward_browser_command(&state,&json!({"sessionId":"automation","command":{"type":"ask_answer","requestId":"r","answers":{}}}).to_string(),None).await;
     assert_eq!(rx.recv().await.unwrap()["command"]["type"], "ask_answer");
     assert_eq!(
         call(

@@ -29,7 +29,7 @@
   let visual = $state<HTMLDivElement | null>(null);
   let DotField = $state<Component<any> | null>(null);
 
-  const live = $derived(companion.sessions.filter((session) => session.status !== 'stopped'));
+  const live = $derived(companion.sessions.filter((session) => session.status !== 'ended'));
   /**
    * Sessions where the person reading has to do something, whichever machine asked.
    *
@@ -87,7 +87,7 @@
     ...(companion.isAdmin
       ? [
           { label: t('stat.devices.label'), value: companion.devices.length, hint: connected ? t('stat.devices.hint.online', { count: connected }) : companion.devices.length ? t('stat.devices.hint.none') : t('stat.devices.hint.no'), icon: 'devices' as IconName, href: '/devices' },
-          { label: t('stat.phone.label'), value: companion.sessions.filter((s) => s.remoteEnabled && s.status !== 'stopped').length, hint: t('stat.phone.hint'), icon: 'link' as IconName, href: '/sessions' }
+          { label: t('stat.phone.label'), value: companion.sessions.filter((s) => s.remoteEnabled && s.status !== 'ended').length, hint: t('stat.phone.hint'), icon: 'link' as IconName, href: '/sessions' }
         ]
       : [])
   ]);

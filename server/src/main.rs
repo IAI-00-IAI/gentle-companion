@@ -9,6 +9,7 @@ mod federation_states;
 mod usage;
 mod automation;
 mod assets;
+mod managed_sessions;
 mod bridge;
 mod config;
 mod env_names;
@@ -318,6 +319,23 @@ const CODE_FAILURE_LIMIT: usize = 10;
 const MAX_FEDERATED_TEXT_BYTES: usize = 32 * 1024;
 const BROWSER_RECEIPT_CAPACITY: usize = 64;
 const BRIDGE_RECONNECT_GRACE: Duration = Duration::from_secs(30);
+
+/// Session states in which no live Pi connection can accept prompts or commands.
+/// Includes the legacy `stopped`/`disconnected` values old bridges and old records may carry.
+fn session_status_is_live(status: Option<&str>) -> bool {
+    !matches!(status, Some("sharing_off" | "reconnecting" | "disconnected_live" | "ended" | "stopped" | "disconnected"))
+}
+
+/// Session states that may be archived/removed without a live Pi process behind them.
+fn session_status_is_detached(status: Option<&str>) -> bool {
+    matches!(status, Some("sharing_off" | "ended" | "stopped" | "disconnected"))
+}
+
+/// Whether the OS still has `pid` running. Used only for local Pi bridge sessions, whose
+/// pid comes in the bridge snapshot.
+fn process_alive(pid: u32) -> bool {
+    managed_sessions::process_alive(pid)
+}
 const CODE_FAILURE_WINDOW_SECS: u64 = 600;
 
 use config::{Settings, StoredDevice};
@@ -333,6 +351,8 @@ struct Kick {
 struct AppState {
     automations: Arc<Mutex<automation::Store>>,
     sessions: Arc<RwLock<HashMap<String, Session>>>,
+    /// Headless RPC sessions the daemon manages (spawned or resumed for companion).
+    managed_sessions: Arc<std::sync::Mutex<managed_sessions::ManagedStore>>,
     /// Identity of each disconnected epoch; lock after sessions to fence cleanup.
     reconnect_epochs: Arc<Mutex<HashMap<String, Arc<()>>>>,
     files: Arc<RwLock<HashMap<String, Vec<TempFile>>>>,
@@ -359,6 +379,13 @@ struct AppState {
     /// Times of recent wrong **federation authorization** attempts, for the same reason.
     federation_code_failures: Arc<Mutex<Vec<u64>>>,
     devices: Arc<RwLock<HashMap<String, StoredDevice>>>,
+    /// Capabilities each live bridge announced in its register (e.g. "settings").
+    bridge_features: Arc<RwLock<HashMap<String, Vec<String>>>>,
+    /// Per-session device visibility allowlists (absent = all paired devices).
+    session_device_grants: Arc<RwLock<HashMap<String, config::SessionDeviceGrant>>>,
+    /// Targeted messages for one paired device's WebSocket (e.g. hiding a session whose
+    /// access was revoked without disturbing other devices or the console).
+    device_messages: broadcast::Sender<(String, Value)>,
     /// Open paired-device sockets per device id.
     device_connections: Arc<RwLock<HashMap<String, usize>>>,
     settings: Arc<RwLock<Settings>>,
@@ -428,7 +455,9 @@ impl AppState {
     fn new(persisted: config::Persisted, temp_root: PathBuf, data_dir: PathBuf, env_public_url: Option<String>, extra_origins: Vec<String>) -> Self {
         let settings = persisted.settings.validate().unwrap_or_default();
         let devices = persisted.devices.into_iter().map(|d| (d.id.clone(), d)).collect();
+        let session_device_grants = persisted.session_device_grants;
         let (browser_tx, _) = broadcast::channel(1024);
+        let (device_messages, _) = broadcast::channel(64);
         let (kick_tx, _) = broadcast::channel(64);
         let (shutdown_tx, _) = broadcast::channel(2);
         // A daemon without an identity cannot federate, but sessions and pairing must not
@@ -446,6 +475,7 @@ impl AppState {
         Self {
             automations: Arc::new(Mutex::new(automation::Store::default())),
             sessions: Arc::new(RwLock::new(HashMap::new())),
+            managed_sessions: Arc::new(std::sync::Mutex::new(managed_sessions::ManagedStore::new(&data_dir))),
             reconnect_epochs: Arc::new(Mutex::new(HashMap::new())),
             files: Arc::new(RwLock::new(HashMap::new())),
             activity: Arc::new(RwLock::new(activity::ActivityStore::default())),
@@ -459,6 +489,9 @@ impl AppState {
             code_failures: Arc::new(Mutex::new(Vec::new())),
             federation_code_failures: Arc::new(Mutex::new(Vec::new())),
             devices: Arc::new(RwLock::new(devices)),
+            bridge_features: Arc::new(RwLock::new(HashMap::new())),
+            session_device_grants: Arc::new(RwLock::new(session_device_grants)),
+            device_messages,
             device_connections: Arc::new(RwLock::new(HashMap::new())),
             settings: Arc::new(RwLock::new(settings)),
             tailcat: Arc::new(RwLock::new(tailcat::TailcatManager::new())),
@@ -510,6 +543,8 @@ struct TempFile {
 #[derive(Clone)]
 struct PairingInvite {
     expires_at: u64,
+    /// Whether the device being paired may create, resume and terminate sessions.
+    sessions_create: bool,
     /// The short code shown next to the QR, normalized (8 uppercase hex chars).
     code: String,
     /// The single operation this invitation authorizes, when it is not a pairing.
@@ -558,6 +593,7 @@ struct DeviceView {
     user_agent: String,
     connected: bool,
     connections: usize,
+    sessions_create: bool,
 }
 
 #[derive(Deserialize)]
@@ -597,6 +633,9 @@ struct PairingResponse {
     /// Device port encoded next to the tunnel address; 0 means the default port.
     #[serde(rename = "tunnelPort")]
     tunnel_port: u16,
+    /// Whether the invitation grants the device the sessions capability.
+    #[serde(rename = "sessionsCreate")]
+    sessions_create: bool,
 }
 
 #[derive(Serialize)]
@@ -789,6 +828,11 @@ async fn main() {
     // the same configured/default agent home, independently.
     eprintln!("gentle-companion-server: state under {}", state.data_dir.display());
 
+    // Resume the headless sessions that were running when the daemon last stopped.
+    // Spawned after both listeners are bound so the restarted bridges can register at once.
+    let resume_state = state.clone();
+    tokio::spawn(async move { auto_resume_managed(&resume_state).await; });
+
     // Small, latency-sensitive frames (questions, answers, deltas): disable Nagle.
     let (local_result, remote_result) = tokio::join!(
         axum::serve(local_listener.tap_io(|tcp| { let _ = tcp.set_nodelay(true); }), local)
@@ -796,6 +840,9 @@ async fn main() {
         axum::serve(remote_listener.tap_io(|tcp| { let _ = tcp.set_nodelay(true); }), remote)
             .with_graceful_shutdown(async move { let _ = remote_shutdown.recv().await; })
     );
+    // The persisted managed list is a restart plan: keep it even while the exited children
+    // are reaped, so the next daemon start resumes the same sessions.
+    state.managed_sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).mark_restarting();
     automation::cancel_all(&state).await;
     stop_tailcat(&state).await;
     stop_portal(&state).await;
@@ -1890,7 +1937,7 @@ async fn federation_sessions(
         .filter(|(_, session)| {
             session.command_tx.is_some()
                 && session.snapshot.get("readOnly").and_then(serde_json::Value::as_bool) != Some(true)
-                && !matches!(session.snapshot.get("status").and_then(serde_json::Value::as_str), Some("stopped" | "disconnected" | "reconnecting"))
+                && session_status_is_live(session.snapshot.get("status").and_then(serde_json::Value::as_str))
         })
         .map(|(id, _)| id.clone())
         .collect();
@@ -3497,9 +3544,12 @@ fn local_router(state: AppState) -> Router {
         .route("/cert.pem", get(serve_tls_certificate))
         .merge(automation::router(false))
         .route("/api/context", get(local_context))
-        .route("/api/sessions", get(list_sessions))
+        .route("/api/sessions", get(list_sessions).post(create_session_local))
         .route("/api/sessions/{session_id}", delete(delete_session_local))
         .route("/api/sessions/{session_id}/activity", get(session_activity))
+        .route("/api/sessions/{session_id}/reactivate", post(reactivate_local))
+        .route("/api/sessions/{session_id}/terminate", post(terminate_local))
+        .route("/api/sessions/{session_id}/devices", get(get_session_devices).put(put_session_devices))
         .route("/api/sessions/{session_id}/files", get(list_files).post(upload_file))
         .route("/api/sessions/{session_id}/files/{file_id}", get(download_file_local).delete(delete_file_local))
         .route("/api/sessions/{session_id}/bridge/file", post(bridge::fetch_file_local))
@@ -3508,7 +3558,7 @@ fn local_router(state: AppState) -> Router {
         .route("/api/sessions/{session_id}/bridge/endpoint/renew", post(bridge::renew_endpoint_local))
         .route("/api/pairing/start", post(start_pairing))
         .route("/api/devices", get(list_devices))
-        .route("/api/devices/{device_id}", delete(revoke_device))
+        .route("/api/devices/{device_id}", delete(revoke_device).patch(update_device_capability))
         .route("/api/devices/{device_id}/disconnect", post(disconnect_device))
         .route("/api/settings", get(get_settings).put(put_settings))
         // The console's own view of the federation registry: it lists without measuring,
@@ -3628,9 +3678,11 @@ fn remote_router(state: AppState) -> Router {
                 .route_layer(middleware::from_fn_with_state(state.clone(), require_device_token)),
         )
         .route("/api/pairing/claim", post(claim_pairing))
-        .route("/api/sessions", get(list_sessions_remote))
+        .route("/api/sessions", get(list_sessions_remote).post(create_session_remote))
         .route("/api/sessions/{session_id}", delete(delete_session_remote))
         .route("/api/sessions/{session_id}/activity", get(session_activity_remote))
+        .route("/api/sessions/{session_id}/reactivate", post(reactivate_remote))
+        .route("/api/sessions/{session_id}/terminate", post(terminate_remote))
         .route("/api/sessions/{session_id}/files", get(list_files_remote).post(upload_file_remote))
         .route("/api/sessions/{session_id}/files/{file_id}", get(download_file_remote).delete(delete_file_remote))
         .route("/api/sessions/{session_id}/bridge/file", post(bridge::fetch_file_remote))
@@ -4838,7 +4890,7 @@ async fn api_federation_authorize(State(state): State<AppState>, Json(request): 
         pairings.retain(|_, invite| invite.expires_at >= now);
         pairings.insert(
             Uuid::new_v4().simple().to_string(),
-            PairingInvite { expires_at, code: compact[0..8].to_string(), operation: Some(operation) },
+            PairingInvite { expires_at, sessions_create: false, code: compact[0..8].to_string(), operation: Some(operation) },
         );
     }
     Ok(Json(serde_json::json!({
@@ -5099,16 +5151,36 @@ async fn bridge_enabled(state: &AppState) -> bool {
 }
 
 async fn local_context(State(state): State<AppState>) -> Json<Value> {
-    Json(serde_json::json!({ "remote": false, "version": VERSION, "build": build_line(), "pid": std::process::id(), "uploadPolicy": upload_policy(&state).await, "bridgeEnabled": bridge_enabled(&state).await }))
+    let allow_headless = state.settings.read().await.allow_headless_sessions;
+    Json(serde_json::json!({
+        "remote": false, "version": VERSION, "build": build_line(), "pid": std::process::id(),
+        "uploadPolicy": upload_policy(&state).await, "bridgeEnabled": bridge_enabled(&state).await,
+        "sessionsCreate": true, "allowHeadlessSessions": allow_headless
+    }))
 }
 
-async fn remote_context(State(state): State<AppState>) -> Json<Value> {
+async fn remote_context(State(state): State<AppState>, headers: HeaderMap) -> Json<Value> {
     // Tunnel status rides the boot context so a phone opening the client sees the
     // live indicator immediately, not only after the next tunnel state change.
     let enabled = state.settings.read().await.tailcat_enabled;
     let status = state.tailcat.read().await.status(enabled);
     let https_port = state.tls_port.load(std::sync::atomic::Ordering::Relaxed);
-    let mut context = serde_json::json!({ "remote": true, "version": VERSION, "build": build_line(), "uploadPolicy": upload_policy(&state).await, "bridgeEnabled": bridge_enabled(&state).await, "tailcatStatus": { "enabled": status.enabled, "running": status.running, "address": "", "port": status.port, "error": status.error } });
+    let allow_headless = state.settings.read().await.allow_headless_sessions;
+    // The caller's own session capability, so the UI can disable "Reactivar"/"Nueva sesión"
+    // with the reason instead of offering a button that answers 403.
+    let sessions_create = match bearer_token(&headers) {
+        Ok(token) => match authorize_device(&state, token).await {
+            Ok(device_id) => state.devices.read().await.get(&device_id).is_some_and(|device| device.sessions_create),
+            Err(_) => false,
+        },
+        Err(_) => false,
+    };
+    let mut context = serde_json::json!({
+        "remote": true, "version": VERSION, "build": build_line(),
+        "uploadPolicy": upload_policy(&state).await, "bridgeEnabled": bridge_enabled(&state).await,
+        "sessionsCreate": sessions_create, "allowHeadlessSessions": allow_headless,
+        "tailcatStatus": { "enabled": status.enabled, "running": status.running, "address": "", "port": status.port, "error": status.error }
+    });
     if https_port != 0 {
         context["httpsPort"] = serde_json::json!(https_port);
     }
@@ -5130,10 +5202,15 @@ async fn public_url(state: &AppState) -> String {
 }
 
 /// Write settings and device registry to disk. Failures are logged, not fatal.
+fn bridge_supports(features: Option<&Vec<String>>, feature: &str) -> bool {
+    features.is_some_and(|features| features.iter().any(|candidate| candidate == feature))
+}
+
 async fn persist(state: &AppState) {
     let snapshot = config::Persisted {
         settings: state.settings.read().await.clone(),
         devices: state.devices.read().await.values().cloned().collect(),
+        session_device_grants: state.session_device_grants.read().await.clone(),
     };
     if let Err(error) = config::save(&state.data_dir, &snapshot).await {
         tracing::warn!("could not save state: {error}");
@@ -5162,7 +5239,7 @@ async fn fresh_pairing_qr(state: &AppState, settings: &Settings, fragment: Optio
         let mut pairings = state.pairings.write().await;
         let now = now_secs();
         pairings.retain(|_, invite| invite.expires_at >= now);
-        pairings.insert(token.clone(), PairingInvite { expires_at, code: compact[0..8].to_string(), operation: None });
+        pairings.insert(token.clone(), PairingInvite { expires_at, sessions_create: false, code: compact[0..8].to_string(), operation: None });
     }
     let mut url = format!("{}/pair?invite={}", pairing_base(state).await, token);
     if let Some(fragment) = fragment {
@@ -5304,6 +5381,13 @@ fn merge_settings(mut current: Settings, patch: &Value) -> Result<Settings, Stri
             "tlsSelfSigned" => current.tls_self_signed = bool_field(key, value)?,
             "federationEnabled" => current.federation_enabled = bool_field(key, value)?,
             "federationDefaultLevel" => current.federation_default_level = string_field(key, value)?,
+            "allowHeadlessSessions" => current.allow_headless_sessions = bool_field(key, value)?,
+            "dialogTimeoutSeconds" => current.dialog_timeout_seconds = u64_field(key, value)?,
+            "maxManagedSessions" => {
+                let value = u64_field(key, value)?;
+                current.max_managed_sessions = usize::try_from(value).map_err(|_| format!("{key} is too large."))?;
+            }
+            "sessionRoots" => current.session_roots = normalize_session_roots(value)?,
             other => return Err(format!("Unknown setting: {other}")),
         }
     }
@@ -5433,6 +5517,16 @@ async fn put_settings(
         stop_ssh(&state).await;
     }
     persist(&state).await;
+    {
+        let message = serde_json::json!({ "type": "settings", "dialogTimeoutSeconds": valid.dialog_timeout_seconds });
+        let features = state.bridge_features.read().await.clone();
+        let sessions = state.sessions.read().await;
+        for (id, session) in sessions.iter() {
+            if bridge_supports(features.get(id), "settings") {
+                if let Some(tx) = &session.command_tx { let _ = tx.send(message.clone()); }
+            }
+        }
+    }
     broadcast(&state, serde_json::json!({ "type": "settings.update" }));
     Ok(get_settings(State(state)).await)
 }
@@ -5459,19 +5553,25 @@ async fn list_sessions_remote(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> ApiResult<Json<SessionsResponse>> {
-    authorize_device(&state, bearer_token(&headers)?).await?;
-    let sessions = state
-        .sessions
-        .read()
-        .await
-        .values()
-        .filter(|s| s.snapshot.get("remoteEnabled").and_then(Value::as_bool) == Some(true))
-        .map(|s| s.snapshot.clone())
-        .collect();
+    let device_id = authorize_device(&state, bearer_token(&headers)?).await?;
+    let grants = state.session_device_grants.read().await.clone();
+    let sessions = {
+        let active = state.sessions.read().await;
+        active.iter()
+            .filter(|(id, session)| {
+                session.snapshot.get("remoteEnabled").and_then(Value::as_bool) == Some(true)
+                    && grant_allows(grants.get(*id), &device_id)
+            })
+            .map(|(_, session)| session.snapshot.clone())
+            .collect()
+    };
     let mut usage_snapshots = state.usage.lock().await.snapshots(true);
-    // Re-check current sharing flags even if an update has not reached the cache yet.
+    // Re-check current sharing flags and the session ACL even if an update has not reached the cache yet.
     let current = state.sessions.read().await;
-    usage_snapshots.retain(|s| current.get(&s.id).is_none_or(|live| live.snapshot["remoteEnabled"] == true));
+    usage_snapshots.retain(|snapshot| {
+        grant_allows(grants.get(&snapshot.id), &device_id)
+            && current.get(&snapshot.id).is_none_or(|live| live.snapshot["remoteEnabled"] == true)
+    });
     Ok(Json(SessionsResponse { sessions, usage_snapshots }))
 }
 
@@ -5480,7 +5580,8 @@ async fn delete_session_local(State(state): State<AppState>, Path(session_id): P
 }
 
 async fn delete_session_remote(State(state): State<AppState>, Path(session_id): Path<String>, headers: HeaderMap) -> ApiResult<StatusCode> {
-    authorize_device(&state, bearer_token(&headers)?).await?;
+    let device_id = authorize_device(&state, bearer_token(&headers)?).await?;
+    require_remote_session_for_device(&state, &device_id, &session_id).await?;
     delete_session(&state, &session_id, true).await
 }
 
@@ -5493,7 +5594,7 @@ async fn delete_session(state: &AppState, session_id: &str, remote: bool) -> Api
         return Err((StatusCode::FORBIDDEN, "Remote control is disabled for this session.".into()));
     }
     let status = session.snapshot.get("status").and_then(Value::as_str);
-    if session.command_tx.is_some() || !matches!(status, Some("stopped" | "disconnected")) {
+    if session.command_tx.is_some() || !session_status_is_detached(status) {
         return Err((StatusCode::CONFLICT, "Only disconnected sessions can be archived; active and idle sessions cannot be removed.".into()));
     }
     let remote_enabled = session.snapshot.get("remoteEnabled").and_then(Value::as_bool) == Some(true);
@@ -5518,7 +5619,7 @@ async fn auto_archive(state: &AppState) {
     let cutoff = now_secs().saturating_sub(7 * 24 * 60 * 60);
     let mut sessions = state.sessions.write().await;
     let ids: Vec<String> = sessions.iter().filter(|(_,s)| s.command_tx.is_none()
-        && matches!(s.snapshot.get("status").and_then(Value::as_str), Some("stopped" | "disconnected"))
+        && session_status_is_detached(s.snapshot.get("status").and_then(Value::as_str))
         && s.snapshot.get("disconnectedAt").and_then(Value::as_u64).is_some_and(|at| at < cutoff))
         .map(|(id,_)| id.clone()).collect();
     for id in ids {
@@ -5547,6 +5648,7 @@ async fn list_devices(State(state): State<AppState>) -> Json<DevicesResponse> {
                 user_agent: device.user_agent.clone(),
                 connected: open > 0,
                 connections: open,
+                sessions_create: device.sessions_create,
             }
         })
         .collect();
@@ -5554,7 +5656,250 @@ async fn list_devices(State(state): State<AppState>) -> Json<DevicesResponse> {
     Json(DevicesResponse { devices })
 }
 
-async fn start_pairing(State(state): State<AppState>) -> ApiResult<Json<PairingResponse>> {
+fn is_system_root(path: &FsPath) -> bool {
+    #[cfg(unix)]
+    { path.components().count() <= 2 }
+    #[cfg(not(unix))]
+    { path.parent().is_none() || path.components().count() <= 2 }
+}
+
+/// Validate and canonicalize the session roots setting.
+fn normalize_session_roots(value: &Value) -> Result<Vec<String>, String> {
+    let list = value.as_array().ok_or_else(|| "sessionRoots must be a list.".to_string())?;
+    if list.len() > 64 {
+        return Err("sessionRoots may list at most 64 directories.".into());
+    }
+    let mut roots: Vec<String> = Vec::new();
+    for entry in list {
+        let raw = entry.as_str().ok_or_else(|| "sessionRoots must contain paths as strings.".to_string())?.trim();
+        if raw.is_empty() {
+            return Err("sessionRoots cannot contain an empty path.".into());
+        }
+        let path = FsPath::new(raw);
+        if !path.is_absolute() {
+            return Err(format!("Session roots must be absolute paths: {raw}"));
+        }
+        let canonical = std::fs::canonicalize(path).map_err(|_| format!("Session root does not exist: {raw}"))?;
+        if !canonical.is_dir() {
+            return Err(format!("Session root is not a directory: {raw}"));
+        }
+        if is_system_root(&canonical) {
+            return Err(format!("A system root cannot be a session root: {raw}"));
+        }
+        let text = canonical.to_string_lossy().to_string();
+        if !roots.contains(&text) {
+            roots.push(text);
+        }
+    }
+    Ok(roots)
+}
+
+/// Canonicalize a requested working directory and check it sits under one of the
+/// configured session roots (component-wise containment; symlinks are resolved first).
+fn session_cwd_allowed(settings: &Settings, raw: &str) -> Result<PathBuf, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("Working directory is required.".into());
+    }
+    let path = FsPath::new(raw);
+    if !path.is_absolute() {
+        return Err("Working directory must be an absolute path.".into());
+    }
+    let canonical = std::fs::canonicalize(path).map_err(|_| "The working directory does not exist.".to_string())?;
+    if !canonical.is_dir() {
+        return Err("The working directory is not a directory.".into());
+    }
+    if is_system_root(&canonical) {
+        return Err("The working directory is a system root and cannot host a session.".into());
+    }
+    if settings.session_roots.is_empty() {
+        return Err("No session roots are configured. Add allowed directories in Settings.".into());
+    }
+    let allowed = settings.session_roots.iter().any(|root| {
+        std::fs::canonicalize(root).map(|root| canonical.starts_with(&root)).unwrap_or(false)
+    });
+    if !allowed {
+        return Err("The working directory is outside the configured session roots.".into());
+    }
+    Ok(canonical)
+}
+
+async fn update_device_capability(
+    State(state): State<AppState>,
+    Path(device_id): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let Some(object) = body.as_object() else {
+        return Err((StatusCode::BAD_REQUEST, "Body must be a JSON object.".into()));
+    };
+    let Some(value) = object.get("sessionsCreate") else {
+        return Err((StatusCode::BAD_REQUEST, "sessionsCreate is required.".into()));
+    };
+    let flag = bool_field("sessionsCreate", value).map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    {
+        let mut devices = state.devices.write().await;
+        let Some(device) = devices.get_mut(&device_id) else {
+            return Err((StatusCode::NOT_FOUND, "Device not found.".into()));
+        };
+        device.sessions_create = flag;
+    }
+    persist(&state).await;
+    broadcast(&state, serde_json::json!({ "type": "devices.update" }));
+    Ok(Json(serde_json::json!({ "deviceId": device_id, "sessionsCreate": flag })))
+}
+
+async fn device_management_allowed(state: &AppState, device_id: &str, session_id: Option<&str>) -> Result<(), Response> {
+    let allowed = state.devices.read().await.get(device_id).is_some_and(|device| device.sessions_create);
+    if !allowed {
+        let mut body = json!({
+            "outcome": "device_not_allowed",
+            "code": "sessions_create_required",
+            "message": "This device is not allowed to create, resume or terminate sessions. Enable \"Puede abrir/reanudar sesiones\" for this device in the devices panel on the computer, and turn on \"allowHeadlessSessions\" (Permitir sesiones headless) in Settings → Sessions."
+        });
+        if let Some(id) = session_id { body["sessionId"] = json!(id); }
+        return Err(json_reply(StatusCode::FORBIDDEN, body));
+    }
+    if !state.settings.read().await.allow_headless_sessions {
+        let mut body = json!({
+            "outcome": "headless_disabled",
+            "message": "Headless sessions are disabled. Turn on allowHeadlessSessions in Settings to manage sessions from a device."
+        });
+        if let Some(id) = session_id { body["sessionId"] = json!(id); }
+        return Err(json_reply(StatusCode::FORBIDDEN, body));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct CreateSessionRequest {
+    cwd: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    prompt: Option<String>,
+}
+
+async fn create_session_local(State(state): State<AppState>, body: axum::body::Bytes) -> Response {
+    create_session(state, &body).await
+}
+
+async fn create_session_remote(State(state): State<AppState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    let device_id = match bearer_token(&headers) {
+        Ok(token) => match authorize_device(&state, token).await {
+            Ok(id) => id,
+            Err((status, message)) => return json_reply(status, json!({ "outcome": "unauthorized", "message": message })),
+        },
+        Err((status, message)) => return json_reply(status, json!({ "outcome": "unauthorized", "message": message })),
+    };
+    if let Err(response) = device_management_allowed(&state, &device_id, None).await {
+        return response;
+    }
+    create_session(state, &body).await
+}
+
+async fn create_session(state: AppState, body: &[u8]) -> Response {
+    let request: CreateSessionRequest = match serde_json::from_slice(body) {
+        Ok(request) => request,
+        Err(error) => return json_reply(StatusCode::BAD_REQUEST, json!({ "outcome": "bad_request", "message": format!("Invalid JSON body: {error}") })),
+    };
+    let name = match request.name.as_deref().map(str::trim) {
+        Some("") | None => None,
+        Some(name) => {
+            if name.chars().count() > 120 || name.chars().any(char::is_control) {
+                return json_reply(StatusCode::BAD_REQUEST, json!({ "outcome": "bad_request", "message": "Session name must be at most 120 characters without control characters." }));
+            }
+            Some(name.to_string())
+        }
+    };
+    let model = match request.model.as_deref().map(str::trim) {
+        Some("") | None => None,
+        Some(model) => {
+            if model.len() > 160 || !model.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '/' | '@')) {
+                return json_reply(StatusCode::BAD_REQUEST, json!({ "outcome": "bad_request", "message": "Invalid model pattern." }));
+            }
+            Some(model.to_string())
+        }
+    };
+    if request.prompt.as_ref().is_some_and(|prompt| prompt.len() > 100_000) {
+        return json_reply(StatusCode::BAD_REQUEST, json!({ "outcome": "bad_request", "message": "Prompt is too large." }));
+    }
+    let settings = state.settings.read().await.clone();
+    let cwd = match session_cwd_allowed(&settings, &request.cwd) {
+        Ok(cwd) => cwd,
+        Err(message) => return json_reply(StatusCode::FORBIDDEN, json!({ "outcome": "cwd_not_allowed", "message": message })),
+    };
+    if state.managed_sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).count() >= settings.max_managed_sessions {
+        return json_reply(StatusCode::CONFLICT, json!({
+            "outcome": "managed_limit", "code": "managed_limit", "limit": settings.max_managed_sessions,
+            "message": format!("The managed session limit ({}) is reached.", settings.max_managed_sessions)
+        }));
+    }
+    let session_id = Uuid::new_v4().to_string();
+    let record = managed_sessions::ManagedRecord {
+        session_id: session_id.clone(),
+        session_file: String::new(),
+        cwd: cwd.to_string_lossy().to_string(),
+        name: name.clone(),
+        started_at: now_secs(),
+        pid: 0,
+        create: true,
+        model: model.clone(),
+    };
+    let spec = managed_sessions::SpawnSpec {
+        program: managed_sessions::session_program(),
+        daemon_url: format!("ws://{}", local_addr()),
+        dialog_timeout_seconds: settings.dialog_timeout_seconds,
+    };
+    let on_exit = managed_exit_callback(&state);
+    let spawned = match managed_sessions::spawn(&state.managed_sessions, record, Some(on_exit), &spec, settings.max_managed_sessions) {
+        Ok(spawned) => spawned,
+        Err(error) => {
+            let (code, outcome) = match &error {
+                managed_sessions::SpawnError::AlreadyManaged => (StatusCode::CONFLICT, "already_managed"),
+                managed_sessions::SpawnError::Locked => (StatusCode::CONFLICT, "session_locked"),
+                managed_sessions::SpawnError::LimitReached(_) => (StatusCode::CONFLICT, "managed_limit"),
+                managed_sessions::SpawnError::Spawn(_) => (StatusCode::BAD_GATEWAY, "spawn_failed"),
+            };
+            let mut payload = json!({ "outcome": outcome, "message": error.message() });
+            if let managed_sessions::SpawnError::LimitReached(limit) = &error {
+                payload["code"] = json!("managed_limit");
+                payload["limit"] = json!(limit);
+            }
+            return json_reply(code, payload);
+        }
+    };
+    if let Some(prompt) = request.prompt.filter(|prompt| !prompt.trim().is_empty()) {
+        let line = json!({ "id": "initial-prompt", "type": "prompt", "message": prompt }).to_string();
+        if let Err(message) = managed_sessions::send_rpc_line(&state.managed_sessions, &session_id, &line).await {
+            let _ = stop_session_process(&state, &session_id, spawned.pid).await;
+            return json_reply(StatusCode::BAD_GATEWAY, json!({
+                "sessionId": session_id, "outcome": "prompt_failed", "message": message
+            }));
+        }
+    }
+    tracing::info!(session_id = %session_id, pid = spawned.pid, cwd = %cwd.display(), "created managed headless session");
+    json_reply(StatusCode::CREATED, json!({
+        "sessionId": session_id, "outcome": "created", "pid": spawned.pid, "cwd": cwd.to_string_lossy()
+    }))
+}
+
+#[derive(Deserialize, Default)]
+struct PairingStartRequest {
+    #[serde(default, rename = "sessionsCreate")]
+    sessions_create: bool,
+}
+
+async fn start_pairing(
+    State(state): State<AppState>,
+    body: axum::body::Bytes,
+) -> ApiResult<Json<PairingResponse>> {
+    let request: PairingStartRequest = if body.is_empty() {
+        PairingStartRequest::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|error| (StatusCode::BAD_REQUEST, format!("Invalid pairing request: {error}")))?
+    };
     let token = Uuid::new_v4().simple().to_string() + &Uuid::new_v4().simple().to_string();
     let compact = Uuid::new_v4().simple().to_string().to_uppercase();
     let code = format!("{}-{}", &compact[0..4], &compact[4..8]);
@@ -5582,7 +5927,7 @@ async fn start_pairing(State(state): State<AppState>) -> ApiResult<Json<PairingR
         let mut pairings = state.pairings.write().await;
         let now = now_secs();
         pairings.retain(|_, invite| invite.expires_at >= now);
-        pairings.insert(token, PairingInvite { expires_at, code: compact[0..8].to_string(), operation: None });
+        pairings.insert(token, PairingInvite { expires_at, sessions_create: request.sessions_create, code: compact[0..8].to_string(), operation: None });
     }
 
     let qr_svg = QrCode::new(url.as_bytes())
@@ -5598,6 +5943,7 @@ async fn start_pairing(State(state): State<AppState>) -> ApiResult<Json<PairingR
         expires_at,
         tunnel_addr: tunnel.as_ref().map(|(addr, _)| addr.clone()).unwrap_or_default(),
         tunnel_port: tunnel.as_ref().map(|(_, port)| *port).unwrap_or(0),
+        sessions_create: request.sessions_create,
     }))
 }
 
@@ -5681,6 +6027,7 @@ async fn claim_pairing(
             paired_at: timestamp,
             last_seen: timestamp,
             user_agent,
+            sessions_create: invite.sessions_create,
         },
     );
     persist(&state).await;
@@ -5703,6 +6050,12 @@ async fn revoke_device(
 ) -> StatusCode {
     if state.devices.write().await.remove(&device_id).is_none() {
         return StatusCode::NOT_FOUND;
+    }
+    {
+        let mut grants = state.session_device_grants.write().await;
+        for grant in grants.values_mut() {
+            grant.device_ids.retain(|id| id != &device_id);
+        }
     }
     state.bridge.lock().await.revoke_device(&device_id);
     persist(&state).await;
@@ -6206,9 +6559,9 @@ async fn session_activity_remote(
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
     // Authorization first: the query's own rules must not reach an unauthorized caller.
-    authorize_device(&state, bearer_token(&headers)?).await?;
+    let device_id = authorize_device(&state, bearer_token(&headers)?).await?;
     let (since, before, before_offset, limit) = query.bounds()?;
-    require_remote_session(&state, &session_id).await?;
+    require_remote_session_for_device(&state, &device_id, &session_id).await?;
     refill_activity_from_transcript(&state, &session_id).await;
     Ok(Json(activity_page(&state, &session_id, since, before, before_offset, limit).await))
 }
@@ -6218,8 +6571,8 @@ async fn list_files_remote(
     Path(session_id): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult<Json<FilesResponse>> {
-    authorize_device(&state, bearer_token(&headers)?).await?;
-    require_remote_session(&state, &session_id).await?;
+    let device_id = authorize_device(&state, bearer_token(&headers)?).await?;
+    require_remote_session_for_device(&state, &device_id, &session_id).await?;
     Ok(Json(FilesResponse { files: session_files(&state, &session_id).await }))
 }
 
@@ -6239,8 +6592,8 @@ async fn upload_file_remote(
     headers: HeaderMap,
     multipart: Multipart,
 ) -> ApiResult<Json<TempFile>> {
-    authorize_device(&state, bearer_token(&headers)?).await?;
-    require_remote_session(&state, &session_id).await?;
+    let device_id = authorize_device(&state, bearer_token(&headers)?).await?;
+    require_remote_session_for_device(&state, &device_id, &session_id).await?;
     store_upload(&state, &session_id, multipart, "user").await.map(Json)
 }
 
@@ -6364,8 +6717,8 @@ async fn download_file_remote(
     Path((session_id, file_id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    authorize_device(&state, bearer_token(&headers)?).await?;
-    require_remote_session(&state, &session_id).await?;
+    let device_id = authorize_device(&state, bearer_token(&headers)?).await?;
+    require_remote_session_for_device(&state, &device_id, &session_id).await?;
     download_temp_file(&state, &session_id, &file_id).await
 }
 
@@ -6407,8 +6760,8 @@ async fn delete_file_remote(
     Path((session_id, file_id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> ApiResult<StatusCode> {
-    authorize_device(&state, bearer_token(&headers)?).await?;
-    require_remote_session(&state, &session_id).await?;
+    let device_id = authorize_device(&state, bearer_token(&headers)?).await?;
+    require_remote_session_for_device(&state, &device_id, &session_id).await?;
     delete_temp_file(&state, &session_id, &file_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -6475,7 +6828,7 @@ async fn browser_ws_remote(
 }
 
 /// Whether a broadcast event may be shown to a paired device.
-async fn visible_to_device(state: &AppState, value: &Value) -> bool {
+async fn visible_to_device(state: &AppState, value: &Value, device_id: Option<&str>) -> bool {
     // Tunnel status is connection state, not session content: a paired phone needs
     // it for its live indicator, and it carries no session data.
     if value.get("type").and_then(Value::as_str) == Some("tailcat.update") {
@@ -6486,6 +6839,9 @@ async fn visible_to_device(state: &AppState, value: &Value) -> bool {
         .and_then(Value::as_str)
         .or_else(|| value.get("session").and_then(|s| s.get("id")).and_then(Value::as_str));
     let Some(session_id) = session_id else { return false };
+    if let Some(device_id) = device_id {
+        if !device_may_see_session(state, device_id, session_id).await { return false; }
+    }
     if value.get("type").and_then(Value::as_str) == Some("session.removed") {
         return value.get("remoteEnabled").and_then(Value::as_bool) == Some(true);
     }
@@ -6536,6 +6892,8 @@ async fn browser_socket(socket: WebSocket, state: AppState, device_id: Option<St
 
     let writer_state = state.clone();
     let remote = device_id.is_some();
+    let writer_device = device_id.clone();
+    let mut targeted = state.device_messages.subscribe();
     let mut send_task = tokio::spawn(async move {
         // Subscribe before prompting the client to refresh: registrations during its
         // initial HTTP fetch must not disappear between the fetch and socket upgrade.
@@ -6560,9 +6918,20 @@ async fn browser_socket(socket: WebSocket, state: AppState, device_id: Option<St
                     let Some(receipt) = receipt else { break };
                     if sender.send(Message::Text(receipt.to_string().into())).await.is_err() { break; }
                 }
+                targeted_message = targeted.recv(), if remote => match targeted_message {
+                    Ok((target, value)) if Some(&target) == writer_device.as_ref() => {
+                        if sender.send(Message::Text(value.to_string().into())).await.is_err() { break; }
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let resync = serde_json::json!({ "type": "resync" }).to_string();
+                        if sender.send(Message::Text(resync.into())).await.is_err() { break; }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
                 event = events.recv() => match event {
                     Ok(value) => {
-                        if remote && !visible_to_device(&writer_state, &value).await { continue; }
+                        if remote && !visible_to_device(&writer_state, &value, writer_device.as_deref()).await { continue; }
                         if sender.send(Message::Text(value.to_string().into())).await.is_err() { break; }
                     }
                     // A slow tab missed some events; tell it to re-fetch state so nothing it
@@ -6597,7 +6966,7 @@ async fn browser_socket(socket: WebSocket, state: AppState, device_id: Option<St
                     // A watch is not a session command: it carries no `sessionId` and never reaches a
                     // command channel. Intercepted here, before the envelope parse that would drop it.
                     if !handle_feed_watch(&state, &text).await {
-                        if let Some(receipt) = forward_browser_command(&state, &text, remote).await {
+                        if let Some(receipt) = forward_browser_command(&state, &text, device_id.as_deref()).await {
                             // Do not turn one slow tab into an unbounded queue or
                             // silently drop a receipt on an otherwise live socket.
                             if receipt_tx.try_send(receipt).is_err() { break; }
@@ -6769,7 +7138,8 @@ async fn federated_watch_loop(
     }
 }
 
-async fn forward_browser_command(state: &AppState, text: &str, remote: bool) -> Option<Value> {
+async fn forward_browser_command(state: &AppState, text: &str, device_id: Option<&str>) -> Option<Value> {
+    let remote = device_id.is_some();
     let envelope = serde_json::from_str::<BrowserEnvelope>(text).ok()?;
     if envelope.request_id.as_ref().is_some_and(|id| {
         id.is_empty() || id.len() > 128
@@ -6792,6 +7162,9 @@ async fn forward_browser_command(state: &AppState, text: &str, remote: bool) -> 
             receipt
         })
     };
+    if let Some(device_id) = device_id {
+        if !device_may_see_session(state, device_id, &envelope.session_id).await { return receipt(false); }
+    }
     let sessions = state.sessions.read().await;
     let Some(session) = sessions.get(&envelope.session_id) else { return receipt(false) };
     if remote && session.snapshot.get("remoteEnabled").and_then(Value::as_bool) != Some(true) {
@@ -6801,8 +7174,7 @@ async fn forward_browser_command(state: &AppState, text: &str, remote: bool) -> 
         && !matches!(envelope.command.get("type").and_then(Value::as_str), Some("ask_answer" | "ask_cancel")) {
         return receipt(false);
     }
-    if envelope.request_id.is_some()
-        && matches!(session.snapshot.get("status").and_then(Value::as_str), Some("stopped" | "disconnected" | "reconnecting")) {
+    if !session_status_is_live(session.snapshot.get("status").and_then(Value::as_str)) {
         return receipt(false);
     }
     let Some(command_tx) = &session.command_tx else { return receipt(false) };
@@ -6820,6 +7192,512 @@ async fn forward_browser_command(state: &AppState, text: &str, remote: bool) -> 
         broadcast(state, serde_json::json!({ "type": "bridge.event", "sessionId": envelope.session_id, "message": message }));
     }
     receipt(true)
+}
+
+#[derive(Deserialize, Default)]
+struct ReactivateRequest {
+    #[serde(default)]
+    terminate: bool,
+}
+
+fn json_reply(status: StatusCode, body: Value) -> Response {
+    (status, Json(body)).into_response()
+}
+
+fn parse_reactivate_body(body: &axum::body::Bytes) -> Result<ReactivateRequest, Response> {
+    if body.is_empty() { return Ok(ReactivateRequest::default()); }
+    serde_json::from_slice::<ReactivateRequest>(body).map_err(|error| {
+        json_reply(StatusCode::BAD_REQUEST, json!({ "outcome": "bad_request", "message": format!("Invalid JSON body: {error}") }))
+    })
+}
+
+async fn session_devices_json(state: &AppState, session_id: &str) -> Value {
+    let grant = state.session_device_grants.read().await.get(session_id).cloned();
+    let (mode, device_ids) = match grant {
+        Some(grant) if grant.mode == "selected" => ("selected", grant.device_ids),
+        _ => ("all", Vec::new()),
+    };
+    let mut devices: Vec<Value> = state.devices.read().await.values()
+        .map(|device| json!({ "id": device.id, "name": device.name }))
+        .collect();
+    devices.sort_by(|a, b| {
+        a["name"].as_str().unwrap_or_default().cmp(b["name"].as_str().unwrap_or_default())
+            .then(a["id"].as_str().unwrap_or_default().cmp(b["id"].as_str().unwrap_or_default()))
+    });
+    json!({
+        "sessionId": session_id,
+        "mode": mode,
+        "deviceIds": device_ids,
+        "devices": devices,
+    })
+}
+
+async fn get_session_devices(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    check_session_id(&session_id)?;
+    if !state.sessions.read().await.contains_key(&session_id) {
+        return Err((StatusCode::NOT_FOUND, "Session not found.".into()));
+    }
+    Ok(Json(session_devices_json(&state, &session_id).await))
+}
+
+async fn put_session_devices(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    check_session_id(&session_id)?;
+    if !state.sessions.read().await.contains_key(&session_id) {
+        return Err((StatusCode::NOT_FOUND, "Session not found.".into()));
+    }
+    let Some(object) = body.as_object() else {
+        return Err((StatusCode::BAD_REQUEST, "Body must be a JSON object.".into()));
+    };
+    let mode_field = object.get("mode").and_then(Value::as_str);
+    let ids_field = object.get("deviceIds");
+    let mode = match (mode_field, ids_field.is_some()) {
+        (Some("all"), _) => "all",
+        (Some("selected"), _) => "selected",
+        (None, true) => "selected",
+        (Some(other), _) => return Err((StatusCode::BAD_REQUEST, format!("Unknown session ACL mode: {other}"))),
+        (None, false) => return Err((StatusCode::BAD_REQUEST, r#"Send {mode:"all"} or {deviceIds:[...]}."#.into())),
+    };
+    let device_ids: Vec<String> = if mode == "all" {
+        Vec::new()
+    } else {
+        let list = ids_field.and_then(Value::as_array)
+            .ok_or((StatusCode::BAD_REQUEST, "deviceIds must be a list of device ids.".to_string()))?;
+        let mut ids: Vec<String> = Vec::new();
+        for item in list {
+            let id = item.as_str().ok_or((StatusCode::BAD_REQUEST, "deviceIds must contain strings.".to_string()))?;
+            if !ids.iter().any(|existing| existing == id) {
+                ids.push(id.to_string());
+            }
+        }
+        {
+            let devices = state.devices.read().await;
+            for id in &ids {
+                if !devices.contains_key(id) {
+                    return Err((StatusCode::BAD_REQUEST, format!("Unknown device id: {id}")));
+                }
+            }
+        }
+        ids
+    };
+    let old_grant = state.session_device_grants.read().await.get(&session_id).cloned();
+    let new_grant = if mode == "all" {
+        None
+    } else {
+        Some(config::SessionDeviceGrant { mode: "selected".into(), device_ids: device_ids.clone() })
+    };
+    {
+        let mut grants = state.session_device_grants.write().await;
+        match &new_grant {
+            Some(grant) => { grants.insert(session_id.clone(), grant.clone()); }
+            None => { grants.remove(&session_id); }
+        }
+    }
+    persist(&state).await;
+    let all_device_ids: Vec<String> = state.devices.read().await.keys().cloned().collect();
+    let mut revoked = Vec::new();
+    for device_id in all_device_ids {
+        let was_allowed = grant_allows(old_grant.as_ref(), &device_id);
+        let is_allowed = grant_allows(new_grant.as_ref(), &device_id);
+        if was_allowed && !is_allowed {
+            state.bridge.lock().await.revoke_device_session(&device_id, &session_id);
+            let _ = state.device_messages.send((device_id.clone(), json!({
+                "type": "session.removed", "sessionId": session_id, "remoteEnabled": true
+            })));
+            revoked.push(device_id);
+        } else if !was_allowed && is_allowed {
+            let _ = state.device_messages.send((device_id, json!({ "type": "resync" })));
+        }
+    }
+    let mut view = session_devices_json(&state, &session_id).await;
+    if let Some(object) = view.as_object_mut() {
+        object.insert("revokedDeviceIds".into(), json!(revoked));
+    }
+    Ok(Json(view))
+}
+
+fn parse_terminate_body(body: &axum::body::Bytes) -> Result<(), Response> {
+    if body.is_empty() { return Ok(()); }
+    match serde_json::from_slice::<Value>(body) {
+        Ok(Value::Object(_)) => Ok(()),
+        Ok(_) => Err(json_reply(StatusCode::BAD_REQUEST, json!({ "outcome": "bad_request", "message": "Body must be a JSON object." }))),
+        Err(error) => Err(json_reply(StatusCode::BAD_REQUEST, json!({ "outcome": "bad_request", "message": format!("Invalid JSON body: {error}") }))),
+    }
+}
+
+async fn terminate_local(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(response) = parse_terminate_body(&body) { return response; }
+    terminate_managed_session(state, session_id, None).await
+}
+
+async fn terminate_remote(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let device_id = match bearer_token(&headers) {
+        Ok(token) => match authorize_device(&state, token).await {
+            Ok(id) => id,
+            Err((status, message)) => return json_reply(status, json!({ "outcome": "unauthorized", "message": message })),
+        },
+        Err((status, message)) => return json_reply(status, json!({ "outcome": "unauthorized", "message": message })),
+    };
+    if let Err(response) = device_management_allowed(&state, &device_id, Some(&session_id)).await { return response; }
+    if let Err(response) = parse_terminate_body(&body) { return response; }
+    terminate_managed_session(state, session_id, Some(&device_id)).await
+}
+
+async fn terminate_managed_session(state: AppState, session_id: String, device_id: Option<&str>) -> Response {
+    if let Err((status, message)) = check_session_id(&session_id) {
+        return json_reply(status, json!({ "outcome": "bad_request", "message": message }));
+    }
+    if let Some(device_id) = device_id {
+        if !device_may_see_session(&state, device_id, &session_id).await {
+            return json_reply(StatusCode::NOT_FOUND, json!({
+                "sessionId": session_id, "outcome": "not_found", "message": "Session not found."
+            }));
+        }
+    }
+    let managed_pid = state.managed_sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).pid_of(&session_id);
+    let exists = state.sessions.read().await.contains_key(&session_id);
+    let Some(pid) = managed_pid else {
+        if exists {
+            return json_reply(StatusCode::CONFLICT, json!({
+                "sessionId": session_id, "outcome": "not_managed",
+                "message": "Only sessions started by the daemon can be terminated here."
+            }));
+        }
+        return json_reply(StatusCode::NOT_FOUND, json!({
+            "sessionId": session_id, "outcome": "not_found", "message": "Session not found."
+        }));
+    };
+    if managed_sessions::process_alive(pid) {
+        if let Err(message) = stop_session_process(&state, &session_id, pid).await {
+            return json_reply(StatusCode::BAD_GATEWAY, json!({
+                "sessionId": session_id, "outcome": "terminate_failed", "pid": pid, "message": message
+            }));
+        }
+    } else {
+        let mut store = state.managed_sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        store.release(&session_id, pid);
+    }
+    clear_managed_flag(&state, &session_id, pid).await;
+    json_reply(StatusCode::OK, json!({
+        "sessionId": session_id, "outcome": "terminated", "pid": pid
+    }))
+}
+
+async fn reactivate_local(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let request = match parse_reactivate_body(&body) { Ok(request) => request, Err(response) => return response };
+    reactivate_session(state, session_id, request.terminate, None).await
+}
+
+async fn reactivate_remote(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let device_id = match bearer_token(&headers) {
+        Ok(token) => match authorize_device(&state, token).await {
+            Ok(id) => id,
+            Err((status, message)) => return json_reply(status, json!({ "outcome": "unauthorized", "message": message })),
+        },
+        Err((status, message)) => return json_reply(status, json!({ "outcome": "unauthorized", "message": message })),
+    };
+    if let Err(response) = device_management_allowed(&state, &device_id, Some(&session_id)).await { return response; }
+    let request = match parse_reactivate_body(&body) { Ok(request) => request, Err(response) => return response };
+    reactivate_session(state, session_id, request.terminate, Some(&device_id)).await
+}
+
+async fn current_session_status(state: &AppState, session_id: &str) -> Value {
+    state.sessions.read().await.get(session_id)
+        .and_then(|session| session.snapshot.get("status").cloned())
+        .unwrap_or(Value::Null)
+}
+
+async fn wait_for_live_session(state: &AppState, session_id: &str, timeout: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let live = state.sessions.read().await.get(session_id).is_some_and(|session| {
+            matches!(session.snapshot.get("status").and_then(Value::as_str), Some("active" | "idle"))
+                && session.snapshot.get("remoteEnabled").and_then(Value::as_bool) == Some(true)
+                && session.command_tx.is_some()
+        });
+        if live { return true; }
+        if tokio::time::Instant::now() >= deadline { return false; }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn wait_dead(pid: u32, timeout: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if !managed_sessions::process_alive(pid) { return true; }
+        if tokio::time::Instant::now() >= deadline { return false; }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Refuse to signal a pid whose command line does not look like a Pi/gentle-shell process;
+/// the snapshot pid comes from the bridge and could in theory have been reused.
+fn pid_looks_like_pi(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        match std::fs::read(format!("/proc/{pid}/cmdline")) {
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+                text.contains("pi") || text.contains("gentle-shell") || text.contains("node") || text.contains("bun")
+            }
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    { let _ = pid; true }
+}
+
+async fn stop_session_process(state: &AppState, session_id: &str, pid: u32) -> Result<(), String> {
+    let managed = {
+        let mut store = state.managed_sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if store.pid_of(session_id) == Some(pid) {
+            let stdin = store.take_stdin(session_id);
+            drop(stdin);
+            true
+        } else { false }
+    };
+    if !managed && !pid_looks_like_pi(pid) {
+        return Err("Refusing to stop a process that does not look like a Pi session.".into());
+    }
+    if managed_sessions::process_alive(pid) {
+        managed_sessions::signal_process(pid, managed, false);
+        let mut dead = wait_dead(pid, Duration::from_secs(3)).await;
+        if !dead {
+            managed_sessions::signal_process(pid, managed, true);
+            dead = wait_dead(pid, Duration::from_secs(2)).await;
+        }
+        if !dead && managed_sessions::process_alive(pid) {
+            return Err("The session process did not stop.".into());
+        }
+    }
+    if managed {
+        let mut store = state.managed_sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        store.release(session_id, pid);
+    }
+    Ok(())
+}
+
+/// Callback for a managed child exiting: runs off the child monitor task so clearing the
+/// snapshot never blocks the wait that reaps the process.
+fn managed_exit_callback(state: &AppState) -> managed_sessions::ExitCallback {
+    let state = state.clone();
+    std::sync::Arc::new(move |session_id: &str, pid: u32| {
+        let state = state.clone();
+        let session_id = session_id.to_string();
+        tokio::spawn(async move { clear_managed_flag(&state, &session_id, pid).await; });
+    })
+}
+
+/// Mark a session as managed by the daemon in its snapshot and tell browsers.
+async fn mark_managed_session(state: &AppState, session_id: &str, pid: u32) {
+    let mut sessions = state.sessions.write().await;
+    let Some(session) = sessions.get_mut(session_id) else { return };
+    session.snapshot["managed"] = json!(true);
+    session.snapshot["pid"] = json!(pid);
+    broadcast(state, serde_json::json!({
+        "type": "session.update", "sessionId": session_id,
+        "patch": { "managed": true, "pid": pid }
+    }));
+}
+
+/// Remove the managed marker once the managed process for this session exits.
+async fn clear_managed_flag(state: &AppState, session_id: &str, pid: u32) {
+    let mut sessions = state.sessions.write().await;
+    let Some(session) = sessions.get_mut(session_id) else { return };
+    if session.snapshot.get("pid").and_then(Value::as_u64) != Some(pid as u64) { return; }
+    if session.snapshot.get("managed").and_then(Value::as_bool) != Some(true) { return; }
+    session.snapshot["managed"] = json!(false);
+    broadcast(state, serde_json::json!({
+        "type": "session.update", "sessionId": session_id,
+        "patch": { "managed": false }
+    }));
+}
+
+async fn reactivate_session(state: AppState, session_id: String, terminate: bool, device_id: Option<&str>) -> Response {
+    if let Err((status, message)) = check_session_id(&session_id) {
+        return json_reply(status, json!({ "outcome": "bad_request", "message": message }));
+    }
+    if let Some(device_id) = device_id {
+        if !device_may_see_session(&state, device_id, &session_id).await {
+            return json_reply(StatusCode::NOT_FOUND, json!({
+                "sessionId": session_id, "outcome": "not_found", "message": "Session not found."
+            }));
+        }
+    }
+    let (status, pid, remote_enabled, command_tx, name, cwd) = {
+        let sessions = state.sessions.read().await;
+        let Some(session) = sessions.get(&session_id) else {
+            return json_reply(StatusCode::NOT_FOUND, json!({
+                "sessionId": session_id, "outcome": "not_found", "message": "Session not found."
+            }));
+        };
+        let snapshot = &session.snapshot;
+        (
+            snapshot.get("status").and_then(Value::as_str).unwrap_or("").to_string(),
+            snapshot.get("pid").and_then(Value::as_u64).and_then(|pid| u32::try_from(pid).ok()),
+            snapshot.get("remoteEnabled").and_then(Value::as_bool).unwrap_or(false),
+            session.command_tx.clone(),
+            snapshot.get("name").and_then(Value::as_str).map(str::to_string),
+            snapshot.get("cwd").and_then(Value::as_str).map(str::to_string),
+        )
+    };
+    let normalized = match status.as_str() {
+        "stopped" if !remote_enabled => "sharing_off",
+        "stopped" => "ended",
+        other => other,
+    };
+    match normalized {
+        "active" | "idle" => {
+            return json_reply(StatusCode::OK, json!({
+                "sessionId": session_id, "outcome": "already_shared", "status": status
+            }));
+        }
+        "sharing_off" if command_tx.is_some() => {
+            if let Some(tx) = &command_tx {
+                let _ = tx.send(json!({ "type": "command", "command": { "type": "session.reactivate" } }));
+            }
+            if wait_for_live_session(&state, &session_id, Duration::from_secs(3)).await {
+                return json_reply(StatusCode::OK, json!({
+                    "sessionId": session_id, "outcome": "shared", "status": current_session_status(&state, &session_id).await
+                }));
+            }
+            return json_reply(StatusCode::ACCEPTED, json!({
+                "sessionId": session_id, "outcome": "reactivating", "status": current_session_status(&state, &session_id).await
+            }));
+        }
+        _ => {}
+    }
+    let alive = pid.is_some_and(managed_sessions::process_alive);
+    if normalized == "reconnecting" && !terminate {
+        return json_reply(StatusCode::CONFLICT, json!({
+            "sessionId": session_id, "outcome": "reconnecting", "status": status, "pid": pid
+        }));
+    }
+    if alive && !terminate {
+        return json_reply(StatusCode::CONFLICT, json!({
+            "sessionId": session_id, "outcome": "process_alive", "status": status, "pid": pid,
+            "message": "The Pi process is still alive. Retry with terminate to stop it and resume the session."
+        }));
+    }
+    if alive && terminate {
+        if let Some(pid) = pid {
+            if let Err(message) = stop_session_process(&state, &session_id, pid).await {
+                return json_reply(StatusCode::BAD_GATEWAY, json!({
+                    "sessionId": session_id, "outcome": "terminate_failed", "message": message,
+                    "status": current_session_status(&state, &session_id).await
+                }));
+            }
+        }
+    }
+
+    let Some(session_file) = transcript_path(&state, &session_id).await else {
+        return json_reply(StatusCode::NOT_FOUND, json!({
+            "sessionId": session_id, "outcome": "no_session_file",
+            "message": "No transcript file was found for this session.",
+            "status": current_session_status(&state, &session_id).await
+        }));
+    };
+    let settings = state.settings.read().await.clone();
+    let record = managed_sessions::ManagedRecord {
+        session_id: session_id.clone(),
+        session_file: session_file.to_string_lossy().to_string(),
+        cwd: cwd.unwrap_or_default(),
+        name,
+        started_at: now_secs(),
+        pid: 0,
+        create: false,
+        model: None,
+    };
+    let spec = managed_sessions::SpawnSpec {
+        program: managed_sessions::session_program(),
+        daemon_url: format!("ws://{}", local_addr()),
+        dialog_timeout_seconds: settings.dialog_timeout_seconds,
+    };
+    let on_exit = managed_exit_callback(&state);
+    match managed_sessions::spawn(&state.managed_sessions, record, Some(on_exit), &spec, settings.max_managed_sessions) {
+        Ok(spawned) => {
+            tracing::info!(session_id = %spawned.session_id, pid = spawned.pid, "resumed session as a managed headless process");
+            mark_managed_session(&state, &session_id, spawned.pid).await;
+            json_reply(StatusCode::ACCEPTED, json!({
+                "sessionId": session_id, "outcome": "resuming", "pid": spawned.pid,
+                "status": current_session_status(&state, &session_id).await
+            }))
+        }
+        Err(error) => {
+            let (code, outcome) = match &error {
+                managed_sessions::SpawnError::AlreadyManaged => (StatusCode::CONFLICT, "already_managed"),
+                managed_sessions::SpawnError::Locked => (StatusCode::CONFLICT, "session_locked"),
+                managed_sessions::SpawnError::LimitReached(_) => (StatusCode::CONFLICT, "managed_limit"),
+                managed_sessions::SpawnError::Spawn(_) => (StatusCode::BAD_GATEWAY, "spawn_failed"),
+            };
+            let mut payload = json!({
+                "sessionId": session_id, "outcome": outcome, "message": error.message(),
+                "status": current_session_status(&state, &session_id).await
+            });
+            if let managed_sessions::SpawnError::LimitReached(limit) = &error {
+                payload["code"] = json!("managed_limit");
+                payload["limit"] = json!(limit);
+            }
+            json_reply(code, payload)
+        }
+    }
+}
+
+/// Re-spawn the managed sessions that were running before this daemon started.
+async fn auto_resume_managed(state: &AppState) {
+    let records = {
+        let mut store = state.managed_sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        store.take_persisted()
+    };
+    for mut record in records {
+        if record.pid != 0 && managed_sessions::process_alive(record.pid) && pid_looks_like_pi(record.pid) {
+            managed_sessions::signal_group(record.pid, false);
+            if !wait_dead(record.pid, Duration::from_secs(2)).await {
+                managed_sessions::signal_group(record.pid, true);
+                wait_dead(record.pid, Duration::from_millis(1200)).await;
+            }
+        }
+        if !FsPath::new(&record.session_file).is_file() || !FsPath::new(&record.cwd).is_dir() {
+            tracing::warn!(session_id = %record.session_id, "managed session not auto-resumed: transcript or cwd missing");
+            continue;
+        }
+        let settings = state.settings.read().await.clone();
+        let spec = managed_sessions::SpawnSpec {
+            program: managed_sessions::session_program(),
+            daemon_url: format!("ws://{}", local_addr()),
+            dialog_timeout_seconds: settings.dialog_timeout_seconds,
+        };
+        record.pid = 0;
+        let on_exit = managed_exit_callback(&state);
+        match managed_sessions::spawn(&state.managed_sessions, record, Some(on_exit), &spec, settings.max_managed_sessions) {
+            Ok(spawned) => tracing::info!(session_id = %spawned.session_id, pid = spawned.pid, "auto-resumed managed session after daemon restart"),
+            Err(error) => tracing::warn!(?error, "could not auto-resume a managed session"),
+        }
+    }
 }
 
 async fn bridge_ws(
@@ -6883,9 +7761,19 @@ async fn bridge_socket(socket: WebSocket, session_id: String, state: AppState) {
                 // Pi registers once per socket. A retired socket cannot
                 // reclaim ownership by issuing a second registration.
                 if registered { continue; }
-                let Some(snapshot) = value.get("session").filter(|s| {
+                let Some(mut snapshot) = value.get("session").filter(|s| {
                     s.get("id").and_then(Value::as_str) == Some(session_id.as_str())
                 }).cloned() else { break };
+                let features: Vec<String> = value.get("features").and_then(Value::as_array)
+                    .map(|items| items.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                    .unwrap_or_default();
+                state.bridge_features.write().await.insert(session_id.clone(), features.clone());
+                let managed = state.managed_sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).contains(&session_id);
+                if managed {
+                    snapshot["managed"] = json!(true);
+                } else if let Some(object) = snapshot.as_object_mut() {
+                    object.remove("managed");
+                }
                 registered = true;
                 {
                     let mut sessions = state.sessions.write().await;
@@ -6895,6 +7783,15 @@ async fn bridge_socket(socket: WebSocket, session_id: String, state: AppState) {
                 }
                 cache_session_usage(&state, &session_id).await;
                 notify_session_files(&state, &session_id).await;
+                // Only a bridge that announced the capability accepts the settings frame;
+                // an older bridge would treat it as a command and crash its handle().
+                if bridge_supports(Some(&features), "settings") {
+                    let dialog_timeout_seconds = state.settings.read().await.dialog_timeout_seconds;
+                    let _ = command_tx.send(serde_json::json!({
+                        "type": "settings",
+                        "dialogTimeoutSeconds": dialog_timeout_seconds
+                    }));
+                }
             }
             Some("session.update") => {
                 // Validate ownership under the same lock as mutation/publication:
@@ -6902,8 +7799,36 @@ async fn bridge_socket(socket: WebSocket, session_id: String, state: AppState) {
                 let mut sessions = state.sessions.write().await;
                 let Some(session) = sessions.get_mut(&session_id) else { break };
                 if !session.command_tx.as_ref().is_some_and(|tx| tx.same_channel(&command_tx)) { break; }
-                if let (Some(patch), Some(snapshot)) = (value.get("session").and_then(Value::as_object), session.snapshot.as_object_mut()) {
-                    for (key, value) in patch {
+                if let (Some(raw_patch), Some(snapshot)) = (value.get("session").and_then(Value::as_object), session.snapshot.as_object_mut()) {
+                    let mut patch = raw_patch.clone();
+                    let at = now_secs();
+                    let previous_status = snapshot.get("status").and_then(Value::as_str).map(str::to_string);
+                    let remote_on = patch.get("remoteEnabled").and_then(Value::as_bool) == Some(true);
+                    let remote_off = patch.get("remoteEnabled").and_then(Value::as_bool) == Some(false);
+                    match patch.get("status").and_then(Value::as_str) {
+                        // Legacy bridges sent `stopped` for both sharing off and a real end.
+                        Some("stopped") if remote_off => { patch.insert("status".into(), json!("sharing_off")); }
+                        Some("stopped") => {
+                            patch.insert("status".into(), json!("ended"));
+                            patch.insert("remoteEnabled".into(), json!(false));
+                            patch.entry("endedAt").or_insert_with(|| json!(at));
+                        }
+                        Some("sharing_off") => { patch.insert("remoteEnabled".into(), json!(false)); }
+                        Some("ended") => {
+                            patch.insert("remoteEnabled".into(), json!(false));
+                            patch.entry("endedAt").or_insert_with(|| json!(at));
+                        }
+                        _ if remote_off => { patch.insert("status".into(), json!("sharing_off")); }
+                        _ => {}
+                    }
+                    // A partial update that turns sharing back on without naming a status resumes
+                    // the live state; the bridge's own active/idle update follows when it sends one.
+                    if remote_on && !patch.contains_key("status")
+                        && matches!(previous_status.as_deref(), Some("sharing_off" | "stopped" | "disconnected"))
+                    {
+                        patch.insert("status".into(), json!("idle"));
+                    }
+                    for (key, value) in &patch {
                         snapshot.insert(key.clone(), value.clone());
                     }
                     if patch.get("remoteEnabled").and_then(Value::as_bool) == Some(false) {
@@ -6919,22 +7844,34 @@ async fn bridge_socket(socket: WebSocket, session_id: String, state: AppState) {
                 drop(sessions);
                 cache_session_usage(&state, &session_id).await;
             }
-            Some("file.delete") => {
-                let request_id = value.get("requestId").and_then(Value::as_str).unwrap_or_default().to_string();
-                let file_id = value.get("fileId").and_then(Value::as_str).unwrap_or_default().to_string();
-                let result = delete_temp_file(&state, &session_id, &file_id).await;
-                let (ok, error) = match result {
-                    Ok(_) => (true, None),
-                    Err((_, message)) => (false, Some(message)),
-                };
-                let _ = command_tx.send(serde_json::json!({
-                    "type": "file.delete.result",
-                    "requestId": request_id,
-                    "ok": ok,
-                    "error": error
-                }));
-            }
             _ => {
+                let shutdown_reason = value.get("payload").and_then(|payload| payload.get("reason")).and_then(Value::as_str);
+                if value.get("type").and_then(Value::as_str) == Some("event")
+                    && value.get("event").and_then(Value::as_str) == Some("session.shutdown")
+                    && shutdown_reason != Some("reload")
+                {
+                    // The bridge says Pi is ending this session (quit, new, resume or fork).
+                    // This is the explicit terminal signal: a missing WebSocket is not one, and
+                    // a `/reload` keeps the same session alive (the old bridge cannot always be
+                    // trusted to omit it, so the daemon ignores the reload reason too).
+                    let at = now_secs();
+                    {
+                        let mut sessions = state.sessions.write().await;
+                        if let Some(session) = sessions.get_mut(&session_id) {
+                            if session.command_tx.as_ref().is_some_and(|tx| tx.same_channel(&command_tx)) {
+                                session.snapshot["status"] = json!("ended");
+                                session.snapshot["remoteEnabled"] = json!(false);
+                                session.snapshot["endedAt"] = json!(at);
+                                broadcast(&state, serde_json::json!({
+                                    "type": "session.update",
+                                    "sessionId": session_id,
+                                    "patch": { "status": "ended", "remoteEnabled": false, "endedAt": at }
+                                }));
+                            }
+                        }
+                    }
+                    state.bridge.lock().await.revoke_session(&session_id);
+                }
                 // Hold the log lock while publishing so seq order matches broadcast order.
                 let mut log = state.activity.write().await;
                 let message = if activity::is_activity(&value)
@@ -6974,16 +7911,32 @@ async fn mark_bridge_disconnected(
     session.command_tx = None;
     state.reconnect_epochs.lock().await.insert(session_id.to_string(), epoch.clone());
 
-    // A deliberate stop reported before closing is different from a socket
-    // loss, and remains stopped. A connection loss alone proves neither.
-    let stopped = session.snapshot.get("status").and_then(Value::as_str) == Some("stopped");
-    let patch = if stopped {
-        let at = now_secs();
-        session.snapshot["disconnectedAt"] = Value::from(at);
-        serde_json::json!({ "status": "stopped", "disconnectedAt": at })
+    let at = now_secs();
+    let status = session.snapshot.get("status").and_then(Value::as_str).map(str::to_string);
+    let remote_enabled = session.snapshot.get("remoteEnabled").and_then(Value::as_bool).unwrap_or(false);
+    // A terminal state already reported by the bridge (explicit shutdown or sharing off) is not
+    // a session that ended because of the socket loss; legacy `stopped` is normalized here too.
+    let terminal = match status.as_deref() {
+        Some("ended") => Some("ended"),
+        Some("sharing_off") => Some("sharing_off"),
+        Some("stopped") if remote_enabled => Some("ended"),
+        Some("stopped") => Some("sharing_off"),
+        _ => None,
+    };
+    let patch = if let Some(terminal) = terminal {
+        session.snapshot["status"] = json!(terminal);
+        if terminal == "ended" {
+            session.snapshot["remoteEnabled"] = json!(false);
+            if let Some(map) = session.snapshot.as_object_mut() { map.entry("endedAt").or_insert_with(|| json!(at)); }
+        } else {
+            session.snapshot["remoteEnabled"] = json!(false);
+        }
+        if let Some(map) = session.snapshot.as_object_mut() { map.entry("disconnectedAt").or_insert_with(|| json!(at)); }
+        serde_json::json!({ "status": terminal, "disconnectedAt": at })
     } else {
         session.snapshot["status"] = Value::String("reconnecting".into());
-        serde_json::json!({ "status": "reconnecting" })
+        session.snapshot["disconnectedAt"] = Value::from(at);
+        serde_json::json!({ "status": "reconnecting", "disconnectedAt": at })
     };
     // Bridge links die with the socket, even while the session can reconnect.
     state.bridge.lock().await.revoke_session(session_id);
@@ -7003,13 +7956,29 @@ async fn finish_bridge_disconnect(state: &AppState, session_id: &str, epoch: &Ar
         }
         epochs.remove(session_id);
     }
-    if session.snapshot.get("status").and_then(Value::as_str) != Some("stopped") {
+    // A terminal state reported by the bridge stays what it is. Otherwise the grace expired:
+    // the process still being alive is `disconnected_live`, not an ended session; only a dead
+    // or unknown process is `ended`.
+    let status = session.snapshot.get("status").and_then(Value::as_str).map(str::to_string);
+    if !matches!(status.as_deref(), Some("ended" | "sharing_off" | "stopped" | "disconnected")) {
         let at = now_secs();
-        session.snapshot["status"] = Value::String("stopped".into());
-        session.snapshot["disconnectedAt"] = Value::from(at);
+        let disconnected_at = session.snapshot.get("disconnectedAt").and_then(Value::as_u64).unwrap_or(at);
+        if session.snapshot.get("disconnectedAt").is_none() {
+            session.snapshot["disconnectedAt"] = Value::from(disconnected_at);
+        }
+        let pid = session.snapshot.get("pid").and_then(Value::as_u64).and_then(|pid| u32::try_from(pid).ok());
+        let alive = pid.is_some_and(process_alive);
+        let patch = if alive {
+            session.snapshot["status"] = json!("disconnected_live");
+            serde_json::json!({ "status": "disconnected_live", "disconnectedAt": disconnected_at })
+        } else {
+            session.snapshot["status"] = json!("ended");
+            session.snapshot["remoteEnabled"] = json!(false);
+            session.snapshot["endedAt"] = json!(at);
+            serde_json::json!({ "status": "ended", "remoteEnabled": false, "endedAt": at, "disconnectedAt": disconnected_at })
+        };
         broadcast(state, serde_json::json!({
-            "type": "session.update", "sessionId": session_id,
-            "patch": { "status": "stopped", "disconnectedAt": at },
+            "type": "session.update", "sessionId": session_id, "patch": patch,
         }));
     }
 
@@ -7043,6 +8012,31 @@ async fn require_remote_session(state: &AppState, session_id: &str) -> ApiResult
         Some(_) => Err((StatusCode::FORBIDDEN, "Remote control is disabled for this session.".into())),
         None => Err((StatusCode::NOT_FOUND, "Session not found.".into())),
     }
+}
+
+fn grant_allows(grant: Option<&config::SessionDeviceGrant>, device_id: &str) -> bool {
+    match grant {
+        None => true,
+        Some(grant) if grant.mode == "all" => true,
+        Some(grant) => grant.device_ids.iter().any(|id| id == device_id),
+    }
+}
+
+/// Whether a paired device may see and operate a session. The console does not call this;
+/// federation uses its own per-peer grants.
+pub(crate) async fn device_may_see_session(state: &AppState, device_id: &str, session_id: &str) -> bool {
+    let grants = state.session_device_grants.read().await;
+    grant_allows(grants.get(session_id), device_id)
+}
+
+/// A device route's session gate: shared (`remoteEnabled`) AND allowed by the session ACL.
+/// An ACL denial is reported as not found so a restricted device cannot confirm existence.
+pub(crate) async fn require_remote_session_for_device(state: &AppState, device_id: &str, session_id: &str) -> ApiResult<()> {
+    require_remote_session(state, session_id).await?;
+    if !device_may_see_session(state, device_id, session_id).await {
+        return Err((StatusCode::NOT_FOUND, "Session not found.".into()));
+    }
+    Ok(())
 }
 
 async fn authorize_device(state: &AppState, token: &str) -> ApiResult<String> {

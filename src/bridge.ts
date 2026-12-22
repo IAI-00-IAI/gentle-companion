@@ -51,6 +51,18 @@ export class CompanionBridge implements AskChannel {
   private closed = false;
   private activated = false;
   private restoreDialogs?: () => void;
+  private restoreNotify?: () => void;
+  private notifyUi?: ExtensionContext["ui"];
+  /** Re-enable sharing from inside the session (used by the daemon's session.reactivate). */
+  private reactivateHandler?: (ctx: ExtensionContext) => Promise<void>;
+  /** Dialog timeout pushed by the daemon (settings.dialogTimeoutSeconds); 0 disables it. */
+  dialogTimeoutSeconds = 600;
+  /**
+   * A remote extension command whose notices still belong to it. Pi's `pi.sendUserMessage`
+   * returns before an async command handler notifies, so the window cannot end at that return:
+   * it closes on timeout, on the next remote prompt, or when sharing ends.
+   */
+  private pendingCommand?: { name: string; timer: NodeJS.Timeout };
   private connecting = false;
   private everConnected = false;
   private downSince = 0;
@@ -77,11 +89,30 @@ export class CompanionBridge implements AskChannel {
     this.pi = pi;
     this.sessionId = sessionId;
     this.snapshot.id = sessionId;
+    const configured = Number(envRenamed("GENTLE_COMPANION_DIALOG_TIMEOUT_SECONDS", "PI_COMPANION_DIALOG_TIMEOUT_SECONDS") ?? "");
+    if (Number.isFinite(configured) && configured >= 0) this.dialogTimeoutSeconds = Math.trunc(configured);
+  }
+
+  dialogTimeoutMs() {
+    return this.dialogTimeoutSeconds > 0 ? this.dialogTimeoutSeconds * 1000 : 0;
+  }
+
+  setReactivateHandler(handler: (ctx: ExtensionContext) => Promise<void>) {
+    this.reactivateHandler = handler;
+  }
+
+  private dialogRelayOptions() {
+    return {
+      dialogTimeoutMs: () => this.dialogTimeoutMs(),
+      mode: () => this.ctx?.mode,
+      onNotice: (text: string) => this.emit("command.notice", { text, level: "warning" })
+    };
   }
 
   setContext(ctx: ExtensionContext) {
     this.ctx = ctx;
-    if (this.activated && this.snapshot.remoteEnabled && ctx.hasUI && !this.restoreDialogs) this.restoreDialogs = relayDialogs(ctx.ui, this, this.toolDialogs, this.popups);
+    this.relayNotices(ctx);
+    if (this.activated && this.snapshot.remoteEnabled && ctx.hasUI && !this.restoreDialogs) this.restoreDialogs = relayDialogs(ctx.ui, this, this.toolDialogs, this.popups, this.dialogRelayOptions());
     this.refreshMetadata();
     if (!this.permissionModeAdapter) this.refreshPermissionMode();
   }
@@ -250,7 +281,7 @@ export class CompanionBridge implements AskChannel {
 
   setRemoteEnabled(remoteEnabled: boolean) {
     this.snapshot.remoteEnabled = remoteEnabled;
-    this.snapshot.status = remoteEnabled ? (this.ctx?.isIdle() === false ? "active" : "idle") : "stopped";
+    this.snapshot.status = remoteEnabled ? (this.ctx?.isIdle() === false ? "active" : "idle") : "sharing_off";
     this.send({ type: "session.update", session: { remoteEnabled, status: this.snapshot.status } });
     if (remoteEnabled) {
       if (this.isActivated()) { this.activate(); void this.connect(); }
@@ -262,6 +293,9 @@ export class CompanionBridge implements AskChannel {
     this.popups.clear();
     this.restoreStatus?.();
     this.restoreStatus = undefined;
+    this.restoreNotify?.();
+    this.restoreNotify = undefined;
+    this.clearPendingCommand();
     if (this.metadataTimer) clearInterval(this.metadataTimer);
     this.metadataTimer = undefined;
     for (const entry of [...this.asks.values()]) entry.settle(null);
@@ -270,12 +304,8 @@ export class CompanionBridge implements AskChannel {
       pending.resolve({ ok: false, error: "Session sharing ended." });
     }
     this.pendingDeletes.clear();
-    if (this.reconnect) clearTimeout(this.reconnect);
-    this.reconnect = undefined;
-    if (this.heartbeat) clearTimeout(this.heartbeat);
-    const ws = this.ws;
-    this.ws = undefined;
-    ws?.close();
+    // Keep the bridge WebSocket open as a dormant control channel: the daemon uses it to
+    // send session.reactivate (and only that) while sharing is off. Events stop flowing.
   }
 
   isRemoteEnabled() {
@@ -289,7 +319,8 @@ export class CompanionBridge implements AskChannel {
   /** Only an explicit sharing command may activate this session's bridge. */
   activate() {
     this.activated = true;
-    if (this.snapshot.remoteEnabled && this.ctx?.hasUI && !this.restoreDialogs) this.restoreDialogs = relayDialogs(this.ctx.ui, this, this.toolDialogs, this.popups);
+    this.relayNotices(this.ctx);
+    if (this.snapshot.remoteEnabled && this.ctx?.hasUI && !this.restoreDialogs) this.restoreDialogs = relayDialogs(this.ctx.ui, this, this.toolDialogs, this.popups, this.dialogRelayOptions());
     if (!this.snapshot.remoteEnabled) return;
     const ui = this.ctx?.ui;
     if (ui && typeof ui.setStatus === "function" && !this.restoreStatus) {
@@ -315,15 +346,16 @@ export class CompanionBridge implements AskChannel {
 
   /** Connect to the shared daemon only after this session opted in. */
   async connect() {
-    if (!this.activated || !this.snapshot.remoteEnabled || this.closed || this.connecting) return;
+    if (!this.activated || this.closed || this.connecting) return;
     if (this.ws && this.ws.readyState <= WebSocket.OPEN) return; // connecting or already live
     this.connecting = true;
     try {
       // After a live connection drops (e.g. a dev daemon restarting), give it a grace
-      // period to come back before launching a replacement.
-      const allowSpawn = !this.everConnected || (this.downSince > 0 && Date.now() - this.downSince > 20_000);
+      // period to come back before launching a replacement. A dormant channel never
+      // launches a daemon by itself; it only reconnects to the daemon that is there.
+      const allowSpawn = this.snapshot.remoteEnabled && (!this.everConnected || (this.downSince > 0 && Date.now() - this.downSince > 20_000));
       if (allowSpawn) await ensureDaemon((message, level = "info") => this.log(message, level));
-      if (this.closed || !this.snapshot.remoteEnabled) return;
+      if (this.closed) return;
       this.open();
     } catch (error) {
       this.log("Could not reconnect to Pi Companion: " + String(error), "warning");
@@ -345,15 +377,15 @@ export class CompanionBridge implements AskChannel {
     };
     ws.on("ping", alive); // ws automatically pongs; the watchdog detects silent loss.
     ws.on("open", () => {
-      if (this.ws !== ws || this.closed || !this.snapshot.remoteEnabled) return ws.terminate();
+      if (this.ws !== ws || this.closed) return ws.terminate();
       alive();
       this.everConnected = true;
       this.downSince = 0;
       this.retryDelay = 1000;
-      this.send({ type: "register", session: this.snapshot });
+      this.send({ type: "register", session: this.snapshot, features: ["settings"] });
     });
     ws.on("message", raw => {
-      if (this.ws !== ws || this.closed || !this.snapshot.remoteEnabled) return;
+      if (this.ws !== ws || this.closed) return;
       alive();
       const failure = (error: unknown) => this.send({ type: "error", message: "Invalid server message: " + String(error) });
       try { void this.handle(JSON.parse(raw.toString()) as ServerMessage).catch(failure); }
@@ -385,6 +417,9 @@ export class CompanionBridge implements AskChannel {
     this.popups.clear();
     this.restoreStatus?.();
     this.restoreStatus = undefined;
+    this.restoreNotify?.();
+    this.restoreNotify = undefined;
+    this.clearPendingCommand();
     if (this.metadataTimer) clearInterval(this.metadataTimer);
     this.metadataTimer = undefined;
     for (const entry of [...this.asks.values()]) entry.settle(null);
@@ -394,10 +429,15 @@ export class CompanionBridge implements AskChannel {
   }
 
   emit(event: string, payload: unknown) {
+    // A dormant (sharing-off) channel carries no feed traffic; only the explicit shutdown and
+    // a reactivation error from the bridge itself are still sent.
+    if (!this.snapshot.remoteEnabled && event !== "session.shutdown" && event !== "command.notice") return;
     this.send({ type: "event", event, payload });
   }
 
-  updateStatus(status: "active" | "idle" | "stopped") {
+  updateStatus(status: "active" | "idle") {
+    // Local runs while sharing is off must not turn sharing_off back into an active status.
+    if (!this.snapshot.remoteEnabled) return;
     this.snapshot.status = status;
     this.send({ type: "session.update", session: { status } });
   }
@@ -408,16 +448,22 @@ export class CompanionBridge implements AskChannel {
    */
   ask(input: AskInput, signal?: AbortSignal) {
     const request: AskRequest = { ...input, requestId: randomUUID(), createdAt: new Date().toISOString() };
+    const timeoutMs = this.dialogTimeoutMs();
+    let effectiveSignal = signal;
+    if (timeoutMs > 0) {
+      const timeout = AbortSignal.timeout(timeoutMs);
+      effectiveSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    }
     return new Promise<AskAnswers | null>(resolve => {
-      if (!this.isActivated() || !this.snapshot.remoteEnabled || signal?.aborted) return resolve(null);
+      if (!this.isActivated() || !this.snapshot.remoteEnabled || effectiveSignal?.aborted) return resolve(null);
       const onAbort = () => settle(null);
       const settle = (answers: AskAnswers | null) => {
         if (!this.asks.delete(request.requestId)) return;
-        signal?.removeEventListener("abort", onAbort);
+        effectiveSignal?.removeEventListener("abort", onAbort);
         this.publishAsks();
         resolve(answers);
       };
-      signal?.addEventListener("abort", onAbort, { once: true });
+      effectiveSignal?.addEventListener("abort", onAbort, { once: true });
       this.asks.set(request.requestId, { request, settle });
       this.publishAsks();
     });
@@ -448,13 +494,111 @@ export class CompanionBridge implements AskChannel {
 
   private scheduleReconnect() {
     if (this.reconnect) clearTimeout(this.reconnect);
-    if (!this.activated || !this.snapshot.remoteEnabled || this.closed) return;
+    if (!this.activated || this.closed) return;
     this.reconnect = setTimeout(() => void this.connect(), this.retryDelay);
     this.retryDelay = Math.min(this.retryDelay * 2, 10_000);
   }
 
+  /**
+   * Relay notices other extensions emit (their command output) while a remote command runs.
+   * Pi hands every extension the same ui object, so patching notify once reaches them all —
+   * the same seam relayDialogs uses for dialogs. The terminal notification still happens.
+   */
+  private relayNotices(ctx: ExtensionContext | undefined) {
+    const ui = ctx?.ui;
+    if (!ui || typeof ui.notify !== "function" || this.notifyUi === ui) return;
+    this.restoreNotify?.();
+    const original = ui.notify;
+    const bridge = this;
+    const wrapped: typeof original = function(message, type) {
+      original.call(ui, message, type);
+      if (bridge.pendingCommand && bridge.isActivated()) {
+        bridge.emit("command.notice", { text: String(message), level: type ?? "info" });
+      }
+    };
+    ui.notify = wrapped;
+    this.notifyUi = ui;
+    this.restoreNotify = () => {
+      if (ui.notify === wrapped) ui.notify = original;
+      if (this.notifyUi === ui) this.notifyUi = undefined;
+    };
+  }
+
+  /** The extension command a slash text names, or null for a prompt/template/skill/plain text. */
+  private extensionCommandName(text: string): string | null {
+    const trimmed = text.trimStart();
+    if (!trimmed.startsWith("/")) return null;
+    const name = trimmed.slice(1).split(/\s/, 1)[0];
+    if (!name) return null;
+    try {
+      const listed = this.pi.getCommands?.() ?? [];
+      return listed.some(command => command.name === name && command.source === "extension") ? name : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private clearPendingCommand() {
+    if (!this.pendingCommand) return;
+    clearTimeout(this.pendingCommand.timer);
+    this.pendingCommand = undefined;
+  }
+
+  /** How long notices are attributed to a remote command; Pi gives no completion signal. */
+  private armPendingCommand(name: string) {
+    this.clearPendingCommand();
+    const timer = setTimeout(() => {
+      if (this.pendingCommand?.timer === timer) this.pendingCommand = undefined;
+    }, 60_000);
+    timer.unref?.();
+    this.pendingCommand = { name, timer };
+  }
+
+  /**
+   * Send a remote prompt/steer through Pi. Pi itself dispatches an extension command first
+   * (AgentSession.prompt, expandPromptTemplates) and only expands skills/templates or queues
+   * text otherwise — the same path the TUI takes when a person types the slash command.
+   *
+   * `pi.sendUserMessage` returns before an async command handler finishes, so the notice relay
+   * is armed for a window rather than just around the call; an async handler (starting the
+   * design canvas, then notifying) notifies after the call has returned.
+   */
+  private async runRemotePrompt(text: string, deliverAs: "followUp" | "steer") {
+    const command = this.extensionCommandName(text);
+    if (command) this.armPendingCommand(command);
+    else this.clearPendingCommand();
+    try {
+      // Pi also counts startup handlers as busy; explicit delivery avoids a race
+      // between a remote submit and a run starting after the dashboard refreshed.
+      await this.pi.sendUserMessage(text, { deliverAs, expandPromptTemplates: true });
+    } catch (error) {
+      this.clearPendingCommand();
+      if (!command) throw error;
+      this.emit("command.notice", { text: `/${command}: ${error instanceof Error ? error.message : String(error)}`, level: "error" });
+    }
+  }
+
+  private async reactivateSharing() {
+    if (!this.activated || this.closed) return;
+    const ctx = this.ctx;
+    if (!ctx || !this.reactivateHandler) {
+      this.emit("command.notice", { text: "This session cannot re-enable sharing by itself; run /remote-control on in the session.", level: "warning" });
+      return;
+    }
+    try {
+      await this.reactivateHandler(ctx);
+    } catch (error) {
+      this.emit("command.notice", { text: `Could not re-enable sharing: ${error instanceof Error ? error.message : String(error)}`, level: "error" });
+    }
+  }
+
   private async handle(message: ServerMessage) {
     if (message.type === "ping") return;
+    if (message.type === "settings") {
+      const seconds = Number(message.dialogTimeoutSeconds);
+      if (Number.isFinite(seconds) && seconds >= 0) this.dialogTimeoutSeconds = Math.trunc(seconds);
+      return;
+    }
     if (message.type === "temp.files") {
       this.tempFiles = message.files;
       return;
@@ -468,15 +612,21 @@ export class CompanionBridge implements AskChannel {
       return;
     }
 
+    // Only a well-formed command is actionable. An unknown message type (a newer daemon,
+    // or a capability this bridge did not announce) must be ignored, never crash the socket.
+    if (message.type !== "command" || !message.command || typeof message.command.type !== "string") return;
     const command = message.command;
+    // The dormant channel (sharing off) accepts only the reactivation command.
+    if (!this.snapshot.remoteEnabled && command.type !== "session.reactivate") return;
     switch (command.type) {
+      case "session.reactivate":
+        await this.reactivateSharing();
+        break;
       case "prompt":
-        // Pi also counts startup handlers as busy; explicit delivery avoids a race
-        // between a remote submit and a run starting after the dashboard refreshed.
-        await this.pi.sendUserMessage(command.text, { deliverAs: "followUp", expandPromptTemplates: true });
+        await this.runRemotePrompt(command.text, "followUp");
         break;
       case "steer":
-        await this.pi.sendUserMessage(command.text, { deliverAs: "steer", expandPromptTemplates: true });
+        await this.runRemotePrompt(command.text, "steer");
         break;
       case "abort":
         this.ctx?.abort();
