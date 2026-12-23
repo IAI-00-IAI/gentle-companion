@@ -137,6 +137,10 @@ impl ManagedStore {
         self.entries.get(session_id).map(|entry| entry.record.pid)
     }
 
+    pub fn record(&self, session_id: &str) -> Option<ManagedRecord> {
+        self.entries.get(session_id).map(|entry| entry.record.clone())
+    }
+
     pub fn contains(&self, session_id: &str) -> bool {
         self.entries.contains_key(session_id)
     }

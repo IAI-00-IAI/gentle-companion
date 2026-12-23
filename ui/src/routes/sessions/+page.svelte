@@ -230,8 +230,13 @@ $effect(() => { $langStore; });
 <div class="page automation-workspace">
   <PageHero icon={clayIcon} eyebrow={t('sessions.eyebrow')} title={t('sessions.title')} subtitle={t('sessions.subtitle')}>
     <button class="btn-bento primary" disabled={capabilityReason !== null} onclick={openNew}><Icon name="plus" />{t('sessions.new.action')}</button>
-    {#if capabilityReason}<p class="subtle" role="status">{t(CAPABILITY_REASON_KEY[capabilityReason])}</p>{/if}
   </PageHero>
+  {#if capabilityReason}
+    <!-- The reason sits below the hero, full width: inside the hero row a long sentence became a
+         third flex item beside the copy block and the button, and pushed the title and subtitle
+         out of shape. -->
+    <p class="capability-notice" role="status">{t(CAPABILITY_REASON_KEY[capabilityReason])}</p>
+  {/if}
 
   <div class="toolbar clay">
     <label class="search">
@@ -424,6 +429,7 @@ $effect(() => { $langStore; });
   .session-list { display: grid; gap: calc(16px * var(--dens)); padding: 0; margin: 0; list-style: none; min-width: 0; }
   .session-list li { min-width: 0; }
   .list-summary { margin: calc(-4px * var(--dens)) calc(4px * var(--dens)) calc(-4px * var(--dens)); color: var(--text-2); font-size: 0.8rem; }
+  .capability-notice { margin: 0; padding: calc(10px * var(--dens)) calc(12px * var(--dens)); border: 1px solid var(--border); border-radius: 14px; background: var(--surface-2); color: var(--text-2); font-size: 0.82rem; overflow-wrap: anywhere; }
   @media (max-width: 1100px) {
     .toolbar { grid-template-columns: minmax(0, 1fr); gap: calc(16px * var(--dens)); padding: calc(16px * var(--dens)); }
     .segmented { width: 100%; }

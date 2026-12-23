@@ -28,6 +28,18 @@ import type { AskAnswers, AskRequest, FederatedAsk, GitWorktree, PairedDevice, P
  */
 const TOKEN_KEY = 'piCompanionDeviceToken';
 
+/**
+ * The paired device's stored credential, if this browser has one. Never throws: a locked-down
+ * storage must degrade to "no token" (local console behaviour), not fail the boot.
+ */
+function storedDeviceToken(): string | null {
+  try {
+    return typeof localStorage === 'undefined' ? null : localStorage.getItem(TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
 /** Tunnel mode: re-read on each use so the QR pairing fragment (consumed at boot) activates it. */
 function tunnelConfig(): TunnelConfig | null {
   return readTunnelConfig(typeof localStorage === 'undefined' ? null : localStorage);
@@ -296,7 +308,15 @@ class Companion {
       // No explicit timeout: workspaceRequest already gives tunnel transports 30s and
       // direct requests 10s. Pinning the LAN value here aborts a cold tunnel boot, whose
       // runtime load runs through the relay before this request is even sent.
-      const context = await workspaceRequest<{ remote: boolean; version: string; uploadPolicy?: UploadPolicy; tailcatStatus?: TailcatStatus; httpsPort?: number; sessionsCreate?: boolean; allowHeadlessSessions?: boolean }>('/api/context', {}, undefined, 'json', this.effectiveTransport());
+      // The device token has to ride the context request. `remote_context` answers
+      // `sessionsCreate` from the bearer's device record (server/src/main.rs), and without the
+      // header it answers false: reading the token only after this call left every device
+      // booting with the capability denied even when the daemon had granted it.
+      const storedToken = storedDeviceToken();
+      const contextHeaders: RequestInit = storedToken
+        ? { headers: { authorization: 'Bearer ' + storedToken } }
+        : {};
+      const context = await workspaceRequest<{ remote: boolean; version: string; uploadPolicy?: UploadPolicy; tailcatStatus?: TailcatStatus; httpsPort?: number; sessionsCreate?: boolean; allowHeadlessSessions?: boolean }>('/api/context', contextHeaders, undefined, 'json', this.effectiveTransport());
       if (this.directUsable === false && tunnelConfig()) {
         // Tunnel worked: re-probe direct on the next boot (the phone may have moved).
         this.directUsable = null;
@@ -311,7 +331,7 @@ class Companion {
       this.sessionsCreate = context.sessionsCreate !== false;
       this.allowHeadlessSessions = context.allowHeadlessSessions !== false;
       this.version = context.version;
-      this.token = this.remote ? localStorage.getItem(TOKEN_KEY) : null;
+      this.token = this.remote ? storedToken : null;
       if (context.tailcatStatus && typeof context.tailcatStatus.running === 'boolean') this.onTailcatUpdate?.(context.tailcatStatus);
       this.httpsPort = typeof context.httpsPort === 'number' && context.httpsPort > 0 ? context.httpsPort : 0;
       this.bootError = '';
@@ -681,15 +701,26 @@ class Companion {
       case 'resync':
         // This socket fell behind and the daemon dropped frames; re-read the snapshots so a
         // missed question or status change shows up now instead of at the next reconnect.
+        // The context is re-read too: a device's create/resume capability lives there, and the
+        // daemon announces a capability flip with this message because `devices.update` never
+        // reaches a device socket (`visible_to_device` in server/src/main.rs).
         void this.refresh().catch(() => {});
+        void this.refreshUploadPolicy().catch(() => {});
         break;
       case 'files.update':
         this.files = { ...this.files, [message.sessionId]: message.files };
         break;
       case 'devices.update':
-        // Several sockets can open/close at once; coalesce refreshes.
+        // Several sockets can open/close at once; coalesce refreshes. A paired device has no
+        // device list (`refreshDevices` returns early when not admin) and learns its own
+        // `sessionsCreate`/`allowHeadlessSessions` from `/api/context`, so a capability flipped on
+        // the local console must re-read the context too, or the open device keeps the button
+        // disabled until it reloads.
         clearTimeout(this.devicesTimer);
-        this.devicesTimer = setTimeout(() => void this.refreshDevices().catch(() => {}), 150);
+        this.devicesTimer = setTimeout(() => {
+          void this.refreshDevices().catch(() => {});
+          void this.refreshUploadPolicy().catch(() => {});
+        }, 150);
         break;
       case 'tailcat.update':
         const status = message.status as TailcatStatus;

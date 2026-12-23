@@ -26,7 +26,7 @@ Screenshots use demo sessions, not private conversation data, and are regenerate
 **Requirements:** Node **22.19+** — the same floor Gentle Shell 1.4.0 declares — and stable Rust only when
 you build from source; the npm package ships the daemon binary, so installing needs no toolchain.
 
-**Two packages, two versions, and neither is «the newer one».** Companion is **0.9.20**. The channel between
+**Two packages, two versions, and neither is «the newer one».** Companion is **0.9.21**. The channel between
 agents is **Gentle Intercom, 0.20.6**, on npm as `gentle-intercom` and in [its own
 repository](https://github.com/IAI-00-IAI/gentle-intercom); its README carries the install line and the
 requirement for correlated answers: **both ends need 0.20.3 or newer**. Separate releases, separate
@@ -39,8 +39,8 @@ nothing of you.
 
     gentle-shell install npm:gentle-companion
 
-**Both packages are on the npm registry.** `npm:gentle-companion` resolves to **0.9.20**, and the line below
-installs that same 0.9.20 from the repository, which is where the tag lives:
+**Both packages are on the npm registry.** `npm:gentle-companion` resolves to **0.9.21**, and the line below
+installs that same 0.9.21 from the repository, which is where the tag lives:
 
     gentle-shell install git:github.com/IAI-00-IAI/gentle-companion
 
@@ -220,7 +220,11 @@ A session that stops sharing is listed as `sharing_off` instead of vanishing. Th
 
 **New sessions from the client**: `POST /api/sessions {cwd, name?, model?, prompt?}` creates one when `cwd` falls inside the `sessionRoots` allowlist (empty by default, which disables creation; entries are canonicalised), within `maxManagedSessions` (default 4). A paired device also needs the `sessionsCreate` capability — a checkbox when pairing, a switch on the Devices panel, `PATCH /api/devices/{id}` — off by default for devices paired before it existed.
 
+Device capabilities are live: a paired device reads its own `sessionsCreate` and `allowHeadlessSessions` in `/api/context` with its Bearer token during `boot()`, and when the capability changes in the Devices panel the daemon sends a targeted `resync` to that device — its UI re-reads the context and enables or disables **Reactivate / Terminate / New session** without reloading. When a device cannot open or resume sessions, the reason appears as a full-width notice below the Sessions header (it used to be a flex item in the hero that broke the title row on mobile).
+
 **Per-session device access** (local console): `GET/PUT /api/sessions/{id}/devices` with `mode: "all" | "selected"` and `deviceIds` (default `all`; an empty list means the local console only). It applies to device HTTP routes, WebSockets and bridge tokens (a denied bridge token answers 404); revoking access emits `session.removed`, and a device granted access resyncs.
+
+**Handoff to a TUI** (local console only; a paired device gets 403): for a managed session, `POST /api/sessions/{id}/handoff` stops the RPC process cleanly, drops it from `managed_sessions` and its lock, leaves `managed: false` and answers `200 {sessionId, outcome: "handed_off", command: "gentle-shell --session <path>", cwd, name?}`. Refusals: `409 not_managed`, `409 process_alive {pid}`, `404 not_found`, `404 no_session_file` (the process is not killed), `502 terminate_failed`, `400 bad_request`. In the UI, the session-detail menu offers **Open in TUI** when it is the local console and `session.managed === true`; it asks for confirmation and shows the command and cwd with a copy button. When that TUI closes, the session is `ended` and it can be resumed again. (Phase 3a only: a persistent tmux/PTY TUI and running outside the cgroup are not part of this release.)
 
 ## Questions from Gentle Shell
 
@@ -740,7 +744,7 @@ Clone the repository, then:
 
 `npm run serve` builds the embedded Svelte UI and starts the Rust daemon in the foreground. It prints:
 
-      Gentle Companion v0.9.20
+      Gentle Companion v0.9.21
 
       Console          http://127.0.0.1:43721
       Paired devices   http://127.0.0.1:43722
@@ -830,7 +834,9 @@ The design follows a few non-negotiable rules:
 
 ## Changes
 
-**New in 0.9.20:** **session lifecycle**. Sessions report one of six statuses — `active`, `idle`, `sharing_off`, `reconnecting`, `disconnected_live`, `ended` — and only `ended` blocks or archives; a lost WebSocket for more than 30 seconds while Pi is alive is `disconnected_live`, not a finished session. A dormant `sharing_off` session can be **reactivated** from the console (`POST /api/sessions/{id}/reactivate`: RPC headless session with `GENTLE_COMPANION_SHARE=1`, pid guard + lockfile, `maxManagedSessions`), a managed one **terminated** (`POST /api/sessions/{id}/terminate`), and managed sessions resume after a daemon restart (`session.managed` in the snapshot; `allowHeadlessSessions` default off, `dialogTimeoutSeconds` default 600, 0 disables). A client can create a **new session** with `POST /api/sessions {cwd, name?, model?, prompt?}` behind `sessionRoots` (empty = disabled), `maxManagedSessions` (4) and the per-device `sessionsCreate` capability. **Per-session device access** (`GET/PUT /api/sessions/{id}/devices`: `all` or selected devices; empty = console only) covers device routes, WebSockets and bridge tokens (404 if denied; `session.removed` on revoke; resync when granted). The **design canvas** renders embedded in the bridge preview instead of another tab (no `frame-ancestors` in the bridge CSP, the sandbox stays; the shim survives `replaceState`), extension command notices reach the feed as a **Command** entry (`command.notice`), the daemon and bridge negotiate a `settings` feature so old bridges keep working and an unknown message never breaks the socket, `/reload` no longer marks a session `ended`, the Spanish UI is neutral (`tú`, no voseo), and `npm run check:readme` compares the READMEs' version claims with `package.json` before tagging.
+**New in 0.9.21:** **handoff to a TUI**. A managed session can hand itself back to a real terminal: `POST /api/sessions/{id}/handoff` (local console only; a paired device gets 403) stops the RPC process cleanly, releases `session.managed` and its lock, and returns `{sessionId, outcome: "handed_off", command: "gentle-shell --session <path>", cwd, name?}` (refusals `409 not_managed`, `409 process_alive`, `404 not_found`, `404 no_session_file`, `502 terminate_failed`, `400 bad_request`). The session-detail menu offers **Open in TUI** when the session is managed and the console is local: it confirms, shows the command and cwd with a copy button, and once that TUI closes the session is `ended` and can be resumed again. Device capabilities are now live: a device reads its `sessionsCreate` and `allowHeadlessSessions` from `/api/context` at boot and the daemon sends it a targeted `resync` when they change, so **Reactivate / Terminate / New session** enable or disable without reload; the reason a device cannot open or resume sessions is a full-width notice under the Sessions header.
+
+**In 0.9.20:** **session lifecycle**. Sessions report one of six statuses — `active`, `idle`, `sharing_off`, `reconnecting`, `disconnected_live`, `ended` — and only `ended` blocks or archives; a lost WebSocket for more than 30 seconds while Pi is alive is `disconnected_live`, not a finished session. A dormant `sharing_off` session can be **reactivated** from the console (`POST /api/sessions/{id}/reactivate`: RPC headless session with `GENTLE_COMPANION_SHARE=1`, pid guard + lockfile, `maxManagedSessions`), a managed one **terminated** (`POST /api/sessions/{id}/terminate`), and managed sessions resume after a daemon restart (`session.managed` in the snapshot; `allowHeadlessSessions` default off, `dialogTimeoutSeconds` default 600, 0 disables). A client can create a **new session** with `POST /api/sessions {cwd, name?, model?, prompt?}` behind `sessionRoots` (empty = disabled), `maxManagedSessions` (4) and the per-device `sessionsCreate` capability. **Per-session device access** (`GET/PUT /api/sessions/{id}/devices`: `all` or selected devices; empty = console only) covers device routes, WebSockets and bridge tokens (404 if denied; `session.removed` on revoke; resync when granted). The **design canvas** renders embedded in the bridge preview instead of another tab (no `frame-ancestors` in the bridge CSP, the sandbox stays; the shim survives `replaceState`), extension command notices reach the feed as a **Command** entry (`command.notice`), the daemon and bridge negotiate a `settings` feature so old bridges keep working and an unknown message never breaks the socket, `/reload` no longer marks a session `ended`, the Spanish UI is neutral (`tú`, no voseo), and `npm run check:readme` compares the READMEs' version claims with `package.json` before tagging.
 
 **In 0.9.19:** the companion home is now `gentle-companion` (it moved from `pi-companion` on first start, announced), and the environment variables are renamed to `GENTLE_COMPANION_*` — the old `PI_COMPANION_*` name is still read with a warning. The systemd unit, macOS LaunchAgent and Windows task carry the new name too. The per-user background service is an explicit choice (`GENTLE_COMPANION_SERVICE=1`), removed with `/companion uninstall [--purge]`; quota requests are off unless `GENTLE_COMPANION_QUOTAS=1`; an automation that runs commands requires the confirmation token (`GENTLE_COMPANION_AUTOMATION_TOKEN`, sent as `X-Companion-Automation-Token`). The Linux ARM64 daemon is built and released as well — five targets — and the extension resolves its asset name. Settings → Tunnel gains two more ways out: the **portal tunnel** (own relay, TLS ending on our side) and the **inverse SSH tunnel** (`ssh -R`), with the operator guide in `docs/connection-methods-guide.md` and the plan behind it in `docs/connection-methods.md`. CI runs on every push and pull request. Also: the question sheet floats and speaks Spanish, the model chip opens a searchable picker, the palette can be customised, and the TLS listener retries and says why it is not running.
 

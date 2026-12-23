@@ -36,19 +36,32 @@ test('the pairing response is shown and typed', () => {
   assert.match(page, /t\('devices\.pair\.sessions\.notgranted'\)/);
 });
 
-test('the checkbox that grants it is off by default and labelled like the device switch', () => {
+test('the invitation checkbox names the invitation, not the already-paired devices', () => {
   assert.match(page, /let sessionsCreate = \$state\(false\)/, 'a new invitation grants nothing until asked');
   assert.match(page, /bind:checked=\{sessionsCreate\}/, 'the checkbox drives it');
-  // The same capability under the same words in both places: one permission, one label.
+  // This test used to assert the opposite — that the pairing checkbox and the per-device switch
+  // carried the same words (same permission, one label). Ricardo reported the confusion on the
+  // field: the checkbox above only colours the next invitation while the switch on a row changes
+  // a device that already exists, so the two now read differently and this one says which.
   assert.match(page, /t\('devices\.pair\.sessions\.label'\)/);
   assert.match(page, /t\('devices\.sessions\.label'\)/);
   setLang('en');
-  assert.equal(t('devices.pair.sessions.label'), t('devices.sessions.label'));
-  assert.equal(t('devices.pair.sessions.label'), 'Can open/resume sessions');
+  assert.equal(t('devices.pair.sessions.label'), 'Can open/resume sessions (this invitation)');
+  assert.notEqual(t('devices.pair.sessions.label'), t('devices.sessions.label'));
   setLang('es');
-  assert.equal(t('devices.pair.sessions.label'), t('devices.sessions.label'));
-  assert.equal(t('devices.pair.sessions.label'), 'Puede abrir/reanudar sesiones');
+  assert.equal(t('devices.pair.sessions.label'), 'Puede abrir/reanudar sesiones (esta invitación)');
+  assert.notEqual(t('devices.pair.sessions.label'), t('devices.sessions.label'));
   setLang('en');
+});
+
+test('a capability flipped on the local console reaches the open device: devices.update re-reads the context', () => {
+  // update_device_capability broadcasts `devices.update`. A device has no device list
+  // (`refreshDevices` returns early when not admin) and learns its own capability from
+  // `/api/context`, so the handler must re-read the context too, coalesced under the same timer.
+  assert.match(companion, /case 'devices\.update':[\s\S]{0,700}?refreshDevices\(\)[\s\S]{0,200}?refreshUploadPolicy\(\)/);
+  assert.match(companion, /async refreshUploadPolicy\(\)[\s\S]{0,400}?context\.sessionsCreate[\s\S]{0,200}?context\.allowHeadlessSessions/);
+  assert.match(companion, /this\.sessionsCreate = context\.sessionsCreate/);
+  assert.match(companion, /this\.allowHeadlessSessions = context\.allowHeadlessSessions/);
 });
 
 test('each paired device has its own switch, and it PATCHes that device', () => {

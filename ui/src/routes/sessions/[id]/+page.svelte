@@ -31,6 +31,7 @@
     type ReactivateAnswer, type ReactivateState
   } from '#lib/reactivate.ts';
   import { terminateAnswerState, terminateErrorState, terminatePath, type TerminateAnswer, type TerminateState } from '#lib/terminate.ts';
+  import { handoffAnswerState, handoffErrorState, handoffPath, type HandoffAnswer, type HandoffState } from '#lib/handoff.ts';
   import {
     sessionAclBody, sessionAclErrorState, sessionAclRevokedMessage, sessionAclSummary, sessionAclView,
     sessionDevicesPath, type SessionAclErrorState, type SessionAclMode, type SessionAclView, type SessionDevicesAnswer
@@ -409,6 +410,47 @@
       terminateState = terminateErrorState(error);
     } finally {
       terminating = false;
+    }
+  }
+  /**
+   * Handing a daemon-managed session back to the local TUI (`POST /api/sessions/{id}/handoff`).
+   * Local console only — a device is answered 403 — and only for a session the snapshot says the
+   * daemon manages. It stops the headless process, so it asks first; on success the command to
+   * paste and the directory are drawn with a copy button.
+   */
+  let handoffConfirm = $state(false);
+  let handoffState = $state<HandoffState | null>(null);
+  let handingOff = $state(false);
+  let handoffCopied = $state(false);
+
+  async function runHandoff() {
+    if (handingOff) return;
+    handingOff = true;
+    try {
+      const answer = await companion.request<HandoffAnswer>(handoffPath(id), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({})
+      });
+      handoffConfirm = false;
+      handoffCopied = false;
+      handoffState = handoffAnswerState(answer);
+    } catch (error) {
+      handoffConfirm = false;
+      handoffState = handoffErrorState(error);
+    } finally {
+      handingOff = false;
+    }
+  }
+
+  async function copyHandoffCommand() {
+    const command = handoffState?.command ?? '';
+    if (!command) return;
+    try {
+      await navigator.clipboard.writeText(command);
+      handoffCopied = true;
+    } catch {
+      handoffCopied = false;
     }
   }
   let mode = $state<'auto' | 'plan'>('auto');
@@ -1142,6 +1184,57 @@ $effect(() => { $langStore; });
                 {#if terminateState.detail}<span class="reactivate-detail">{terminateState.detail}</span>{/if}
               </p>
             {/if}
+          {/if}
+          {#if aclAvailable && session.managed === true}
+            <!-- Hand a daemon-managed session back to the local TUI: POST /api/sessions/{id}/handoff.
+                 Local console only (a device is answered 403), and only for a session the snapshot
+                 says the daemon manages. It stops the headless process, so it asks first. -->
+            {#if handoffConfirm}
+              <p class="reactivate-confirm" role="alert">
+                {t('session.handoff.confirm', { session: sessionTitle(session) })}
+              </p>
+              <div class="reactivate-buttons">
+                <button type="button" class="btn btn-primary" disabled={handingOff || capabilityReason !== null} onclick={() => void runHandoff()}>
+                  <Icon name="monitor" size={16} /><span>{t('session.handoff.confirm.action')}</span>
+                </button>
+                <button type="button" class="btn" disabled={handingOff} onclick={() => (handoffConfirm = false)}>
+                  <Icon name="close" size={16} /><span>{t('session.handoff.confirm.cancel')}</span>
+                </button>
+              </div>
+            {:else}
+              <button
+                type="button"
+                class="btn btn-ghost"
+                disabled={handingOff || capabilityReason !== null}
+                aria-label={t('session.handoff.aria', { session: sessionTitle(session) })}
+                onclick={() => { handoffState = null; handoffCopied = false; handoffConfirm = true; }}>
+                <Icon name="monitor" size={16} />{t('session.handoff.action')}
+              </button>
+            {/if}
+          {/if}
+          {#if handoffState}
+            <!-- The result lives outside the managed gate on purpose: an accepted handoff clears
+                 `managed` in the snapshot, and the command to paste has to stay on screen after.
+                 The `handed_off` state is only reachable with a command (`handoff.ts`). -->
+            <div class="reactivate-message {handoffState.phase === 'error' ? 'error' : handoffState.phase === 'handed' ? 'handed' : 'notice'}" role={handoffState.phase === 'error' ? 'alert' : 'status'}>
+              <span>{t(handoffState.messageKey)}</span>
+              {#if handoffState.phase === 'handed'}
+                {#if handoffState.cwd}
+                  <span class="handoff-label">{t('session.handoff.handed.cwd')}</span>
+                  <code class="handoff-value">{handoffState.cwd}</code>
+                {/if}
+                <span class="handoff-label">{t('session.handoff.handed.command')}</span>
+                <div class="handoff-row">
+                  <code class="handoff-value">{handoffState.command}</code>
+                  <button type="button" class="btn" onclick={() => void copyHandoffCommand()}>
+                    <Icon name="copy" size={16} /><span>{handoffCopied ? t('session.handoff.copied') : t('session.handoff.copy')}</span>
+                  </button>
+                </div>
+                <span class="handoff-note">{t('session.handoff.handed.instructions')}</span>
+              {:else if handoffState.detail}
+                <span class="reactivate-detail">{handoffState.detail}</span>
+              {/if}
+            </div>
           {/if}
         </div>
       </details>
@@ -2876,6 +2969,12 @@ $effect(() => { $langStore; });
   .reactivate-message.error { border-color: var(--danger); color: var(--danger); background: var(--danger-soft); }
   .reactivate-detail { color: var(--text-2); font-size: 0.78rem; overflow-wrap: anywhere; }
   .reactivate-message.error .reactivate-detail { color: var(--danger); }
+  .reactivate-message.handed { border-color: var(--accent); }
+  .handoff-label { color: var(--text-2); font-size: 0.75rem; }
+  .handoff-value { display: block; padding: calc(8px * var(--dens)) calc(10px * var(--dens)); border-radius: 10px; background: var(--code-bg); color: var(--text); font: 0.78rem var(--mono); overflow-wrap: anywhere; white-space: pre-wrap; user-select: all; }
+  .handoff-row { display: flex; flex-wrap: wrap; align-items: flex-start; gap: calc(8px * var(--dens)); }
+  .handoff-row .handoff-value { flex: 1 1 240px; }
+  .handoff-note { color: var(--text-2); font-size: 0.78rem; }
   .upload-errors { margin: 0; padding: calc(10px * var(--dens)); list-style: none; border: 1px solid var(--danger); border-radius: 14px; color: var(--danger); background: var(--danger-soft); font-size: 0.8rem; }
   .upload-errors li { overflow-wrap: anywhere; }
   .upload-errors button { margin-left: calc(8px * var(--dens)); }

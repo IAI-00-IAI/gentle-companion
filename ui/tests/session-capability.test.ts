@@ -51,6 +51,12 @@ test('the list page disables Nueva sesión with the reason visible', () => {
   assert.match(list, /disabled=\{capabilityReason !== null\}/, 'Nueva sesión is disabled when gated');
   assert.match(list, /CAPABILITY_REASON_KEY\[capabilityReason\]/, 'the reason is shown');
   assert.match(list, /if \(capabilityReason !== null\) return;/, 'the dialog cannot be opened by keyboard either');
+  // The reason is a full-width notice below the hero, not a third flex item inside it: inside the
+  // hero row the long sentence squeezed the title and subtitle (Ricardo, build 6182b09).
+  const hero = list.match(/<PageHero[\s\S]*?<\/PageHero>/)?.[0] ?? '';
+  assert.ok(hero.length > 0, 'the page still has its hero');
+  assert.doesNotMatch(hero, /CAPABILITY_REASON_KEY\[capabilityReason\]/, 'the reason is not in the hero slot');
+  assert.match(list, /<\/PageHero>\s*\{#if capabilityReason\}\s*<!--[\s\S]*?--\>\s*<p class="capability-notice" role="status">/, 'it sits below the hero as its own notice');
 });
 
 test('the two reasons exist in both catalogues and name the switches', () => {

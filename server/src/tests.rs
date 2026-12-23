@@ -10433,3 +10433,147 @@ async fn device_management_endpoints_respect_the_session_acl() {
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["outcome"], "not_managed");
 }
+
+// ------------------------------------------------------- Phase 3a: handoff to the TUI
+
+#[cfg(unix)]
+#[tokio::test]
+async fn handoff_stops_a_managed_session_and_returns_the_tui_command() {
+    let _env = EnvGuard::lock(&["GENTLE_COMPANION_SESSION_PROGRAM"]);
+    let dir = scratch("handoff-test");
+    let program = write_fake_program(&dir);
+    unsafe { std::env::set_var("GENTLE_COMPANION_SESSION_PROGRAM", &program); }
+    let mut state = test_state();
+    state.sessions_home = dir.join("agent-home");
+    fs::create_dir_all(&state.sessions_home).await.unwrap();
+    let cwd = dir.join("work");
+    fs::create_dir_all(&cwd).await.unwrap();
+    let transcript = write_test_transcript(&state, &cwd, "hand-1").await;
+    insert_test_session(&state, "hand-1", &cwd, "ended", dead_process_pid(), true).await;
+    let local = local_router(state.clone());
+
+    let (status, body) = call(&local, reactivate_request("/api/sessions/hand-1/reactivate", Some(CONSOLE_ORIGIN), None, "{}")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let pid = u32::try_from(serde_json::from_str::<Value>(&body).unwrap()["pid"].as_u64().unwrap()).unwrap();
+    assert!(managed_sessions::process_alive(pid));
+    assert_eq!(state.sessions.read().await["hand-1"].snapshot["managed"], json!(true));
+
+    let lock_path = state.data_dir.join("locks").join("hand-1.lock");
+    {
+        let held = std::fs::OpenOptions::new().create(true).read(true).write(true).open(&lock_path).unwrap();
+        assert!(held.try_lock().is_err(), "the managed session holds the session lock before handoff");
+    }
+
+    let (status, body) = call(&local, reactivate_request("/api/sessions/hand-1/handoff", Some(CONSOLE_ORIGIN), None, "{}")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let answer: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(answer["sessionId"], "hand-1");
+    assert_eq!(answer["outcome"], "handed_off");
+    assert_eq!(answer["command"], json!(format!("gentle-shell --session {}", transcript.to_string_lossy())));
+    assert_eq!(answer["cwd"], json!(cwd.to_string_lossy()));
+    assert_eq!(answer["name"], "Test session");
+    assert!(!managed_sessions::process_alive(pid));
+    assert!(!state.managed_sessions.lock().unwrap().contains("hand-1"));
+    let persisted = fs::read_to_string(state.data_dir.join("managed-sessions.json")).await.unwrap_or_default();
+    assert!(!persisted.contains("hand-1"), "managed-sessions.json removed the handed-off session: {persisted}");
+    assert_eq!(state.sessions.read().await["hand-1"].snapshot.get("managed"), Some(&json!(false)));
+    let free = std::fs::OpenOptions::new().create(true).read(true).write(true).open(&lock_path).unwrap();
+    free.try_lock().expect("the session lock is released after handoff");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn handoff_reports_no_session_file_without_stopping_the_managed_process() {
+    let _env = EnvGuard::lock(&["GENTLE_COMPANION_SESSION_PROGRAM"]);
+    let dir = scratch("handoff-no-file");
+    let program = write_fake_program(&dir);
+    unsafe { std::env::set_var("GENTLE_COMPANION_SESSION_PROGRAM", &program); }
+    let mut state = test_state();
+    state.sessions_home = dir.join("agent-home");
+    fs::create_dir_all(&state.sessions_home).await.unwrap();
+    let cwd = dir.join("work");
+    fs::create_dir_all(&cwd).await.unwrap();
+    let transcript = write_test_transcript(&state, &cwd, "gone-1").await;
+    insert_test_session(&state, "gone-1", &cwd, "ended", dead_process_pid(), true).await;
+    let local = local_router(state.clone());
+
+    let (status, body) = call(&local, reactivate_request("/api/sessions/gone-1/reactivate", Some(CONSOLE_ORIGIN), None, "{}")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let pid = u32::try_from(serde_json::from_str::<Value>(&body).unwrap()["pid"].as_u64().unwrap()).unwrap();
+    fs::remove_file(&transcript).await.unwrap();
+
+    let (status, body) = call(&local, reactivate_request("/api/sessions/gone-1/handoff", Some(CONSOLE_ORIGIN), None, "{}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["outcome"], "no_session_file");
+    assert!(managed_sessions::process_alive(pid), "a failed handoff must not stop the managed process");
+    assert!(state.managed_sessions.lock().unwrap().contains("gone-1"));
+    stop_session_process(&state, "gone-1", pid).await.unwrap();
+}
+
+#[tokio::test]
+async fn handoff_refuses_non_managed_unknown_live_process_and_devices() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+    let cwd = scratch("handoff-refusals");
+    fs::create_dir_all(&cwd).await.unwrap();
+
+    insert_test_session(&state, "plain", &cwd, "ended", dead_process_pid(), true).await;
+    let (status, body) = call(&local, reactivate_request("/api/sessions/plain/handoff", Some(CONSOLE_ORIGIN), None, "{}")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["outcome"], "not_managed");
+
+    let (status, body) = call(&local, reactivate_request("/api/sessions/missing/handoff", Some(CONSOLE_ORIGIN), None, "{}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["outcome"], "not_found");
+
+    insert_test_session(&state, "live", &cwd, "idle", std::process::id(), true).await;
+    let (status, body) = call(&local, reactivate_request("/api/sessions/live/handoff", Some(CONSOLE_ORIGIN), None, "{}")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let refused: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(refused["outcome"], "process_alive");
+    assert_eq!(refused["pid"], json!(std::process::id()));
+    assert!(refused["message"].as_str().is_some_and(|message| !message.is_empty()));
+
+    let (status, body) = call(&local, reactivate_request("/api/sessions/plain/handoff", Some(CONSOLE_ORIGIN), None, "[]")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["outcome"], "bad_request");
+
+    let (device_id, token) = pair(&state).await;
+    state.devices.write().await.get_mut(&device_id).unwrap().sessions_create = true;
+    state.settings.write().await.allow_headless_sessions = true;
+    let (status, body) = call(&remote, reactivate_request("/api/sessions/plain/handoff", Some(DEVICE_ORIGIN), Some(&token), "{}")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["outcome"], "device_not_allowed");
+    let (status, _) = call(&remote, reactivate_request("/api/sessions/plain/handoff", Some(DEVICE_ORIGIN), Some("unknown"), "{}")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn changing_device_capability_notifies_the_affected_device_over_ws() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+    let (device_id, token) = pair(&state).await;
+    let (_other_id, other_token) = pair(&state).await;
+    let address = serve(remote.clone()).await;
+    let proto = format!("pi-companion, token.{token}");
+    let mut device = ws_connect(address, "/ws/browser", Some(DEVICE_ORIGIN), Some(&proto)).await.unwrap();
+    next_matching(&mut device, |v| v["type"] == "resync").await;
+    let other_proto = format!("pi-companion, token.{other_token}");
+    let mut other = ws_connect(address, "/ws/browser", Some(DEVICE_ORIGIN), Some(&other_proto)).await.unwrap();
+    next_matching(&mut other, |v| v["type"] == "resync").await;
+
+    let patch = |flag: bool| request("PATCH", &format!("/api/devices/{device_id}"), Some(CONSOLE_ORIGIN), None)
+        .header("content-type", "application/json")
+        .body(Body::from(json!({"sessionsCreate": flag}).to_string())).unwrap();
+    let (status, body) = call(&local, patch(true)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(next_matching(&mut device, |v| v["type"] == "resync").await["type"], "resync");
+    assert_no_frame(&mut other, 150, |v| v["type"] == "resync" || v["type"] == "devices.update").await;
+
+    let (status, body) = call(&local, patch(false)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(next_matching(&mut device, |v| v["type"] == "resync").await["type"], "resync");
+    assert_no_frame(&mut other, 150, |v| v["type"] == "resync" || v["type"] == "devices.update").await;
+}

@@ -3549,6 +3549,7 @@ fn local_router(state: AppState) -> Router {
         .route("/api/sessions/{session_id}/activity", get(session_activity))
         .route("/api/sessions/{session_id}/reactivate", post(reactivate_local))
         .route("/api/sessions/{session_id}/terminate", post(terminate_local))
+        .route("/api/sessions/{session_id}/handoff", post(handoff_local))
         .route("/api/sessions/{session_id}/devices", get(get_session_devices).put(put_session_devices))
         .route("/api/sessions/{session_id}/files", get(list_files).post(upload_file))
         .route("/api/sessions/{session_id}/files/{file_id}", get(download_file_local).delete(delete_file_local))
@@ -3683,6 +3684,7 @@ fn remote_router(state: AppState) -> Router {
         .route("/api/sessions/{session_id}/activity", get(session_activity_remote))
         .route("/api/sessions/{session_id}/reactivate", post(reactivate_remote))
         .route("/api/sessions/{session_id}/terminate", post(terminate_remote))
+        .route("/api/sessions/{session_id}/handoff", post(handoff_remote))
         .route("/api/sessions/{session_id}/files", get(list_files_remote).post(upload_file_remote))
         .route("/api/sessions/{session_id}/files/{file_id}", get(download_file_remote).delete(delete_file_remote))
         .route("/api/sessions/{session_id}/bridge/file", post(bridge::fetch_file_remote))
@@ -5745,6 +5747,9 @@ async fn update_device_capability(
     }
     persist(&state).await;
     broadcast(&state, serde_json::json!({ "type": "devices.update" }));
+    // The console broadcast is filtered out for device sockets (it has no sessionId), so
+    // wake the affected device directly to re-read /api/context and its capabilities.
+    let _ = state.device_messages.send((device_id.clone(), serde_json::json!({ "type": "resync" })));
     Ok(Json(serde_json::json!({ "deviceId": device_id, "sessionsCreate": flag })))
 }
 
@@ -6260,7 +6265,11 @@ async fn transcript_path(state: &AppState, session_id: &str) -> Option<PathBuf> 
         let snapshot = sessions.get(session_id).map(|session| session.snapshot.clone());
         snapshot.as_ref().and_then(|snapshot| snapshot.get("cwd")).and_then(Value::as_str).map(str::to_string)
     }?;
-    let directory = state.sessions_home.join("sessions").join(encoded_session_cwd(&cwd));
+    transcript_path_for_cwd(state, session_id, &cwd).await
+}
+
+async fn transcript_path_for_cwd(state: &AppState, session_id: &str, cwd: &str) -> Option<PathBuf> {
+    let directory = state.sessions_home.join("sessions").join(encoded_session_cwd(cwd));
     let Ok(mut entries) = fs::read_dir(directory).await else { return None };
     let mut newest = None;
     while let Ok(Some(entry)) = entries.next_entry().await {
@@ -7396,6 +7405,111 @@ async fn terminate_managed_session(state: AppState, session_id: String, device_i
     json_reply(StatusCode::OK, json!({
         "sessionId": session_id, "outcome": "terminated", "pid": pid
     }))
+}
+
+/// Quote a shell argument only when needed, so the handed-off command can be pasted as is.
+fn shell_argument(value: &str) -> String {
+    if !value.is_empty() && value.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+=:@".contains(c)) {
+        value.to_string()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
+async fn handoff_local(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(response) = parse_terminate_body(&body) { return response; }
+    handoff_managed_session(state, session_id).await
+}
+
+/// A device has no local terminal to open the TUI in; refuse without revealing whether the
+/// session exists.
+async fn handoff_remote(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    match bearer_token(&headers) {
+        Ok(token) => match authorize_device(&state, token).await {
+            Ok(_) => {}
+            Err((status, message)) => return json_reply(status, json!({ "outcome": "unauthorized", "message": message })),
+        },
+        Err((status, message)) => return json_reply(status, json!({ "outcome": "unauthorized", "message": message })),
+    }
+    json_reply(StatusCode::FORBIDDEN, json!({
+        "sessionId": session_id, "outcome": "device_not_allowed",
+        "message": "Session handoff is only available on the computer running companion."
+    }))
+}
+
+/// Hand a daemon-managed headless session back to the local TUI: stop the RPC child cleanly
+/// (stdin EOF, then signals as needed), release its store record and lock, clear the managed
+/// marker and return the command the user can paste in a local terminal.
+async fn handoff_managed_session(state: AppState, session_id: String) -> Response {
+    if let Err((status, message)) = check_session_id(&session_id) {
+        return json_reply(status, json!({ "sessionId": session_id, "outcome": "bad_request", "message": message }));
+    }
+    let snapshot = {
+        let sessions = state.sessions.read().await;
+        sessions.get(&session_id).map(|session| session.snapshot.clone())
+    };
+    let managed_record = state.managed_sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).record(&session_id);
+    if snapshot.is_none() && managed_record.is_none() {
+        return json_reply(StatusCode::NOT_FOUND, json!({
+            "sessionId": session_id, "outcome": "not_found", "message": "Session not found."
+        }));
+    }
+    let snapshot_cwd = snapshot.as_ref().and_then(|snapshot| snapshot.get("cwd")).and_then(Value::as_str).map(str::to_string);
+    let cwd = snapshot_cwd.clone().or_else(|| managed_record.as_ref().map(|record| record.cwd.clone()));
+    let name = snapshot.as_ref().and_then(|snapshot| snapshot.get("name")).and_then(Value::as_str).map(str::to_string)
+        .or_else(|| managed_record.as_ref().and_then(|record| record.name.clone()))
+        .filter(|name| !name.trim().is_empty());
+    let Some(pid) = managed_record.as_ref().map(|record| record.pid) else {
+        let live_pid = snapshot.as_ref().and_then(|snapshot| snapshot.get("pid")).and_then(Value::as_u64)
+            .and_then(|pid| u32::try_from(pid).ok()).filter(|pid| managed_sessions::process_alive(*pid));
+        if let Some(pid) = live_pid {
+            return json_reply(StatusCode::CONFLICT, json!({
+                "sessionId": session_id, "outcome": "process_alive", "pid": pid,
+                "message": "The Pi process is still running in another terminal. Close it there before opening the session in the TUI."
+            }));
+        }
+        return json_reply(StatusCode::CONFLICT, json!({
+            "sessionId": session_id, "outcome": "not_managed",
+            "message": "Only sessions started by the daemon can be handed off here. Open the session manually with gentle-shell --session <id>."
+        }));
+    };
+    let Some(cwd) = cwd else {
+        return json_reply(StatusCode::NOT_FOUND, json!({
+            "sessionId": session_id, "outcome": "no_session_file",
+            "message": "The session has no working directory to locate its transcript."
+        }));
+    };
+    let Some(transcript) = transcript_path_for_cwd(&state, &session_id, &cwd).await else {
+        return json_reply(StatusCode::NOT_FOUND, json!({
+            "sessionId": session_id, "outcome": "no_session_file",
+            "message": "No transcript file was found for this session."
+        }));
+    };
+    if managed_sessions::process_alive(pid) {
+        if let Err(message) = stop_session_process(&state, &session_id, pid).await {
+            return json_reply(StatusCode::BAD_GATEWAY, json!({
+                "sessionId": session_id, "outcome": "terminate_failed", "pid": pid, "message": message
+            }));
+        }
+    } else {
+        let mut store = state.managed_sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        store.release(&session_id, pid);
+    }
+    clear_managed_flag(&state, &session_id, pid).await;
+    let command = format!("gentle-shell --session {}", shell_argument(&transcript.to_string_lossy()));
+    let mut payload = json!({
+        "sessionId": session_id, "outcome": "handed_off", "command": command, "cwd": cwd
+    });
+    if let Some(name) = name { payload["name"] = json!(name); }
+    json_reply(StatusCode::OK, payload)
 }
 
 async fn reactivate_local(
