@@ -45,8 +45,19 @@ gentle-intercom's `docs/rooms-cli-contract.md`.
   process with the same name — so every room invocation is serialized through
   `AppState::intercom_lock` (one mutex for all operators).
 - `/api/context` exposes `intercom: { available, operators, defaultOperator }`; `available` is
-- **Settings → Rooms** edits the same two values from the console: the operator list (add/remove, validated `[A-Za-z0-9._-]{1,64}`, no duplicates, never empty) and the default operator (a select over the list). Saving broadcasts `intercom.update`, so the active-operator selector and the known-participant list refresh. An operator is an identity, not a credential: it only reads or writes a room if it is in that room's ACL.
-  true when the CLI resolves and, on Unix, the broker socket exists.
+  true whenever the CLI resolves. When the intercom broker socket is missing the daemon runs
+  `gentle-intercom ensure-broker --json --timeout-ms 10000` first (child env
+  `GENTLE_INTERCOM_BROKER_IDLE_SHUTDOWN_MS=300000`), so a node with no Pi sessions answers an
+  empty room list instead of 503. If no CLI resolves, the page says the gentle-intercom CLI was
+  not found on this computer; room calls still map to `503 intercom_unavailable`.
+- **Settings → Rooms** edits the operator list (add/remove, validated `[A-Za-z0-9._-]{1,64}`,
+  no duplicates, never empty), the default operator (a select over the list), the federated
+  session `intercomFederatedSession` (default `companion`, `[A-Za-z0-9_-]{1,64}`, cannot collide
+  with a live Pi session → 409 `federated_session_conflict`) and the gateways `intercomGateways`
+  (`<gatewaySessionId>@fed:<fp8>`, lowercased, no duplicates). Saving broadcasts
+  `intercom.update`, so the active-operator selector and the known-participant list refresh. An
+  operator is an identity, not a credential: it only reads or writes a room if it is in that
+  room's ACL.
 
 ## CLI resolution, environment and timeout
 
@@ -134,10 +145,21 @@ navigation for the local console and paired devices:
 - **Voice**: the composer microphone appears only when `/api/voice/status` reports
   `installed: true` — see [Voice](voice.md).
 
-**No federated rooms in Companion**: the CLI is local to this broker; federated rooms live in
-the Pi `intercom` tool and are not listed here. There is no blanket 403 on rooms — access is
-decided per room by the broker's ACL for the chosen operator, and the daemon relays whatever the
-CLI answers.
+**Federated rooms**: configured in **Settings → Rooms** (`intercomFederatedSession` and
+`intercomGateways`), the page lists federated rooms grouped by gateway through
+`GET /api/rooms?include=federated` (chip **federated**). An offline gateway keeps its error
+verbatim without hiding local rooms; rooms last seen through that gateway are remembered per
+operator and listed under the error with an **offline** chip, even when the gateway answers
+`ok: false, rooms: []`. An open federated room keeps its `host` (title chip, every call; cached
+answers labelled **Offline copy (cache)**), the composer posts toward the host (author
+`<operator>@fed:<fp8>`), ACL and links are editable by the federated operator, and a `queued`
+202 shows **Queued for `<host>`…** without entering the log; **Queue** / **Resend now** drive
+the outbox (`flush` → `{sent, kept, refused}`). Errors: `gateway_not_configured` 400,
+`federated_session_conflict` 409, `room_host_offline` 503, `room_timeout` 504. F1-F4 need a
+live Pi gateway session that is an admin of the room on the host; the daemon itself needs no Pi
+(a gateway daemon without Pi, F5, is not available). There is no blanket 403 on rooms — access
+is decided per room by the broker's ACL for the chosen operator, and the daemon relays whatever
+the CLI answers.
 
 ## Related
 

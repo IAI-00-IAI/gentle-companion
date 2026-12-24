@@ -171,6 +171,12 @@ pub struct Settings {
     /// (0 disables idle eviction; the model is reloaded on the next transcription).
     #[serde(default)]
     pub voice_helper_idle_seconds: u64,
+    /// Virtual federated session id used as the origin for federated room calls.
+    #[serde(default = "intercom_federated_session_default")]
+    pub intercom_federated_session: String,
+    /// Configured room gateways as `<gatewaySessionId>@fed:<fp8>`.
+    #[serde(default)]
+    pub intercom_gateways: Vec<String>,
 }
 
 fn intercom_operators_default() -> Vec<String> {
@@ -181,12 +187,16 @@ fn intercom_operator_default() -> String {
     "companion".to_string()
 }
 
+fn intercom_federated_session_default() -> String {
+    "companion".to_string()
+}
+
 fn default_dialog_timeout_seconds() -> u64 { 600 }
 fn default_max_managed_sessions() -> usize { 4 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { public_url: String::new(), pairing_ttl_minutes: 5, max_upload_mb: 25, allowed_upload_types: Vec::new(), bridge_enabled: true, tailcat_enabled: false, tailcat_address: String::new(), tailcat_port: 0, portal_enabled: false, relay_url: String::new(), portal_name: String::new(), portal_url: String::new(), allowed_origins: Vec::new(), ssh_enabled: false, ssh_host: String::new(), ssh_user: String::new(), ssh_port: 0, ssh_key_path: String::new(), ssh_remote_bind: String::new(), device_bind: String::new(), pairing_https: false, tls_self_signed: false, federation_enabled: federation_enabled_default(), federation_default_level: federation_default_level_default(), allow_headless_sessions: false, dialog_timeout_seconds: default_dialog_timeout_seconds(), max_managed_sessions: default_max_managed_sessions(), session_roots: Vec::new(), intercom_operators: intercom_operators_default(), intercom_operator: intercom_operator_default(), voice_home: String::new(), voice_helper_idle_seconds: 0 }
+        Self { public_url: String::new(), pairing_ttl_minutes: 5, max_upload_mb: 25, allowed_upload_types: Vec::new(), bridge_enabled: true, tailcat_enabled: false, tailcat_address: String::new(), tailcat_port: 0, portal_enabled: false, relay_url: String::new(), portal_name: String::new(), portal_url: String::new(), allowed_origins: Vec::new(), ssh_enabled: false, ssh_host: String::new(), ssh_user: String::new(), ssh_port: 0, ssh_key_path: String::new(), ssh_remote_bind: String::new(), device_bind: String::new(), pairing_https: false, tls_self_signed: false, federation_enabled: federation_enabled_default(), federation_default_level: federation_default_level_default(), allow_headless_sessions: false, dialog_timeout_seconds: default_dialog_timeout_seconds(), max_managed_sessions: default_max_managed_sessions(), session_roots: Vec::new(), intercom_operators: intercom_operators_default(), intercom_operator: intercom_operator_default(), voice_home: String::new(), voice_helper_idle_seconds: 0, intercom_federated_session: intercom_federated_session_default(), intercom_gateways: Vec::new() }
     }
 }
 
@@ -291,7 +301,12 @@ impl Settings {
         if self.voice_helper_idle_seconds > 86_400 {
             return Err("Voice helper idle timeout must be at most 86400 seconds (0 disables it).".into());
         }
-        Ok(Settings { public_url, allowed_upload_types, device_bind, relay_url, portal_name, allowed_origins, ssh_host, ssh_user, ssh_remote_bind, ssh_key_path, intercom_operators, intercom_operator, voice_home, ..self.clone() })
+        let intercom_federated_session = self.intercom_federated_session.trim().to_string();
+        if !crate::intercom_federation::valid_session_id(&intercom_federated_session) {
+            return Err("intercomFederatedSession must be 1-64 characters of letters, digits, '-' or '_'.".into());
+        }
+        let intercom_gateways = crate::intercom_federation::normalize_gateways(&self.intercom_gateways)?;
+        Ok(Settings { public_url, allowed_upload_types, device_bind, relay_url, portal_name, allowed_origins, ssh_host, ssh_user, ssh_remote_bind, ssh_key_path, intercom_operators, intercom_operator, voice_home, intercom_federated_session, intercom_gateways, ..self.clone() })
     }
 
     /// The inverse SSH tunnel's own rules, kept in a helper so `validate()` stays readable.

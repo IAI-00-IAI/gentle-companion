@@ -835,13 +835,15 @@ button.chip:hover {
   padding: 0;
   border: 0;
   border-radius: 50%;
-  background: var(--text-3);
+  background: #94a3b8;
 }
 
-.badge.light.answered { background: var(--ok); }
-.badge.light.unreachable { background: var(--danger); }
-.badge.light.not-federation { background: var(--warning); }
-.badge.light.unknown { background: var(--text-3); }
+/* Same fixed traffic-light values as the `.dot` lights: a peer's state cannot change colour
+   with the palette. */
+.badge.light.answered { background: #22c55e; }
+.badge.light.unreachable { background: #ef4444; }
+.badge.light.not-federation { background: #eab308; }
+.badge.light.unknown { background: #94a3b8; }
 
 .badge.accent {
   color: var(--accent-text);
@@ -855,19 +857,24 @@ button.chip:hover {
   border-color: color-mix(in srgb, var(--danger) 30%, transparent);
 }
 
+/* Status lights are traffic lights, not theme colours. The connection light (sidebar foot, top
+   bar and about sheet), the session dots and the peer lights must read the same in every theme
+   and custom palette, so they are fixed values — the same four the tunnel lights in Settings
+   use: green = live/ok, amber = working/connecting/idle, red = down, grey = off. */
 .dot {
   width: 8px;
   height: 8px;
   flex: none;
   border-radius: 50%;
-  background: var(--text-3);
+  background: #94a3b8;
+  box-shadow: 0 0 0 3px rgb(148 163 184 / .22);
 }
 
 .dot.active,
 .dot.online,
 .dot.ok {
-  background: var(--ok);
-  box-shadow: 0 0 0 3px var(--ok-soft);
+  background: #22c55e;
+  box-shadow: 0 0 0 3px rgb(34 197 94 / .22);
 }
 
 .dot.active {
@@ -875,16 +882,24 @@ button.chip:hover {
 }
 
 .dot.idle,
-.dot.connecting {
-  background: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
+.dot.connecting,
+.dot.reconnecting,
+.dot.sharing_off,
+.dot.disconnected_live {
+  background: #eab308;
+  box-shadow: 0 0 0 3px rgb(234 179 8 / .22);
 }
 
 .dot.offline,
 .dot.revoked,
 .dot.disconnected {
-  background: var(--danger);
-  box-shadow: 0 0 0 3px var(--danger-soft);
+  background: #ef4444;
+  box-shadow: 0 0 0 3px rgb(239 68 68 / .22);
+}
+
+.dot.ended {
+  background: #94a3b8;
+  box-shadow: 0 0 0 3px rgb(148 163 184 / .22);
 }
 
 @keyframes pulse {

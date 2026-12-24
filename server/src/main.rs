@@ -11,6 +11,7 @@ mod automation;
 mod assets;
 mod managed_sessions;
 mod intercom_rooms;
+mod intercom_federation;
 mod voice;
 mod bridge;
 mod config;
@@ -391,6 +392,9 @@ struct AppState {
     /// Serializes every gentle-intercom CLI invocation: the broker refuses a second live
     /// process with the same operator name, so polling and user calls must not overlap.
     intercom_lock: Arc<Mutex<()>>,
+    /// Bounded inboxes for the virtual federated room session, keyed by session id.
+    federation_inbox: Arc<Mutex<HashMap<String, std::collections::VecDeque<intercom_federation::InboxMessage>>>>,
+    federation_inbox_notify: Arc<tokio::sync::Notify>,
     /// Persistent local voice helper plus the one-at-a-time transcription lock.
     voice: Arc<Mutex<voice::VoiceRuntime>>,
     /// Open paired-device sockets per device id.
@@ -500,6 +504,8 @@ impl AppState {
             session_device_grants: Arc::new(RwLock::new(session_device_grants)),
             device_messages,
             intercom_lock: Arc::new(Mutex::new(())),
+            federation_inbox: Arc::new(Mutex::new(HashMap::new())),
+            federation_inbox_notify: Arc::new(tokio::sync::Notify::new()),
             voice: Arc::new(Mutex::new(voice::VoiceRuntime::new())),
             device_connections: Arc::new(RwLock::new(HashMap::new())),
             settings: Arc::new(RwLock::new(settings)),
@@ -1887,7 +1893,7 @@ async fn federation_sessions(
         Ok(peers) => peers,
         Err(error) => return peer_registry_unreadable(&error),
     };
-    let Some(record) = registry.into_iter().find(|peer| peer.fingerprint == caller.fingerprint) else {
+    let Some(record) = registry.iter().find(|peer| peer.fingerprint == caller.fingerprint).cloned() else {
         // The guard verified this caller against this registry moments ago, so a miss here is a
         // registry that changed underneath -- not a caller who forged anything.
         return (
@@ -1944,7 +1950,7 @@ async fn federation_sessions(
     // command channel; listing one as `write` and refusing its prompt was the asymmetry that made
     // the roster lie. `write` is what the caller may do *now*: a stopped or reconnecting session
     // (no `command_tx`), a readOnly one, or one whose channel is gone arrives as `read`.
-    let writable: std::collections::HashSet<String> = held
+    let mut writable: std::collections::HashSet<String> = held
         .iter()
         .filter(|(_, session)| {
             session.command_tx.is_some()
@@ -1953,16 +1959,43 @@ async fn federation_sessions(
         })
         .map(|(id, _)| id.clone())
         .collect();
+    let settings = state.settings.read().await.clone();
+    let virtual_session = settings.intercom_federated_session.trim().to_string();
+    let virtual_collides = held.contains_key(&virtual_session);
+    let virtual_grant = if virtual_collides {
+        None
+    } else {
+        match crate::intercom_federation::virtual_access(&settings, &registry, &record) {
+            Ok(access) => access,
+            Err(error) => {
+                tracing::warn!(%error, "intercom virtual session skipped");
+                None
+            }
+        }
+    };
+    if let Some(access) = &virtual_grant {
+        if access.level == "write" {
+            writable.insert(access.session.clone());
+        }
+    }
     drop(held);
 
-    let visible = visible_sessions(&shared, &caller.level, record.meta.sessions.as_deref());
+    let mut visible: Vec<(String, String)> = visible_sessions(&shared, &caller.level, record.meta.sessions.as_deref())
+        .into_iter()
+        .map(|(id, level)| (id, level.to_string()))
+        .collect();
+    if let Some(access) = &virtual_grant {
+        if !visible.iter().any(|(id, _)| id == &access.session) {
+            visible.push((access.session.clone(), access.level.clone()));
+        }
+    }
     let reports: Vec<serde_json::Value> = visible
         .into_iter()
         .map(|(id, level)| {
             // The grant and the peer's own level can both allow write; the session's liveness is
             // the third gate the prompt route enforces. A write the route would refuse is not lost
             // silently: `granted` still says what the grant asked for when the two differ.
-            let level = if level == "write" && !writable.contains(&id) { "read" } else { level };
+            let level = if level == "write" && !writable.contains(&id) { "read".to_string() } else { level };
             let alias = aliases.get(&id).cloned();
             // **What the grant asked for, when the peer's own level makes it unreachable.**
             // The effective level is the intersection, so a session granted `write` under a peer held
@@ -1976,7 +2009,7 @@ async fn federation_sessions(
                 .as_ref()
                 .and_then(|grants| grants.iter().find(|grant| grant.id == id))
                 .map(|grant| grant.level.clone())
-                .filter(|granted| granted != level);
+                .filter(|granted| granted != &level);
             // Present when the peer said, absent when it did not: `0` is «none open», missing is
             // «no lo sé», and a screen that showed them the same would say «nada pendiente» about a
             // session it knows nothing about.
@@ -2124,7 +2157,7 @@ async fn federation_session_interrupt(
         Ok(peers) => peers,
         Err(error) => return peer_registry_unreadable(&error),
     };
-    let Some(record) = registry.into_iter().find(|peer| peer.fingerprint == caller.fingerprint) else {
+    let Some(record) = registry.iter().find(|peer| peer.fingerprint == caller.fingerprint).cloned() else {
         return (
             axum::http::StatusCode::CONFLICT,
             axum::Json(serde_json::json!({
@@ -2211,7 +2244,7 @@ async fn federation_session_prompt(
         Ok(peers) => peers,
         Err(error) => return peer_registry_unreadable(&error),
     };
-    let Some(record) = registry.into_iter().find(|peer| peer.fingerprint == caller.fingerprint) else {
+    let Some(record) = registry.iter().find(|peer| peer.fingerprint == caller.fingerprint).cloned() else {
         return (
             axum::http::StatusCode::CONFLICT,
             axum::Json(serde_json::json!({
@@ -2225,6 +2258,49 @@ async fn federation_session_prompt(
     // any of them can return early -- that is the whole point of writing it this way instead of
     // four `if` statements.
     let sessions = state.sessions.read().await;
+    let settings = state.settings.read().await.clone();
+    let virtual_session = settings.intercom_federated_session.trim().to_string();
+    if name == virtual_session && !sessions.contains_key(&name) && crate::intercom_federation::valid_session_id(&virtual_session) {
+        let allowed = matches!(
+            crate::intercom_federation::virtual_access(&settings, &registry, &record),
+            Ok(Some(access)) if access.level == "write"
+        );
+        if !allowed {
+            return federation_session_refused();
+        }
+        drop(sessions);
+        let prompt: PromptBody = match serde_json::from_slice(&body) {
+            Ok(prompt) => prompt,
+            Err(error) => return (axum::http::StatusCode::BAD_REQUEST, format!("invalid body: {error}")).into_response(),
+        };
+        if prompt.text.len() > MAX_FEDERATED_TEXT_BYTES {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                format!("invalid body: text exceeds {MAX_FEDERATED_TEXT_BYTES} bytes"),
+            )
+                .into_response();
+        }
+        if let Err(reason) = checked_reply_to(prompt.reply_to.as_deref()) {
+            return (axum::http::StatusCode::BAD_REQUEST, reason).into_response();
+        }
+        let from_session = match checked_from_session(prompt.from_session.as_deref()) {
+            Ok(from_session) => from_session,
+            Err(reason) => return (axum::http::StatusCode::BAD_REQUEST, reason).into_response(),
+        };
+        crate::intercom_federation::enqueue_virtual_prompt(
+            &state,
+            &virtual_session,
+            prompt.text,
+            from_session.map(str::to_string),
+            &record,
+        )
+        .await;
+        return axum::Json(serde_json::json!({
+            "fingerprint": state.identity.as_ref().map(|identity| identity.fingerprint()).unwrap_or_default(),
+            "sent": true,
+        }))
+        .into_response();
+    }
     let shared = |session: &Session| {
         session.snapshot.get("remoteEnabled").and_then(serde_json::Value::as_bool) == Some(true)
     };
@@ -3563,6 +3639,9 @@ fn local_router(state: AppState) -> Router {
         .route("/api/sessions/{session_id}/terminate", post(terminate_local))
         .route("/api/sessions/{session_id}/handoff", post(handoff_local))
         .route("/api/sessions/{session_id}/devices", get(get_session_devices).put(put_session_devices))
+        .route("/api/federation/inbox", post(intercom_federation::inbox_endpoint))
+        .route("/api/rooms/outbox", get(intercom_rooms::outbox_local))
+        .route("/api/rooms/flush", post(intercom_rooms::flush_local))
         .route("/api/rooms", get(intercom_rooms::list_rooms_local))
         .route(
             "/api/rooms/{room}/entries",
@@ -3714,6 +3793,8 @@ fn remote_router(state: AppState) -> Router {
         .route("/api/sessions/{session_id}/reactivate", post(reactivate_remote))
         .route("/api/sessions/{session_id}/terminate", post(terminate_remote))
         .route("/api/sessions/{session_id}/handoff", post(handoff_remote))
+        .route("/api/rooms/outbox", get(intercom_rooms::outbox_remote))
+        .route("/api/rooms/flush", post(intercom_rooms::flush_remote))
         .route("/api/rooms", get(intercom_rooms::list_rooms_remote))
         .route(
             "/api/rooms/{room}/entries",
@@ -5452,6 +5533,14 @@ fn merge_settings(mut current: Settings, patch: &Value) -> Result<Settings, Stri
             "intercomOperator" => current.intercom_operator = string_field(key, value)?,
             "voiceHome" => current.voice_home = string_field(key, value)?,
             "voiceHelperIdleSeconds" => current.voice_helper_idle_seconds = u64_field(key, value)?,
+            "intercomFederatedSession" => current.intercom_federated_session = string_field(key, value)?,
+            "intercomGateways" => {
+                let list = value.as_array().ok_or_else(|| format!("{key} must be a list."))?;
+                current.intercom_gateways = list
+                    .iter()
+                    .map(|entry| entry.as_str().map(str::to_string).ok_or_else(|| format!("{key} must contain strings.")))
+                    .collect::<Result<Vec<_>, _>>()?;
+            }
             other => return Err(format!("Unknown setting: {other}")),
         }
     }

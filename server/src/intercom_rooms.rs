@@ -25,6 +25,9 @@ use crate::config::Settings;
 
 pub const CLI_TIMEOUT: Duration = Duration::from_secs(8);
 pub const POLL_INTERVAL: Duration = Duration::from_secs(8);
+const ENSURE_BROKER_TIMEOUT_MS: &str = "10000";
+const ENSURE_BROKER_WAIT: Duration = Duration::from_millis(12_000);
+const BROKER_IDLE_SHUTDOWN_MS: &str = "300000";
 const MAX_ROOM_NAME_LEN: usize = 64;
 const MAX_OPERATOR_NAME_LEN: usize = 64;
 
@@ -78,11 +81,12 @@ pub struct IntercomError {
     pub code: Option<String>,
     pub message: String,
     pub reason: Option<String>,
+    extra: Option<Value>,
 }
 
 impl IntercomError {
     fn new(status: StatusCode, outcome: &'static str, code: Option<&str>, message: impl Into<String>) -> Self {
-        Self { status, outcome, code: code.map(str::to_string), message: message.into(), reason: None }
+        Self { status, outcome, code: code.map(str::to_string), message: message.into(), reason: None, extra: None }
     }
 
     pub fn body(&self) -> Value {
@@ -92,6 +96,13 @@ impl IntercomError {
         }
         if let Some(reason) = &self.reason {
             body["reason"] = json!(reason);
+        }
+        if let Some(Value::Object(extra)) = &self.extra {
+            for (key, value) in extra {
+                if !body.as_object().is_some_and(|object| object.contains_key(key.as_str())) {
+                    body[key] = value.clone();
+                }
+            }
         }
         body
     }
@@ -132,9 +143,21 @@ fn from_cli_error(value: &Value) -> IntercomError {
         Some("E_ROOM_REFUSED") => (StatusCode::CONFLICT, "room_refused"),
         Some("E_ROOM_UNSUPPORTED") => (StatusCode::NOT_IMPLEMENTED, "room_unsupported"),
         Some("E_CONNECTION") => (StatusCode::SERVICE_UNAVAILABLE, "intercom_unavailable"),
+        Some("room_host_offline") if value.get("queued").and_then(Value::as_bool) == Some(true) => {
+            (StatusCode::ACCEPTED, "room_host_offline")
+        }
+        Some("room_host_offline") => (StatusCode::SERVICE_UNAVAILABLE, "room_host_offline"),
+        Some("E_ROOM_TIMEOUT") => (StatusCode::GATEWAY_TIMEOUT, "room_timeout"),
         _ => (StatusCode::BAD_GATEWAY, "intercom_failed"),
     };
-    IntercomError { status, outcome, code, message, reason }
+    let mut extra = Map::new();
+    for field in ["queued", "requestId", "room", "host", "delivered", "confirmed"] {
+        if let Some(value) = value.get(field) {
+            extra.insert(field.to_string(), value.clone());
+        }
+    }
+    let extra = if extra.is_empty() { None } else { Some(Value::Object(extra)) };
+    IntercomError { status, outcome, code, message, reason, extra }
 }
 
 fn env_nonempty(name: &str) -> Option<String> {
@@ -235,9 +258,10 @@ fn broker_socket_exists() -> bool {
     }
 }
 
-/// `available` in `/api/context`: CLI resolvable and, on Unix, the broker socket present.
+/// `available` in `/api/context`: CLI resolvable. The broker is started on demand by
+/// [`ensure_broker`], so a missing socket does not make rooms unavailable.
 pub fn available() -> bool {
-    resolve_cli().is_some() && broker_socket_exists()
+    resolve_cli().is_some()
 }
 
 pub fn context_json(settings: &Settings) -> Value {
@@ -245,6 +269,8 @@ pub fn context_json(settings: &Settings) -> Value {
         "available": available(),
         "operators": settings.intercom_operators,
         "defaultOperator": settings.intercom_operator,
+        "federatedSession": settings.intercom_federated_session,
+        "gateways": settings.intercom_gateways,
     })
 }
 
@@ -259,6 +285,68 @@ fn resolve_operator(settings: &Settings, requested: Option<&str>) -> Result<Stri
         }
         None => Ok(settings.intercom_operator.clone()),
     }
+}
+
+fn host_from_query(query: &HashMap<String, String>) -> Option<&str> {
+    query.get("host").map(String::as_str).filter(|value| !value.trim().is_empty())
+}
+
+fn host_from_body(object: &Map<String, Value>) -> Result<Option<String>, IntercomError> {
+    match object.get("host") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(host)) if !host.trim().is_empty() => Ok(Some(host.clone())),
+        _ => Err(IntercomError::bad_request("host must be a non-empty string.")),
+    }
+}
+
+/// Resolve a configured gateway and the virtual federated session used as `--as`.
+async fn federated_scope(
+    state: &crate::AppState,
+    settings: &Settings,
+    host: Option<&str>,
+) -> Result<Option<(String, String)>, IntercomError> {
+    let Some(host) = host else { return Ok(None) };
+    let gateway = crate::intercom_federation::gateway_for_host(settings, host)
+        .map_err(IntercomError::bad_request)?
+        .ok_or_else(|| {
+            IntercomError::new(
+                StatusCode::BAD_REQUEST,
+                "gateway_not_configured",
+                Some("gateway_not_configured"),
+                format!("Gateway {host:?} is not configured in intercomGateways."),
+            )
+        })?;
+    let session = settings.intercom_federated_session.trim().to_string();
+    if !crate::intercom_federation::valid_session_id(&session) {
+        return Err(IntercomError::new(
+            StatusCode::BAD_REQUEST,
+            "federated_session_invalid",
+            Some("federated_session_invalid"),
+            "intercomFederatedSession must be 1-64 characters of letters, digits, '-' or '_'.",
+        ));
+    }
+    if state.sessions.read().await.contains_key(&session) {
+        return Err(IntercomError::new(
+            StatusCode::CONFLICT,
+            "federated_session_conflict",
+            Some("federated_session_conflict"),
+            format!("intercomFederatedSession {session:?} collides with a live session."),
+        ));
+    }
+    Ok(Some((gateway.host, session)))
+}
+
+fn with_scope_fields(mut payload: Value, value: &Value) -> Value {
+    if let Some(host) = value.get("host") {
+        payload["host"] = host.clone();
+    }
+    if let Some(federated) = value.get("federated") {
+        payload["federated"] = federated.clone();
+    }
+    if let Some(cached) = value.get("cached") {
+        payload["cached"] = cached.clone();
+    }
+    payload
 }
 
 fn parse_query_u64(query: &HashMap<String, String>, key: &str) -> Result<Option<u64>, IntercomError> {
@@ -278,10 +366,135 @@ fn apply_child_env(cmd: &mut Command) {
         // Let the CLI use its own default (`~/.gentle-shell/agent`), not companion's `.pi/agent`.
         cmd.env_remove("PI_CODING_AGENT_DIR");
     }
+    // The federated CLI talks back to this daemon for /api/federation/inbox and the
+    // federation send proxies; use the address this process actually bound.
+    cmd.env("PI_COMPANION_ADMIN_ADDR", crate::local_addr());
+}
+
+fn cli_command(program: &CliProgram) -> Command {
+    match program {
+        CliProgram::Executable(path) => Command::new(path),
+        CliProgram::NodeScript(path) => {
+            let mut command = Command::new("node");
+            command.arg(path);
+            command
+        }
+    }
+}
+
+fn missing_cli() -> IntercomError {
+    IntercomError::unavailable(
+        "gentle-intercom CLI was not found. Install gentle-intercom or set GENTLE_INTERCOM_CLI.",
+    )
+}
+
+/// Start the local intercom broker on demand with the CLI's own spawner/lock. The
+/// longer idle shutdown lets a node without Pi sessions keep the broker between
+/// `/api/rooms` requests instead of respawning it every 5 seconds.
+async fn ensure_broker(program: &CliProgram) -> Result<(), IntercomError> {
+    let mut command = cli_command(program);
+    command
+        .arg("ensure-broker")
+        .arg("--json")
+        .arg("--timeout-ms")
+        .arg(ENSURE_BROKER_TIMEOUT_MS);
+    apply_child_env(&mut command);
+    command.env("GENTLE_INTERCOM_BROKER_IDLE_SHUTDOWN_MS", BROKER_IDLE_SHUTDOWN_MS);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let child = command.spawn().map_err(|error| {
+        IntercomError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "intercom_unavailable",
+            Some("E_CONNECTION"),
+            format!("Could not start gentle-intercom ensure-broker: {error}"),
+        )
+    })?;
+    let output = match tokio::time::timeout(ENSURE_BROKER_WAIT, child.wait_with_output()).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => {
+            return Err(IntercomError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "intercom_unavailable",
+                Some("E_CONNECTION"),
+                format!("gentle-intercom ensure-broker could not be read: {error}"),
+            ));
+        }
+        Err(_) => {
+            return Err(IntercomError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "intercom_unavailable",
+                Some("E_TIMEOUT"),
+                "gentle-intercom broker did not start within 10 seconds.",
+            ));
+        }
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    match serde_json::from_str::<Value>(stdout.trim()).ok() {
+        Some(Value::Object(object)) if object.get("ok").and_then(Value::as_bool) == Some(true) => Ok(()),
+        Some(Value::Object(object)) if object.get("ok").and_then(Value::as_bool) == Some(false) => {
+            let code = object.get("code").and_then(Value::as_str).unwrap_or("E_CONNECTION").to_string();
+            let message = object
+                .get("error")
+                .and_then(Value::as_str)
+                .or_else(|| object.get("reason").and_then(Value::as_str))
+                .map(str::to_string)
+                .unwrap_or_else(|| "gentle-intercom broker could not be started.".to_string());
+            Err(IntercomError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "intercom_unavailable",
+                Some(&code),
+                message,
+            ))
+        }
+        _ => {
+            let message = if !stderr.trim().is_empty() {
+                stderr.trim().to_string()
+            } else if !stdout.trim().is_empty() {
+                stdout.trim().to_string()
+            } else {
+                "gentle-intercom ensure-broker returned no JSON.".to_string()
+            };
+            Err(IntercomError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "intercom_unavailable",
+                Some("E_CONNECTION"),
+                message,
+            ))
+        }
+    }
 }
 
 pub async fn run_room_cli(lock: &Mutex<()>, operator: &str, args: &[String]) -> Result<Value, IntercomError> {
-    run_room_cli_with_timeout(lock, operator, args, CLI_TIMEOUT).await
+    run_room_cli_scoped(lock, operator, args, None, None).await
+}
+
+pub async fn run_room_cli_scoped(
+    lock: &Mutex<()>,
+    operator: &str,
+    args: &[String],
+    host: Option<&str>,
+    origin: Option<&str>,
+) -> Result<Value, IntercomError> {
+    let _guard = lock.lock().await;
+    let program = resolve_cli().ok_or_else(missing_cli)?;
+    let mut ensured = false;
+    #[cfg(unix)]
+    if !broker_socket_exists() {
+        ensure_broker(&program).await?;
+        ensured = true;
+    }
+    match run_room_cli_program(&program, operator, args, CLI_TIMEOUT, host, origin).await {
+        Err(error) if error.code.as_deref() == Some("E_CONNECTION") && !ensured => {
+            ensure_broker(&program).await?;
+            run_room_cli_program(&program, operator, args, CLI_TIMEOUT, host, origin).await
+        }
+        other => other,
+    }
 }
 
 pub(crate) async fn run_room_cli_with_timeout(
@@ -291,22 +504,28 @@ pub(crate) async fn run_room_cli_with_timeout(
     timeout: Duration,
 ) -> Result<Value, IntercomError> {
     let _guard = lock.lock().await;
-    let program = resolve_cli().ok_or_else(|| {
-        IntercomError::unavailable(
-            "gentle-intercom CLI was not found. Install gentle-intercom or set GENTLE_INTERCOM_CLI.",
-        )
-    })?;
-    let mut command = match &program {
-        CliProgram::Executable(path) => Command::new(path),
-        CliProgram::NodeScript(path) => {
-            let mut command = Command::new("node");
-            command.arg(path);
-            command
-        }
-    };
+    let program = resolve_cli().ok_or_else(missing_cli)?;
+    run_room_cli_program(&program, operator, args, timeout, None, None).await
+}
+
+async fn run_room_cli_program(
+    program: &CliProgram,
+    operator: &str,
+    args: &[String],
+    timeout: Duration,
+    host: Option<&str>,
+    origin: Option<&str>,
+) -> Result<Value, IntercomError> {
+    let mut command = cli_command(program);
     command.arg("room");
     for arg in args {
         command.arg(arg);
+    }
+    if let Some(host) = host {
+        command.arg("--host").arg(host);
+        if let Some(origin) = origin {
+            command.arg("--as").arg(origin);
+        }
     }
     command.arg("--name").arg(operator).arg("--json");
     apply_child_env(&mut command);
@@ -423,13 +642,66 @@ async fn list_rooms(state: crate::AppState, query: HashMap<String, String>) -> R
         Err(error) => return crate::json_reply(error.status, error.body()),
     };
     let args = vec!["list".to_string()];
-    match run_room_cli(&state.intercom_lock, &operator, &args).await {
-        Ok(value) => {
-            let rooms = value.get("rooms").cloned().unwrap_or_else(|| json!([]));
-            crate::json_reply(StatusCode::OK, json!({ "rooms": rooms }))
-        }
-        Err(error) => crate::json_reply(error.status, error.body()),
+    if let Some(host) = host_from_query(&query) {
+        let scope = match federated_scope(&state, &settings, Some(host)).await {
+            Ok(scope) => scope,
+            Err(error) => return crate::json_reply(error.status, error.body()),
+        };
+        let (host, origin) = scope.expect("host scope");
+        return match run_room_cli_scoped(&state.intercom_lock, &operator, &args, Some(&host), Some(&origin)).await {
+            Ok(value) => {
+                let rooms = value.get("rooms").cloned().unwrap_or_else(|| json!([]));
+                let mut payload = json!({ "rooms": rooms, "host": host, "federated": true });
+                if let Some(cached) = value.get("cached") { payload["cached"] = cached.clone(); }
+                crate::json_reply(StatusCode::OK, payload)
+            }
+            Err(error) => crate::json_reply(error.status, error.body()),
+        };
     }
+    let local_value = match run_room_cli(&state.intercom_lock, &operator, &args).await {
+        Ok(value) => value,
+        Err(error) => return crate::json_reply(error.status, error.body()),
+    };
+    let rooms = local_value.get("rooms").cloned().unwrap_or_else(|| json!([]));
+    if query.get("include").map(String::as_str) != Some("federated") {
+        return crate::json_reply(StatusCode::OK, json!({ "rooms": rooms }));
+    }
+    let mut federated = Vec::new();
+    for raw_gateway in &settings.intercom_gateways {
+        let host = match crate::intercom_federation::parse_gateway(raw_gateway) {
+            Ok(gateway) => gateway.host,
+            Err(error) => {
+                federated.push(json!({ "host": raw_gateway, "ok": false, "code": "gateway_invalid", "error": error }));
+                continue;
+            }
+        };
+        let scope = match federated_scope(&state, &settings, Some(&host)).await {
+            Ok(Some(scope)) => scope,
+            Ok(None) => continue,
+            Err(error) => {
+                federated.push(json!({ "host": host, "ok": false, "code": error.code, "error": error.message }));
+                continue;
+            }
+        };
+        match run_room_cli_scoped(&state.intercom_lock, &operator, &args, Some(&scope.0), Some(&scope.1)).await {
+            Ok(value) => {
+                let rooms = value.get("rooms").cloned().unwrap_or_else(|| json!([]));
+                federated.push(json!({ "host": host, "ok": true, "rooms": rooms }));
+            }
+            Err(error) => {
+                let mut entry = json!({ "host": host, "ok": false, "code": error.code, "error": error.message });
+                if let Some(Value::Object(extra)) = &error.extra {
+                    if let Some(object) = entry.as_object_mut() {
+                        for (key, value) in extra {
+                            object.entry(key.clone()).or_insert_with(|| value.clone());
+                        }
+                    }
+                }
+                federated.push(entry);
+            }
+        }
+    }
+    crate::json_reply(StatusCode::OK, json!({ "rooms": rooms, "federated": federated }))
 }
 
 pub async fn entries_local(
@@ -475,6 +747,10 @@ async fn entries(state: crate::AppState, room: String, query: HashMap<String, St
         Ok(operator) => operator,
         Err(error) => return crate::json_reply(error.status, error.body()),
     };
+    let scope = match federated_scope(&state, &settings, host_from_query(&query)).await {
+        Ok(scope) => scope,
+        Err(error) => return crate::json_reply(error.status, error.body()),
+    };
     let args = vec![
         "read".to_string(),
         room.clone(),
@@ -483,12 +759,15 @@ async fn entries(state: crate::AppState, room: String, query: HashMap<String, St
         "--limit".to_string(),
         limit.to_string(),
     ];
-    match run_room_cli(&state.intercom_lock, &operator, &args).await {
+    let host = scope.as_ref().map(|(host, _)| host.as_str());
+    let origin = scope.as_ref().map(|(_, origin)| origin.as_str());
+    match run_room_cli_scoped(&state.intercom_lock, &operator, &args, host, origin).await {
         Ok(value) => {
             let entries = value.get("entries").cloned().unwrap_or_else(|| json!([]));
             let next_seq = value.get("nextSeq").cloned().unwrap_or_else(|| json!(0));
             let room_name = value.get("room").and_then(Value::as_str).map(str::to_string).unwrap_or(room);
-            crate::json_reply(StatusCode::OK, json!({ "room": room_name, "entries": entries, "nextSeq": next_seq }))
+            let payload = with_scope_fields(json!({ "room": room_name, "entries": entries, "nextSeq": next_seq }), &value);
+            crate::json_reply(StatusCode::OK, payload)
         }
         Err(error) => crate::json_reply(error.status, error.body()),
     }
@@ -681,6 +960,20 @@ async fn post_entry(
             IntercomError::bad_request("via is set by the daemon from the authenticated device.").body(),
         );
     }
+    let body_host = match host_from_body(&object) {
+        Ok(host) => host,
+        Err(error) => return crate::json_reply(error.status, error.body()),
+    };
+    if let (Some(query_host), Some(body_host)) = (host_from_query(&query), body_host.as_deref()) {
+        if query_host != body_host {
+            return crate::json_reply(StatusCode::BAD_REQUEST, IntercomError::bad_request("host in query and body disagree.").body());
+        }
+    }
+    let requested_host = host_from_query(&query).map(str::to_string).or(body_host);
+    let scope = match federated_scope(&state, &settings, requested_host.as_deref()).await {
+        Ok(scope) => scope,
+        Err(error) => return crate::json_reply(error.status, error.body()),
+    };
     let input = match parse_entry_input(&object) {
         Ok(input) => input,
         Err(error) => return crate::json_reply(error.status, error.body()),
@@ -693,7 +986,9 @@ async fn post_entry(
         None => None,
     };
     let args = entry_cli_args(&room, &input, via_device.as_deref());
-    match run_room_cli(&state.intercom_lock, &operator, &args).await {
+    let host = scope.as_ref().map(|(host, _)| host.as_str());
+    let origin = scope.as_ref().map(|(_, origin)| origin.as_str());
+    match run_room_cli_scoped(&state.intercom_lock, &operator, &args, host, origin).await {
         Ok(value) => {
             let room_name = value.get("room").and_then(Value::as_str).map(str::to_string).unwrap_or(room);
             let entry = value.get("entry").cloned().unwrap_or(Value::Null);
@@ -704,9 +999,10 @@ async fn post_entry(
                 .unwrap_or(Value::Null);
             let seq = value.get("seq").cloned().unwrap_or(Value::Null);
             broadcast_rooms_update(&state);
-            crate::json_reply(StatusCode::CREATED, json!({
+            let payload = with_scope_fields(json!({
                 "room": room_name, "seq": seq, "entry": entry, "entryId": entry_id
-            }))
+            }), &value);
+            crate::json_reply(StatusCode::CREATED, payload)
         }
         Err(error) => crate::json_reply(error.status, error.body()),
     }
@@ -760,22 +1056,35 @@ async fn join_or_leave(state: crate::AppState, room: String, query: HashMap<Stri
     if !valid_room_name(&room) {
         return crate::json_reply(StatusCode::BAD_REQUEST, IntercomError::bad_request("Invalid room name.").body());
     }
-    if let Err(error) = parse_body_object(&body, true) {
-        return crate::json_reply(error.status, error.body());
-    }
+    let object = match parse_body_object(&body, true) {
+        Ok(object) => object,
+        Err(error) => return crate::json_reply(error.status, error.body()),
+    };
+    let body_host = match host_from_body(&object) {
+        Ok(host) => host,
+        Err(error) => return crate::json_reply(error.status, error.body()),
+    };
     let settings = state.settings.read().await.clone();
     let operator = match resolve_operator(&settings, query.get("operator").map(String::as_str)) {
         Ok(operator) => operator,
         Err(error) => return crate::json_reply(error.status, error.body()),
     };
+    let requested_host = host_from_query(&query).map(str::to_string).or(body_host);
+    let scope = match federated_scope(&state, &settings, requested_host.as_deref()).await {
+        Ok(scope) => scope,
+        Err(error) => return crate::json_reply(error.status, error.body()),
+    };
     let args = vec![op.to_string(), room.clone()];
-    match run_room_cli(&state.intercom_lock, &operator, &args).await {
+    let host = scope.as_ref().map(|(host, _)| host.as_str());
+    let origin = scope.as_ref().map(|(_, origin)| origin.as_str());
+    match run_room_cli_scoped(&state.intercom_lock, &operator, &args, host, origin).await {
         Ok(value) => {
             let room_name = value.get("room").and_then(Value::as_str).map(str::to_string).unwrap_or(room);
             let mut payload = json!({ "room": room_name });
             if let Some(seq) = value.get("seq") {
                 payload["seq"] = seq.clone();
             }
+            let payload = with_scope_fields(payload, &value);
             broadcast_rooms_update(&state);
             crate::json_reply(StatusCode::OK, payload)
         }
@@ -820,11 +1129,18 @@ async fn get_acl(state: crate::AppState, room: String, query: HashMap<String, St
         Ok(operator) => operator,
         Err(error) => return crate::json_reply(error.status, error.body()),
     };
+    let scope = match federated_scope(&state, &settings, host_from_query(&query)).await {
+        Ok(scope) => scope,
+        Err(error) => return crate::json_reply(error.status, error.body()),
+    };
     let args = vec!["acl".to_string(), room.clone()];
-    match run_room_cli(&state.intercom_lock, &operator, &args).await {
+    let host = scope.as_ref().map(|(host, _)| host.as_str());
+    let origin = scope.as_ref().map(|(_, origin)| origin.as_str());
+    match run_room_cli_scoped(&state.intercom_lock, &operator, &args, host, origin).await {
         Ok(value) => {
-            let (room_name, acl) = acl_response(value, &room);
-            crate::json_reply(StatusCode::OK, json!({ "room": room_name, "acl": acl }))
+            let (room_name, acl) = acl_response(value.clone(), &room);
+            let payload = with_scope_fields(json!({ "room": room_name, "acl": acl }), &value);
+            crate::json_reply(StatusCode::OK, payload)
         }
         Err(error) => crate::json_reply(error.status, error.body()),
     }
@@ -863,6 +1179,15 @@ async fn put_acl(state: crate::AppState, room: String, query: HashMap<String, St
     };
     let object = match parse_body_object(&body, false) {
         Ok(object) => object,
+        Err(error) => return crate::json_reply(error.status, error.body()),
+    };
+    let body_host = match host_from_body(&object) {
+        Ok(host) => host,
+        Err(error) => return crate::json_reply(error.status, error.body()),
+    };
+    let requested_host = host_from_query(&query).map(str::to_string).or(body_host);
+    let scope = match federated_scope(&state, &settings, requested_host.as_deref()).await {
+        Ok(scope) => scope,
         Err(error) => return crate::json_reply(error.status, error.body()),
     };
     let action = match object.get("action") {
@@ -904,24 +1229,26 @@ async fn put_acl(state: crate::AppState, room: String, query: HashMap<String, St
     } else {
         vec!["revoke".to_string(), room.clone(), "--participant".to_string(), participant]
     };
-    match run_room_cli(&state.intercom_lock, &operator, &args).await {
+    let host = scope.as_ref().map(|(host, _)| host.as_str());
+    let origin = scope.as_ref().map(|(_, origin)| origin.as_str());
+    match run_room_cli_scoped(&state.intercom_lock, &operator, &args, host, origin).await {
         Ok(value) => {
             // Additive fields from gentle-intercom: `resolved` travels inside each ACL entry
             // (kept by acl_response), and `warning` is a top-level string on an unknown grant.
             let warning = value.get("warning").filter(|value| value.is_string()).cloned();
             let (room_name, acl) = if value.get("acl").is_some() {
-                acl_response(value, &room)
+                acl_response(value.clone(), &room)
             } else {
                 // Defensive: a CLI that acknowledges without the ACL still gets the UI the
                 // updated list it redraws from.
                 let acl_args = vec!["acl".to_string(), room.clone()];
-                match run_room_cli(&state.intercom_lock, &operator, &acl_args).await {
+                match run_room_cli_scoped(&state.intercom_lock, &operator, &acl_args, host, origin).await {
                     Ok(acl_value) => acl_response(acl_value, &room),
                     Err(error) => return crate::json_reply(error.status, error.body()),
                 }
             };
             broadcast_rooms_update(&state);
-            let mut payload = json!({ "room": room_name, "acl": acl });
+            let mut payload = with_scope_fields(json!({ "room": room_name, "acl": acl }), &value);
             if let Some(warning) = warning {
                 payload["warning"] = warning;
             }
@@ -988,11 +1315,18 @@ async fn get_links(state: crate::AppState, room: String, query: HashMap<String, 
         Ok(operator) => operator,
         Err(error) => return crate::json_reply(error.status, error.body()),
     };
+    let scope = match federated_scope(&state, &settings, host_from_query(&query)).await {
+        Ok(scope) => scope,
+        Err(error) => return crate::json_reply(error.status, error.body()),
+    };
     let args = vec!["links".to_string(), room.clone()];
-    match run_room_cli(&state.intercom_lock, &operator, &args).await {
+    let host = scope.as_ref().map(|(host, _)| host.as_str());
+    let origin = scope.as_ref().map(|(_, origin)| origin.as_str());
+    match run_room_cli_scoped(&state.intercom_lock, &operator, &args, host, origin).await {
         Ok(value) => {
-            let (room_name, links) = links_response(value, &room);
-            crate::json_reply(StatusCode::OK, json!({ "room": room_name, "links": links }))
+            let (room_name, links) = links_response(value.clone(), &room);
+            let payload = with_scope_fields(json!({ "room": room_name, "links": links }), &value);
+            crate::json_reply(StatusCode::OK, payload)
         }
         Err(error) => crate::json_reply(error.status, error.body()),
     }
@@ -1031,6 +1365,15 @@ async fn put_links(state: crate::AppState, room: String, query: HashMap<String, 
     };
     let object = match parse_body_object(&body, false) {
         Ok(object) => object,
+        Err(error) => return crate::json_reply(error.status, error.body()),
+    };
+    let body_host = match host_from_body(&object) {
+        Ok(host) => host,
+        Err(error) => return crate::json_reply(error.status, error.body()),
+    };
+    let requested_host = host_from_query(&query).map(str::to_string).or(body_host);
+    let scope = match federated_scope(&state, &settings, requested_host.as_deref()).await {
+        Ok(scope) => scope,
         Err(error) => return crate::json_reply(error.status, error.body()),
     };
     let action = match object.get("action") {
@@ -1086,19 +1429,117 @@ async fn put_links(state: crate::AppState, room: String, query: HashMap<String, 
             IntercomError::bad_request("level, kinds and topics are only allowed for a link.").body(),
         );
     }
-    match run_room_cli(&state.intercom_lock, &operator, &args).await {
+    let host = scope.as_ref().map(|(host, _)| host.as_str());
+    let origin = scope.as_ref().map(|(_, origin)| origin.as_str());
+    match run_room_cli_scoped(&state.intercom_lock, &operator, &args, host, origin).await {
         Ok(value) => {
             let (room_name, links) = if value.get("links").is_some() {
-                links_response(value, &room)
+                links_response(value.clone(), &room)
             } else {
                 let links_args = vec!["links".to_string(), room.clone()];
-                match run_room_cli(&state.intercom_lock, &operator, &links_args).await {
+                match run_room_cli_scoped(&state.intercom_lock, &operator, &links_args, host, origin).await {
                     Ok(links_value) => links_response(links_value, &room),
                     Err(error) => return crate::json_reply(error.status, error.body()),
                 }
             };
             broadcast_rooms_update(&state);
-            crate::json_reply(StatusCode::OK, json!({ "room": room_name, "links": links }))
+            let payload = with_scope_fields(json!({ "room": room_name, "links": links }), &value);
+            crate::json_reply(StatusCode::OK, payload)
+        }
+        Err(error) => crate::json_reply(error.status, error.body()),
+    }
+}
+
+pub async fn outbox_local(
+    State(state): State<crate::AppState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    outbox(state, query).await
+}
+
+pub async fn outbox_remote(
+    State(state): State<crate::AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(response) = authenticate_device(&state, &headers).await {
+        return response;
+    }
+    outbox(state, query).await
+}
+
+async fn outbox(state: crate::AppState, query: HashMap<String, String>) -> Response {
+    let settings = state.settings.read().await.clone();
+    let operator = match resolve_operator(&settings, query.get("operator").map(String::as_str)) {
+        Ok(operator) => operator,
+        Err(error) => return crate::json_reply(error.status, error.body()),
+    };
+    let mut args = vec!["outbox".to_string()];
+    if let Some(room) = query.get("room").map(String::as_str).filter(|room| !room.trim().is_empty()) {
+        if !valid_room_name(room) {
+            return crate::json_reply(StatusCode::BAD_REQUEST, IntercomError::bad_request("Invalid room name.").body());
+        }
+        args.push(room.to_string());
+    }
+    match run_room_cli(&state.intercom_lock, &operator, &args).await {
+        Ok(value) => {
+            let outbox = value.get("outbox").cloned().unwrap_or_else(|| json!([]));
+            crate::json_reply(StatusCode::OK, json!({ "outbox": outbox }))
+        }
+        Err(error) => crate::json_reply(error.status, error.body()),
+    }
+}
+
+pub async fn flush_local(
+    State(state): State<crate::AppState>,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    flush(state, query, body).await
+}
+
+pub async fn flush_remote(
+    State(state): State<crate::AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    if let Err(response) = authenticate_device(&state, &headers).await {
+        return response;
+    }
+    flush(state, query, body).await
+}
+
+async fn flush(state: crate::AppState, query: HashMap<String, String>, body: Bytes) -> Response {
+    let settings = state.settings.read().await.clone();
+    let operator = match resolve_operator(&settings, query.get("operator").map(String::as_str)) {
+        Ok(operator) => operator,
+        Err(error) => return crate::json_reply(error.status, error.body()),
+    };
+    let object = match parse_body_object(&body, true) {
+        Ok(object) => object,
+        Err(error) => return crate::json_reply(error.status, error.body()),
+    };
+    let body_room = match object.get("room") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(room)) if !room.trim().is_empty() => Some(room.clone()),
+        _ => return crate::json_reply(StatusCode::BAD_REQUEST, IntercomError::bad_request("room must be a non-empty string.").body()),
+    };
+    let room = query.get("room").map(String::as_str).filter(|room| !room.trim().is_empty()).map(str::to_string).or(body_room);
+    let mut args = vec!["flush".to_string()];
+    if let Some(room) = room {
+        if !valid_room_name(&room) {
+            return crate::json_reply(StatusCode::BAD_REQUEST, IntercomError::bad_request("Invalid room name.").body());
+        }
+        args.push(room);
+    }
+    match run_room_cli(&state.intercom_lock, &operator, &args).await {
+        Ok(value) => {
+            let sent = value.get("sent").cloned().unwrap_or_else(|| json!(0));
+            let kept = value.get("kept").cloned().unwrap_or_else(|| json!(0));
+            let refused = value.get("refused").cloned().unwrap_or_else(|| json!(0));
+            broadcast_rooms_update(&state);
+            crate::json_reply(StatusCode::OK, json!({ "sent": sent, "kept": kept, "refused": refused }))
         }
         Err(error) => crate::json_reply(error.status, error.body()),
     }
@@ -1134,6 +1575,58 @@ pub async fn poll_once(state: &crate::AppState, last: &mut HashMap<String, HashM
             Err(error) => {
                 tracing::debug!(operator = %operator, outcome = error.outcome, message = %error.message, "intercom rooms poll failed");
             }
+        }
+    }
+    let settings_now = state.settings.read().await.clone();
+    let session = settings_now.intercom_federated_session.trim().to_string();
+    let real_collision = state.sessions.read().await.contains_key(&session);
+    if !real_collision && crate::intercom_federation::valid_session_id(&session) {
+        for raw_gateway in &settings_now.intercom_gateways {
+            let gateway = match crate::intercom_federation::parse_gateway(raw_gateway) {
+                Ok(gateway) => gateway,
+                Err(_) => continue,
+            };
+            let scope_key = format!("fed:{}", gateway.host);
+            let list_args = vec!["list".to_string()];
+            let mut current = HashMap::new();
+            match run_room_cli_scoped(&state.intercom_lock, &settings_now.intercom_operator, &list_args, Some(&gateway.host), Some(&session)).await {
+                Ok(value) => {
+                    let rooms = value.get("rooms").and_then(Value::as_array).cloned().unwrap_or_default();
+                    for room in rooms {
+                        let Some(name) = room.get("room").and_then(Value::as_str) else { continue };
+                        let cursor = last.get(&scope_key).and_then(|rooms| rooms.get(name)).copied().unwrap_or(0);
+                        let read_args = vec![
+                            "read".to_string(),
+                            name.to_string(),
+                            "--since".to_string(),
+                            cursor.to_string(),
+                            "--limit".to_string(),
+                            "200".to_string(),
+                        ];
+                        match run_room_cli_scoped(&state.intercom_lock, &settings_now.intercom_operator, &read_args, Some(&gateway.host), Some(&session)).await {
+                            Ok(read) => {
+                                let next_seq = read.get("nextSeq").and_then(Value::as_u64).unwrap_or(cursor);
+                                let has_entries = read.get("entries").and_then(Value::as_array).is_some_and(|entries| !entries.is_empty());
+                                if has_entries || next_seq > cursor {
+                                    changed = true;
+                                }
+                                current.insert(name.to_string(), next_seq);
+                            }
+                            Err(_) => {
+                                current.insert(name.to_string(), cursor);
+                            }
+                        }
+                    }
+                    current.insert("__ok__".to_string(), 1);
+                }
+                Err(_) => {
+                    current.insert("__ok__".to_string(), 0);
+                }
+            }
+            if last.get(&scope_key) != Some(&current) {
+                changed = true;
+            }
+            last.insert(scope_key, current);
         }
     }
     if changed {

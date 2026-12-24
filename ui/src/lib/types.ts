@@ -273,6 +273,12 @@ export type Settings = {
    */
   intercomOperators: string[];
   intercomOperator: string;
+  /**
+   * The virtual session that represents this computer in federated rooms (1-64 safe chars) and
+   * the configured gateways as `<gateway>@fed:<fp8>`; their rooms appear in `/rooms`.
+   */
+  intercomFederatedSession: string;
+  intercomGateways: string[];
 };
 
 export type TailcatStatus = {

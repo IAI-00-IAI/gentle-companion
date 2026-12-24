@@ -185,7 +185,7 @@ test('the answer shapes are validated defensively', () => {
   assert.equal(page.entries[1].from.name, undefined);
   assert.equal(page.nextSeq, 7);
   assert.equal(roomEntriesFrom({ entries: [entry({ seq: 3, id: 'c' })], nextSeq: 'x' }).nextSeq, 3);
-  assert.deepEqual(roomEntriesFrom(null), { entries: [], nextSeq: 0 });
+  assert.deepEqual(roomEntriesFrom(null), { entries: [], nextSeq: 0, cached: false });
 });
 
 test('entries render their author, kind, references and supersession', () => {
@@ -264,9 +264,10 @@ test('the store reads intercom from the context and reacts to the two signals', 
 });
 
 test('the page offers the operator picker, the absent state, kind cards and the unread badge', () => {
-  assert.match(page, /roomsPath\(operator\)/, 'the list comes from the rooms endpoint');
-  assert.match(page, /roomEntriesPath\(room, \{ \.\.\.window, operator \}\)/, 'entries carry the window and operator');
-  assert.match(page, /roomEntriesPath\(selected, \{ since, limit: 200, operator \}\)/, 'the signal appends from the last seq');
+  // The page asks for the federated list too; roomsPath stays as the local-only builder.
+  assert.match(page, /roomsFederatedListPath\(operator\)/, 'the list comes from the rooms endpoint with its federated groups');
+  assert.match(page, /roomEntriesPath\(room, \{ \.\.\.window, operator, host \}\)/, 'entries carry the window, operator and gateway host');
+  assert.match(page, /roomEntriesPath\(room, \{ since, limit: 200, operator, host \}\)/, 'the signal appends from the last seq');
   assert.match(page, /entryKindKey\(entry\.kind\)/, 'kind label comes from the map');
   assert.match(page, /class="entry \{entry\.kind\}"/, 'the card carries its kind');
   assert.match(page, /rooms\.unavailable\.title/, 'the absent state names gentle-intercom');
@@ -274,7 +275,8 @@ test('the page offers the operator picker, the absent state, kind cards and the 
   assert.match(page, /onchange=\{\(event\) => changeOperator\(event\.currentTarget\.value\)\}/, 'the operator picker changes the signer');
   assert.match(page, /ROOMS_OPERATOR_KEY/, 'the chosen operator is remembered');
   assert.match(page, /companion\.onRoomsUpdate = \(\) => void onRoomsSignal\(\)/, 'the signal drives the refresh');
-  assert.match(page, /toastDecision\(selected, decision\)/, 'a new decision is announced');
+  // The signal captures the open room (and host) so a late answer cannot toast for another one.
+  assert.match(page, /toastDecision\(room, decision\)/, 'a new decision is announced for the room it belongs to');
   assert.match(layout, /href: '\/rooms'/, 'the nav entry exists');
   // Rooms are visible on the device too: the nav entry is not admin-only.
   const navLine = layout.split('\n').find((line) => line.includes("href: '/rooms'")) ?? '';
@@ -422,7 +424,7 @@ test('the 201 and join answers are read defensively', () => {
 });
 
 test('the page posts the entry, joins/creates a room, leaves it and shows the daemon sentence', () => {
-  assert.match(page, /roomEntryPostPath\(room, operator\)/, 'posts through the entry route');
+  assert.match(page, /roomEntryPostPath\(room, operator, host\)/, 'posts through the entry route, with the gateway host when federated');
   assert.match(page, /body: JSON\.stringify\(result\.body\)/, 'the validated body is what travels');
   assert.match(page, /roomDraftBody\(draft, \{ entryIds: ids, decisionIds \}\)/, 'the daemon kind table is checked first');
   assert.match(page, /rooms\.composer\.send\.' \+ draft\.kind/, 'the submit label follows the kind');
@@ -430,7 +432,7 @@ test('the page posts the entry, joins/creates a room, leaves it and shows the da
   assert.match(page, /postError = roomsErrorState\(error\)/, 'a refusal keeps the daemon sentence');
   assert.match(page, /roomJoinPath\(name, operator\)/, 'a new room is a join');
   assert.match(page, /validRoomName\(name\)/, 'the room name is checked before asking');
-  assert.match(page, /roomLeavePath\(room, operator\)/, 'leaving is a post to the leave route');
+  assert.match(page, /roomLeavePath\(room, operator, host\)/, 'leaving is a post to the leave route, with the gateway host when federated');
   assert.match(page, /aria-labelledby="new-room-title"/, 'the new-room dialog exists');
   assert.match(page, /class="composer"/, 'the composer is in the room view');
   assert.match(page, /rooms\.composer\.success\.decision/, 'a posted decision is announced');
@@ -518,8 +520,8 @@ test('the rooms panel folds from its title and shows how many rooms there are', 
   assert.match(page, /localStorage\.setItem\(ROOMS_PANEL_KEY/);
   assert.match(page, /panelOpen = readPanelOpen\(\)/);
   // The count rides in the same button, named for assistive tech.
-  assert.match(page, /rooms\.list\.count\.aria', \{ count: rooms\.length \}/);
-  assert.match(page, />\{rooms\.length\}</, 'the number of rooms is drawn');
+  assert.match(page, /rooms\.list\.count\.aria', \{ count: visibleRoomCount \}/);
+  assert.match(page, />\{visibleRoomCount\}</, 'the number of rooms is drawn, local plus federated');
   // One panel: the switch sits at the left of the room header and the subpanel inside the body.
   assert.match(page, /class="room-panel card"/);
   assert.match(page, /class="room-head"/);
@@ -601,7 +603,7 @@ test('grant and revoke bodies follow the contract, and the operator level decide
 });
 
 test('the participants dialog reads, grants, re-levels and revokes through the daemon', () => {
-  assert.match(page, /roomAclPath\(room, operator\)/, 'one path owns GET and PUT');
+  assert.match(page, /roomAclPath\(room, operator, host\)/, 'one path owns GET and PUT, with the gateway host when federated');
   assert.match(page, /method: 'PUT'/, 'changes are a PUT');
   assert.match(page, /body: JSON\.stringify\(built\.body\)/, 'the validated ACL body is what travels');
   assert.match(page, /roomAclBody\(action, participant, level\)/, 'the body is checked before asking');
@@ -760,7 +762,7 @@ test('link bodies carry from, level and optional kinds/topics; unlink only from'
 });
 
 test('the links dialog lists, links and unlinks through the daemon', () => {
-  assert.match(page, /roomLinksPath\(room, operator\)/, 'one path owns GET and PUT');
+  assert.match(page, /roomLinksPath\(room, operator, host\)/, 'one path owns GET and PUT, with the gateway host when federated');
   assert.match(page, /JSON\.stringify\(built\.body\)/, 'the validated link body is what travels');
   assert.match(page, /roomLinkBody\(action, from, level, \{ kinds, topics \}\)/);
   assert.match(page, /onclick=\{openLinks\}/, 'the header button opens the dialog');

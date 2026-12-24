@@ -13,7 +13,7 @@
   import { portalLight, PORTAL_LIGHT_KEY, seedPortalStatus } from '#lib/portal-tunnel.ts';
   import { sshLight, SSH_LIGHT_KEY, seedSshStatus } from '#lib/ssh-tunnel.ts';
   import { HEADLESS_LOSS_KEYS, dialogTimeoutNotice } from '#lib/reactivate.ts';
-  import { addOperator, normalizeOperators, pickDefaultOperator, removeOperator } from '#lib/rooms.ts';
+  import { addGateway, addOperator, normalizeGatewaysFrom, normalizeOperators, pickDefaultOperator, removeGateway, removeOperator } from '#lib/rooms.ts';
   import { estimatedCost, providerSnapshots, reportedTime, snapshotStatus, sourceLabel, usagePercent, weeklyConsumption } from '#lib/usage.ts';
 
   let tab = $state<'general' | 'usage'>('general');
@@ -37,7 +37,7 @@
   }
 
   let data = $state<SettingsResponse | null>(null);
-  let draft = $state<Settings>({ publicUrl: '', pairingTtlMinutes: 5, maxUploadMb: 25, allowedUploadTypes: [], bridgeEnabled: true, tailcatEnabled: false, tailcatAddress: '', tailcatPort: 0, deviceBind: '', pairingHttps: false, tlsSelfSigned: false, portalEnabled: false, relayUrl: '', portalName: '', portalUrl: '', allowedOrigins: [], sshEnabled: false, sshHost: '', sshUser: '', sshPort: 0, sshKeyPath: '', sshRemoteBind: '', allowHeadlessSessions: false, dialogTimeoutSeconds: 600, maxManagedSessions: 4, sessionRoots: [], voiceHelperIdleSeconds: 0, voiceHome: '', intercomOperators: ['companion'], intercomOperator: 'companion' });
+  let draft = $state<Settings>({ publicUrl: '', pairingTtlMinutes: 5, maxUploadMb: 25, allowedUploadTypes: [], bridgeEnabled: true, tailcatEnabled: false, tailcatAddress: '', tailcatPort: 0, deviceBind: '', pairingHttps: false, tlsSelfSigned: false, portalEnabled: false, relayUrl: '', portalName: '', portalUrl: '', allowedOrigins: [], sshEnabled: false, sshHost: '', sshUser: '', sshPort: 0, sshKeyPath: '', sshRemoteBind: '', allowHeadlessSessions: false, dialogTimeoutSeconds: 600, maxManagedSessions: 4, sessionRoots: [], voiceHelperIdleSeconds: 0, voiceHome: '', intercomOperators: ['companion'], intercomOperator: 'companion', intercomFederatedSession: 'companion', intercomGateways: [] });
   /**
    * The path being typed into the session-roots editor. Only a staging value: a root reaches the
    * daemon by being added to the draft and then saved, which is what validates it.
@@ -46,6 +46,9 @@
   /** The operator name being typed into the rooms list; added by the button or Enter. */
   let operatorDraft = $state('');
   let operatorError = $state('');
+  /** The gateway being typed into the federation list; added by the button or Enter. */
+  let gatewayDraft = $state('');
+  let gatewayError = $state('');
   /** Comma or newline separated MIME patterns, edited as text. */
   let typesText = $state('');
   /** Comma or newline separated origins, edited as text like the upload types. */
@@ -133,6 +136,9 @@
         // compared here; the list is compared as a list (order matters to the daemon).
         (draft.intercomOperators ?? []).join('\u0000') !== (data!.settings.intercomOperators ?? []).join('\u0000') ||
         draft.intercomOperator !== data!.settings.intercomOperator ||
+        // Federation: the virtual session and the gateway list, both sent on save.
+        draft.intercomFederatedSession.trim() !== (data!.settings.intercomFederatedSession ?? '') ||
+        (draft.intercomGateways ?? []).join('\u0000') !== (data!.settings.intercomGateways ?? []).join('\u0000') ||
         parseTypes(typesText).join(',') !== (data!.settings.allowedUploadTypes ?? []).join(','))
   );
 
@@ -281,7 +287,9 @@
       intercomOperator: pickDefaultOperator(
         normalizeOperators(response.settings?.intercomOperators ?? ['companion']),
         response.settings?.intercomOperator ?? 'companion'
-      )
+      ),
+      intercomFederatedSession: response.settings?.intercomFederatedSession ?? 'companion',
+      intercomGateways: normalizeGatewaysFrom(response.settings?.intercomGateways ?? [])
     };
     tailcatStatus = response.tailcatStatus ?? null;
     portalStatus = response.portalStatus ?? seedPortalStatus(settings);
@@ -291,6 +299,8 @@
     rootDraft = '';
     operatorDraft = '';
     operatorError = '';
+    gatewayDraft = '';
+    gatewayError = '';
     typesText = settings.allowedUploadTypes.join(', ');
     originsText = settings.allowedOrigins.join(', ');
   }
@@ -336,6 +346,24 @@
     if (!draft.intercomOperators.includes(draft.intercomOperator)) {
       draft.intercomOperator = pickDefaultOperator(draft.intercomOperators, '');
     }
+  }
+
+  function addGatewayToDraft() {
+    const result = addGateway(draft.intercomGateways, gatewayDraft);
+    if (!result.ok) {
+      gatewayError = result.error;
+      return;
+    }
+    gatewayError = '';
+    draft.intercomGateways = result.gateways;
+    gatewayDraft = '';
+  }
+
+  function removeGatewayFromDraft(gateway: string) {
+    const result = removeGateway(draft.intercomGateways, gateway);
+    if (!result.ok) return;
+    draft.intercomGateways = result.gateways;
+    gatewayError = '';
   }
 
   onMount(() => {
@@ -405,7 +433,9 @@
           // duplicate, an empty list or a default outside the list with its own sentence, and
           // that sentence is what the save bar shows.
           intercomOperators: [...draft.intercomOperators],
-          intercomOperator: draft.intercomOperator
+          intercomOperator: draft.intercomOperator,
+          intercomFederatedSession: draft.intercomFederatedSession.trim(),
+          intercomGateways: [...draft.intercomGateways]
         })
       );
       toasts.show(t('settings.toast.saved'), 'success');
@@ -1057,6 +1087,55 @@
               {/each}
             </select>
             <span class="hint" id="rooms-default-hint">{t('settings.rooms.default.hint')}</span>
+          </div>
+          <div class="field">
+            <label for="rooms-federated-session">{t('settings.rooms.federated.label')}</label>
+            <input id="rooms-federated-session" class="input" type="text" bind:value={draft.intercomFederatedSession} autocomplete="off" spellcheck="false" maxlength="64" aria-describedby="rooms-federated-hint" />
+            <span class="hint" id="rooms-federated-hint">{t('settings.rooms.federated.hint')}</span>
+          </div>
+          <div class="field">
+            <span class="roots-label" id="rooms-gateways-label">{t('settings.rooms.gateways.label')}</span>
+            {#if draft.intercomGateways.length}
+              <ul class="roots" aria-labelledby="rooms-gateways-label">
+                {#each draft.intercomGateways as gateway (gateway)}
+                  <li>
+                    <code title={gateway}>{gateway}</code>
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-sm roots-remove"
+                      aria-label={t('settings.rooms.gateways.remove', { gateway })}
+                      title={t('settings.rooms.gateways.remove', { gateway })}
+                      onclick={() => removeGatewayFromDraft(gateway)}>
+                      <Icon name="trash" size={14} />
+                    </button>
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+            <label for="rooms-gateway-add">{t('settings.rooms.gateways.add.label')}</label>
+            <div class="unit">
+              <input
+                id="rooms-gateway-add"
+                class="input"
+                type="text"
+                placeholder={t('settings.rooms.gateways.add.placeholder')}
+                bind:value={gatewayDraft}
+                autocomplete="off"
+                spellcheck="false"
+                aria-describedby="rooms-gateways-hint"
+                onkeydown={(event) => {
+                  if (event.key !== 'Enter') return;
+                  event.preventDefault();
+                  addGatewayToDraft();
+                }} />
+              <button type="button" class="btn roots-add" onclick={addGatewayToDraft}>
+                <Icon name="plus" size={14} />{t('settings.rooms.gateways.add.action')}
+              </button>
+            </div>
+            {#if gatewayError}
+              <p class="hint warn" role="alert">{t(gatewayError)}</p>
+            {/if}
+            <span class="hint" id="rooms-gateways-hint">{t('settings.rooms.gateways.hint')}</span>
           </div>
         </div>
       </section>

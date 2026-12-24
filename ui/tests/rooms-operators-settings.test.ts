@@ -36,7 +36,8 @@ test('Ajustes has a Rooms section editing the operators and the default one, wit
   assert.match(types, /intercomOperators: string\[\];/);
   assert.match(types, /intercomOperator: string;/);
   // Initial draft and answer mapping (an absent list reads as the daemon default).
-  assert.match(page, /intercomOperators: \['companion'\], intercomOperator: 'companion' \}\);/);
+  // The draft literal now continues with the federation fields, so the assertion stops at the pair.
+  assert.match(page, /intercomOperators: \['companion'\], intercomOperator: 'companion'/);
   assert.match(page, /intercomOperators: normalizeOperators\(response\.settings\?\.intercomOperators \?\? \['companion'\]\)/);
   assert.match(page, /intercomOperator: pickDefaultOperator\(/);
   // Dirty compares both fields.

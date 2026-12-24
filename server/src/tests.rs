@@ -10609,6 +10609,13 @@ fn write_fake_response(path: &FsPath, value: serde_json::Value) {
 }
 
 #[cfg(unix)]
+fn write_intercom_broker_socket(dir: &FsPath) {
+    let agent = dir.join("agent");
+    std::fs::create_dir_all(agent.join("gentle-intercom")).unwrap();
+    std::fs::write(agent.join("gentle-intercom").join("broker.sock"), "").unwrap();
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn intercom_settings_context_and_updates_are_exposed() {
     let _env = EnvGuard::lock(&["GENTLE_INTERCOM_CLI", "GENTLE_PI_AGENT_HOME", "PI_CODING_AGENT_DIR", "GENTLE_INTERCOM_SCOPE_ID"]);
@@ -10636,7 +10643,7 @@ async fn intercom_settings_context_and_updates_are_exposed() {
     std::fs::remove_file(&broker_socket).unwrap();
     let (_, body) = call(&local, get("/api/context", Some(CONSOLE_ORIGIN), None)).await;
     let context: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(context["intercom"]["available"], false, "missing broker socket makes intercom unavailable");
+    assert_eq!(context["intercom"]["available"], true, "a missing broker socket is auto-started on demand");
     std::fs::write(&broker_socket, "").unwrap();
 
     let (status, body) = call(&local, put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({
@@ -10683,6 +10690,10 @@ async fn intercom_settings_context_and_updates_are_exposed() {
     next_matching(&mut device_ws, |v| v["type"] == "intercom.update").await;
     assert!(visible_to_device(&state, &json!({"type": "rooms.update"}), Some(&device_id)).await);
     assert!(!visible_to_device(&state, &json!({"type": "session.update", "sessionId": "not-shared"}), Some(&device_id)).await);
+
+    unsafe { std::env::set_var("GENTLE_INTERCOM_CLI", dir.join("missing-cli")); }
+    let (_, body) = call(&local, get("/api/context", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["intercom"]["available"], false, "missing CLI makes intercom unavailable");
 }
 
 #[cfg(unix)]
@@ -10692,7 +10703,7 @@ async fn intercom_rooms_reads_on_console_and_device_and_maps_cli_errors() {
     let dir = scratch("intercom-read");
     let (script, args, envs, response, _sleep) = write_intercom_fake_cli(&dir);
     let agent = dir.join("agent");
-    std::fs::create_dir_all(&agent).unwrap();
+    write_intercom_broker_socket(&dir);
     unsafe {
         std::env::set_var("GENTLE_INTERCOM_CLI", &script);
         std::env::set_var("PI_CODING_AGENT_DIR", &agent);
@@ -10816,10 +10827,11 @@ async fn intercom_cli_timeout_and_room_polling_signal_both_surfaces() {
     let _env = EnvGuard::lock(&["GENTLE_INTERCOM_CLI", "GENTLE_PI_AGENT_HOME", "PI_CODING_AGENT_DIR", "GENTLE_INTERCOM_SCOPE_ID"]);
     let dir = scratch("intercom-poll");
     let (script, _args, _envs, response, sleep) = write_intercom_fake_cli(&dir);
+    write_intercom_broker_socket(&dir);
     unsafe {
         std::env::set_var("GENTLE_INTERCOM_CLI", &script);
+        std::env::set_var("PI_CODING_AGENT_DIR", dir.join("agent"));
         std::env::remove_var("GENTLE_PI_AGENT_HOME");
-        std::env::remove_var("PI_CODING_AGENT_DIR");
     }
 
     std::fs::write(&sleep, "").unwrap();
@@ -10911,10 +10923,11 @@ async fn intercom_room_entries_post_validates_and_emits_rooms_update() {
     let _env = EnvGuard::lock(&["GENTLE_INTERCOM_CLI", "GENTLE_PI_AGENT_HOME", "PI_CODING_AGENT_DIR", "GENTLE_INTERCOM_SCOPE_ID"]);
     let dir = scratch("intercom-post");
     let (script, args, _envs, response, _sleep) = write_intercom_fake_cli(&dir);
+    write_intercom_broker_socket(&dir);
     unsafe {
         std::env::set_var("GENTLE_INTERCOM_CLI", &script);
+        std::env::set_var("PI_CODING_AGENT_DIR", dir.join("agent"));
         std::env::remove_var("GENTLE_PI_AGENT_HOME");
-        std::env::remove_var("PI_CODING_AGENT_DIR");
     }
     let state = test_state();
     let local = local_router(state.clone());
@@ -11056,10 +11069,11 @@ async fn intercom_room_join_and_leave_use_operator_and_emit_update() {
     let _env = EnvGuard::lock(&["GENTLE_INTERCOM_CLI", "GENTLE_PI_AGENT_HOME", "PI_CODING_AGENT_DIR", "GENTLE_INTERCOM_SCOPE_ID"]);
     let dir = scratch("intercom-join");
     let (script, args, _envs, response, _sleep) = write_intercom_fake_cli(&dir);
+    write_intercom_broker_socket(&dir);
     unsafe {
         std::env::set_var("GENTLE_INTERCOM_CLI", &script);
+        std::env::set_var("PI_CODING_AGENT_DIR", dir.join("agent"));
         std::env::remove_var("GENTLE_PI_AGENT_HOME");
-        std::env::remove_var("PI_CODING_AGENT_DIR");
     }
     let state = test_state();
     let local = local_router(state.clone());
@@ -11133,10 +11147,11 @@ async fn intercom_room_acl_get_and_put_validate_and_emit_rooms_update() {
     let _env = EnvGuard::lock(&["GENTLE_INTERCOM_CLI", "GENTLE_PI_AGENT_HOME", "PI_CODING_AGENT_DIR", "GENTLE_INTERCOM_SCOPE_ID"]);
     let dir = scratch("intercom-acl");
     let (script, args, _envs, response, _sleep) = write_intercom_fake_cli(&dir);
+    write_intercom_broker_socket(&dir);
     unsafe {
         std::env::set_var("GENTLE_INTERCOM_CLI", &script);
+        std::env::set_var("PI_CODING_AGENT_DIR", dir.join("agent"));
         std::env::remove_var("GENTLE_PI_AGENT_HOME");
-        std::env::remove_var("PI_CODING_AGENT_DIR");
     }
     let state = test_state();
     let local = local_router(state.clone());
@@ -11641,10 +11656,11 @@ async fn intercom_room_entries_via_comes_only_from_the_authenticated_device() {
     let _env = EnvGuard::lock(&["GENTLE_INTERCOM_CLI", "GENTLE_PI_AGENT_HOME", "PI_CODING_AGENT_DIR", "GENTLE_INTERCOM_SCOPE_ID"]);
     let dir = scratch("intercom-via");
     let (script, args, _envs, response, _sleep) = write_intercom_fake_cli(&dir);
+    write_intercom_broker_socket(&dir);
     unsafe {
         std::env::set_var("GENTLE_INTERCOM_CLI", &script);
+        std::env::set_var("PI_CODING_AGENT_DIR", dir.join("agent"));
         std::env::remove_var("GENTLE_PI_AGENT_HOME");
-        std::env::remove_var("PI_CODING_AGENT_DIR");
     }
     let state = test_state();
     let local = local_router(state.clone());
@@ -11711,10 +11727,11 @@ async fn intercom_room_links_get_put_validate_and_emit_rooms_update() {
     let _env = EnvGuard::lock(&["GENTLE_INTERCOM_CLI", "GENTLE_PI_AGENT_HOME", "PI_CODING_AGENT_DIR", "GENTLE_INTERCOM_SCOPE_ID"]);
     let dir = scratch("intercom-links");
     let (script, args, _envs, response, _sleep) = write_intercom_fake_cli(&dir);
+    write_intercom_broker_socket(&dir);
     unsafe {
         std::env::set_var("GENTLE_INTERCOM_CLI", &script);
+        std::env::set_var("PI_CODING_AGENT_DIR", dir.join("agent"));
         std::env::remove_var("GENTLE_PI_AGENT_HOME");
-        std::env::remove_var("PI_CODING_AGENT_DIR");
     }
     let state = test_state();
     let local = local_router(state.clone());
@@ -11940,10 +11957,11 @@ async fn intercom_room_acl_passes_through_resolved_and_grant_warning() {
     let _env = EnvGuard::lock(&["GENTLE_INTERCOM_CLI", "GENTLE_PI_AGENT_HOME", "PI_CODING_AGENT_DIR", "GENTLE_INTERCOM_SCOPE_ID"]);
     let dir = scratch("intercom-acl-resolve");
     let (script, args, _envs, response, _sleep) = write_intercom_fake_cli(&dir);
+    write_intercom_broker_socket(&dir);
     unsafe {
         std::env::set_var("GENTLE_INTERCOM_CLI", &script);
+        std::env::set_var("PI_CODING_AGENT_DIR", dir.join("agent"));
         std::env::remove_var("GENTLE_PI_AGENT_HOME");
-        std::env::remove_var("PI_CODING_AGENT_DIR");
     }
     let state = test_state();
     let local = local_router(state.clone());
@@ -11992,4 +12010,308 @@ async fn intercom_room_acl_passes_through_resolved_and_grant_warning() {
     let revoked: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(revoked["acl"], acl);
     assert!(revoked.get("warning").is_none());
+}
+
+// ------------------------------------------------------- Intercom broker auto-start
+
+#[cfg(unix)]
+#[tokio::test]
+async fn intercom_rooms_autostart_the_broker_on_demand_and_serialize_startup() {
+    let _env = EnvGuard::lock(&["GENTLE_INTERCOM_CLI", "GENTLE_PI_AGENT_HOME", "PI_CODING_AGENT_DIR", "GENTLE_INTERCOM_SCOPE_ID"]);
+    let dir = scratch("intercom-autostart");
+    std::fs::create_dir_all(dir.join("agent")).unwrap();
+    let script = dir.join("fake-cli.sh");
+    let args = dir.join("args.txt");
+    let envs = dir.join("env.txt");
+    let calls = dir.join("calls.txt");
+    let response = dir.join("rooms.json");
+    let fail = dir.join("fail.json");
+    let sleep = dir.join("sleep");
+    let dead = dir.join("dead");
+    let content = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\nprintf 'IDLE=%s\\n' \"${{GENTLE_INTERCOM_BROKER_IDLE_SHUTDOWN_MS-<unset>}}\" >> '{}'\nif [ \"$1\" = \"ensure-broker\" ]; then\n  echo ensure >> '{}'\n  if [ -f '{}' ]; then /bin/cat '{}'; exit 1; fi\n  if [ -f '{}' ]; then /bin/sleep 0.3; fi\n  mkdir -p \"$PI_CODING_AGENT_DIR/gentle-intercom\"\n  : > \"$PI_CODING_AGENT_DIR/gentle-intercom/broker.sock\"\n  printf '{{\"ok\":true}}\\n'\n  exit 0\nfi\necho room >> '{}'\nif [ -f '{}' ]; then rm -f '{}'; printf '{{\"ok\":false,\"code\":\"E_CONNECTION\",\"error\":\"cannot reach the local intercom broker: boom\"}}\\n'; exit 0; fi\nif [ -f \"$PI_CODING_AGENT_DIR/gentle-intercom/broker.sock\" ]; then /bin/cat '{}'; else printf '{{\"ok\":false,\"code\":\"E_CONNECTION\",\"error\":\"cannot reach the local intercom broker: boom\"}}\\n'; fi\n",
+        args.display(), envs.display(), calls.display(), fail.display(), fail.display(), sleep.display(),
+        calls.display(), dead.display(), dead.display(), response.display()
+    );
+    std::fs::write(&script, content).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    unsafe {
+        std::env::set_var("GENTLE_INTERCOM_CLI", &script);
+        std::env::set_var("PI_CODING_AGENT_DIR", dir.join("agent"));
+        std::env::remove_var("GENTLE_PI_AGENT_HOME");
+    }
+    let state = test_state();
+    let local = local_router(state.clone());
+    let broker_socket = dir.join("agent").join("gentle-intercom").join("broker.sock");
+
+    // Without a broker socket, intercom is still available because it can be started.
+    let (status, body) = call(&local, get("/api/context", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["intercom"]["available"], true);
+
+    std::fs::write(&response, r#"{"ok":true,"rooms":[]}"#).unwrap();
+    let (status, body) = call(&local, get("/api/rooms", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!({"rooms": []}));
+    assert!(broker_socket.exists(), "ensure-broker created the socket");
+    let call_log = std::fs::read_to_string(&calls).unwrap();
+    assert_eq!(call_log.lines().collect::<Vec<_>>(), vec!["ensure", "room"], "missing socket ensures once, then calls the room op");
+    let arg_log = std::fs::read_to_string(&args).unwrap();
+    let arg_lines: Vec<&str> = arg_log.lines().collect();
+    assert_eq!(&arg_lines[..5], &["ensure-broker", "--json", "--timeout-ms", "10000", "room"], "{arg_lines:?}");
+    assert_eq!(&arg_lines[5..], &["list", "--name", "companion", "--json"], "{arg_lines:?}");
+    let env_log = std::fs::read_to_string(&envs).unwrap();
+    assert_eq!(env_log.lines().next(), Some("IDLE=300000"), "{env_log}");
+
+    // Spawn failure surfaces as 503 intercom_unavailable with the CLI's verbatim error.
+    std::fs::remove_file(&broker_socket).unwrap();
+    std::fs::write(&calls, "").unwrap();
+    std::fs::write(&fail, r#"{"ok":false,"code":"E_CONNECTION","error":"Failed to spawn intercom broker: boom"}"#).unwrap();
+    let (status, body) = call(&local, get("/api/rooms", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let error: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(error["outcome"], "intercom_unavailable");
+    assert_eq!(error["code"], "E_CONNECTION");
+    assert_eq!(error["message"], "Failed to spawn intercom broker: boom");
+    assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().collect::<Vec<_>>(), vec!["ensure"], "no room call after ensure failure");
+    assert!(!broker_socket.exists());
+    std::fs::remove_file(&fail).unwrap();
+
+    // Two concurrent requests start one broker (the mutex serializes ensure).
+    std::fs::write(&calls, "").unwrap();
+    std::fs::write(&args, "").unwrap();
+    std::fs::write(&sleep, "").unwrap();
+    let router_a = local.clone();
+    let router_b = local.clone();
+    let (result_a, result_b) = tokio::join!(
+        async { call(&router_a, get("/api/rooms", Some(CONSOLE_ORIGIN), None)).await },
+        async { call(&router_b, get("/api/rooms", Some(CONSOLE_ORIGIN), None)).await },
+    );
+    assert_eq!(result_a.0, StatusCode::OK, "{}", result_a.1);
+    assert_eq!(result_b.0, StatusCode::OK, "{}", result_b.1);
+    let call_log = std::fs::read_to_string(&calls).unwrap();
+    let entries: Vec<&str> = call_log.lines().collect();
+    assert_eq!(entries.iter().filter(|entry| **entry == "ensure").count(), 1, "one ensure-broker under concurrency: {entries:?}");
+    assert_eq!(entries.iter().filter(|entry| **entry == "room").count(), 2, "{entries:?}");
+    assert!(broker_socket.exists());
+    std::fs::remove_file(&sleep).unwrap();
+
+    // A stale socket whose broker is gone: the room call fails E_CONNECTION, companion
+    // starts the broker and retries the room op once.
+    std::fs::write(&calls, "").unwrap();
+    std::fs::write(&dead, "").unwrap();
+    let (status, body) = call(&local, get("/api/rooms", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let call_log = std::fs::read_to_string(&calls).unwrap();
+    assert_eq!(call_log.lines().collect::<Vec<_>>(), vec!["room", "ensure", "room"], "one retry after E_CONNECTION");
+}
+
+// ------------------------------------------------------- Federated rooms
+
+#[cfg(unix)]
+#[tokio::test]
+async fn intercom_federated_rooms_host_include_errors_outbox_and_inbox() {
+    let _env = EnvGuard::lock(&["GENTLE_INTERCOM_CLI", "GENTLE_PI_AGENT_HOME", "PI_CODING_AGENT_DIR", "GENTLE_INTERCOM_SCOPE_ID"]);
+    let dir = scratch("intercom-federated");
+    write_intercom_broker_socket(&dir);
+    let script = dir.join("fake-fed-cli.sh");
+    let args = dir.join("args.txt");
+    let mode = dir.join("mode.txt");
+    let content = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$@" >> '{}'
+host=""
+for a in "$@"; do if [ "$prev" = "--host" ]; then host="$a"; fi; prev="$a"; done
+mode=$(/bin/cat '{}' 2>/dev/null || echo ok)
+if [ "$1" = "room" ]; then
+  case "$2" in
+    list)
+      if [ -n "$host" ]; then printf '{{"ok":true,"host":"%s","federated":true,"rooms":[{{"room":"fedroom","host":"%s","level":"comment","federated":true}}]}}\n' "$host" "$host"; else printf '{{"ok":true,"rooms":[{{"room":"localroom","members":1,"lastSeq":0}}]}}\n'; fi ;;
+    read) printf '{{"ok":true,"room":"fedroom","host":"%s","federated":true,"entries":[{{"seq":1,"id":"e1","kind":"message","from":{{"id":"x"}},"ts":1,"text":"hi"}}],"nextSeq":1}}\n' "$host" ;;
+    post)
+      if [ "$mode" = "queued" ]; then printf '{{"ok":false,"code":"room_host_offline","queued":true,"requestId":"r1","room":"fedroom","host":"%s","error":"host offline"}}\n' "$host";
+      elif [ "$mode" = "timeout" ]; then printf '{{"ok":false,"code":"E_ROOM_TIMEOUT","delivered":true,"confirmed":false,"requestId":"r2","room":"fedroom","host":"%s","error":"timeout"}}\n' "$host";
+      else printf '{{"ok":true,"room":"fedroom","seq":2,"entry":{{"seq":2,"id":"e2","kind":"message","from":{{"id":"x"}},"ts":2,"text":"fed"}},"entryId":"e2","host":"%s","federated":true}}\n' "$host"; fi ;;
+    outbox) printf '{{"ok":true,"outbox":[{{"room":"fedroom","host":"gw@fed:1234abcd","envelope":{{"op":"post"}}}}]}}\n' ;;
+    flush) printf '{{"ok":true,"sent":1,"kept":1,"refused":0}}\n'; exit 1 ;;
+    *) printf '{{"ok":true}}\n' ;;
+  esac
+fi
+"#,
+        args.display(), mode.display()
+    );
+    std::fs::write(&script, content).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    unsafe {
+        std::env::set_var("GENTLE_INTERCOM_CLI", &script);
+        std::env::set_var("PI_CODING_AGENT_DIR", dir.join("agent"));
+        std::env::remove_var("GENTLE_PI_AGENT_HOME");
+    }
+    let state = test_state();
+    let local = local_router(state.clone());
+
+    for invalid in [
+        json!({"intercomFederatedSession": "bad id"}),
+        json!({"intercomGateways": ["gw"]}),
+        json!({"intercomGateways": ["gw@fed:1234abc"]}),
+    ] {
+        let (status, body) = call(&local, put_json("/api/settings", Some(CONSOLE_ORIGIN), invalid.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}: {body}");
+    }
+    let (status, body) = call(&local, put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({
+        "intercomFederatedSession": "cody-daemon",
+        "intercomGateways": ["gw@fed:1234ABCD"]
+    }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let saved: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(saved["settings"]["intercomFederatedSession"], "cody-daemon");
+    assert_eq!(saved["settings"]["intercomGateways"], json!(["gw@fed:1234abcd"]));
+    let (_, body) = call(&local, get("/api/context", Some(CONSOLE_ORIGIN), None)).await;
+    let context: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(context["intercom"]["federatedSession"], "cody-daemon");
+    assert_eq!(context["intercom"]["gateways"], json!(["gw@fed:1234abcd"]));
+
+    // include=federated: local rooms + per-gateway result, CLI called with --host/--as.
+    std::fs::write(&mode, "ok").unwrap();
+    let (status, body) = call(&local, get("/api/rooms?include=federated", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let listed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(listed["rooms"][0]["room"], "localroom");
+    assert_eq!(listed["federated"][0]["host"], "gw@fed:1234abcd");
+    assert_eq!(listed["federated"][0]["ok"], true);
+    assert_eq!(listed["federated"][0]["rooms"][0]["room"], "fedroom");
+    let log = std::fs::read_to_string(&args).unwrap();
+    assert!(log.contains("--host\ngw@fed:1234abcd\n--as\ncody-daemon"), "{log}");
+    let (status, body) = call(&local, get("/api/rooms?host=gw@fed:00000000", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["outcome"], "gateway_not_configured");
+
+    // Read with host passes cached/federated/host through.
+    let (status, body) = call(&local, get("/api/rooms/fedroom/entries?host=gw@fed:1234abcd", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let entries: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(entries["host"], "gw@fed:1234abcd");
+    assert_eq!(entries["federated"], true);
+    assert_eq!(entries["entries"][0]["id"], "e1");
+
+    // POST with host: success, queued (202), timeout (504).
+    let post = |mode_value: &str| {
+        std::fs::write(&mode, mode_value).unwrap();
+        let local = local.clone();
+        async move {
+            call(&local, intercom_post("/api/rooms/fedroom/entries?host=gw@fed:1234abcd", Some(CONSOLE_ORIGIN), None,
+                json!({"kind": "message", "text": "fed"}))).await
+        }
+    };
+    let (status, body) = post("ok").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let created: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(created["host"], "gw@fed:1234abcd");
+    assert_eq!(created["federated"], true);
+    assert_eq!(created["entryId"], "e2");
+    let log = std::fs::read_to_string(&args).unwrap();
+    assert!(log.contains("--host\ngw@fed:1234abcd\n--as\ncody-daemon"), "{log}");
+
+    let (status, body) = post("queued").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let queued: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(queued["outcome"], "room_host_offline");
+    assert_eq!(queued["queued"], true);
+    assert_eq!(queued["requestId"], "r1");
+    assert_eq!(queued["message"], "host offline");
+
+    let (status, body) = post("timeout").await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{body}");
+    let timeout: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(timeout["outcome"], "room_timeout");
+    assert_eq!(timeout["delivered"], true);
+    assert_eq!(timeout["confirmed"], false);
+    assert_eq!(timeout["requestId"], "r2");
+
+    // Outbox and flush (exit 1 with valid JSON still 200).
+    let (status, body) = call(&local, get("/api/rooms/outbox", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["outbox"][0]["room"], "fedroom");
+    let (status, body) = call(&local, intercom_post("/api/rooms/flush", Some(CONSOLE_ORIGIN), None, json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!({"sent": 1, "kept": 1, "refused": 0}));
+
+    // Inbox endpoint: drains enqueued messages; unknown session is 404.
+    let (status, body) = call(&local, intercom_post("/api/federation/inbox", Some(CONSOLE_ORIGIN), None, json!({"session": "cody-daemon"}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!({"messages": []}));
+    crate::intercom_federation::enqueue_inbox(&state, "cody-daemon", crate::intercom_federation::InboxMessage {
+        text: r#"{"gentleIntercomRoom":1,"kind":"result","room":"fedroom","requestId":"r1","ok":true}"#.into(),
+        received_at: crate::intercom_federation::now_ms(),
+        from_session: Some("gw".into()),
+        peer: "1234abcdffffffff".into(),
+        label: Some("Host".into()),
+    }).await;
+    let (status, body) = call(&local, intercom_post("/api/federation/inbox", Some(CONSOLE_ORIGIN), None, json!({"session": "cody-daemon", "waitMs": 1000}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let inbox: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(inbox["messages"][0]["fromSession"], "gw");
+    assert_eq!(inbox["messages"][0]["peer"], "1234abcdffffffff");
+    assert_eq!(inbox["messages"][0]["label"], "Host");
+    assert!(inbox["messages"][0]["text"].as_str().unwrap().starts_with("{\"gentleIntercomRoom\":1"));
+    let (status, body) = call(&local, intercom_post("/api/federation/inbox", Some(CONSOLE_ORIGIN), None, json!({"session": "cody-daemon"}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["messages"], json!([]));
+    let (status, _) = call(&local, intercom_post("/api/federation/inbox", Some(CONSOLE_ORIGIN), None, json!({"session": "other"}))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_signed_gateway_prompt_reaches_the_virtual_session_inbox() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let (gateway_fp, gateway_key) = federation_peer_at_level(&state, "write");
+    let fp8 = gateway_fp[..8].to_string();
+    let (status, body) = call(&local, put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({
+        "intercomFederatedSession": "companion",
+        "intercomGateways": [format!("gw@fed:{fp8}")]
+    }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let federation = federation_router(state.clone());
+    let (status, body) = call(
+        &federation,
+        signed_call(&gateway_fp, &gateway_key, "GET", "/federation/sessions", b""),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let listed: Value = serde_json::from_str(&body).unwrap();
+    let virtual_row = listed["sessions"].as_array().unwrap().iter().find(|row| row["id"] == "companion").cloned().expect("virtual session listed");
+    assert_eq!(virtual_row["level"], "write");
+
+    let envelope = r#"{"gentleIntercomRoom":1,"kind":"result","room":"fedroom","requestId":"r1","ok":true}"#;
+    let prompt_body = json!({"text": envelope, "fromSession": "gw"}).to_string();
+    let (status, body) = call(
+        &federation,
+        signed_call(&gateway_fp, &gateway_key, "POST", "/federation/sessions/companion/prompt", prompt_body.as_bytes()),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["sent"], true);
+
+    let (status, body) = call(&local, intercom_post("/api/federation/inbox", Some(CONSOLE_ORIGIN), None, json!({"session": "companion"}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let inbox: Value = serde_json::from_str(&body).unwrap();
+    let message = &inbox["messages"][0];
+    assert_eq!(message["text"], envelope, "raw body text without origin prefix");
+    assert_eq!(message["fromSession"], "gw");
+    assert_eq!(message["peer"], gateway_fp.as_str());
+    assert_eq!(message["label"], "caller");
+    assert!(message["receivedAt"].as_u64().is_some());
+    let (status, body) = call(&local, intercom_post("/api/federation/inbox", Some(CONSOLE_ORIGIN), None, json!({"session": "companion"}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["messages"], json!([]));
+
+    // A peer that is not a configured gateway cannot inject into the virtual session.
+    let (other_fp, other_key) = federation_peer_at_level(&state, "write");
+    let (status, _) = call(
+        &federation,
+        signed_call(&other_fp, &other_key, "POST", "/federation/sessions/companion/prompt", prompt_body.as_bytes()),
+    ).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }

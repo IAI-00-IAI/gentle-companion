@@ -127,13 +127,34 @@ function operatorQuery(operator: string): string {
   return clean ? '?operator=' + encodeURIComponent(clean) : '';
 }
 
+/** Append `host=` to a path that may already carry a query (`?` or none). */
+function withHost(path: string, host?: string): string {
+  const clean = (host ?? '').trim();
+  if (!clean) return path;
+  return path + (path.includes('?') ? '&' : '?') + 'host=' + encodeURIComponent(clean);
+}
+
+export function hostQuery(host?: string): string {
+  const clean = (host ?? '').trim();
+  return clean ? '&host=' + encodeURIComponent(clean) : '';
+}
+
+/** The room list including the federated groups (`GET /api/rooms?include=federated`). */
+export function roomsFederatedListPath(operator: string): string {
+  const clean = operator.trim();
+  const params = new URLSearchParams();
+  if (clean) params.set('operator', clean);
+  params.set('include', 'federated');
+  return '/api/rooms?' + params.toString();
+}
+
 export function roomsPath(operator: string): string {
   return '/api/rooms' + operatorQuery(operator);
 }
 
 export function roomEntriesPath(
   room: string,
-  options: { since?: number; limit?: number; operator?: string } = {}
+  options: { since?: number; limit?: number; operator?: string; host?: string } = {}
 ): string {
   const params: string[] = [];
   const since = options.since ?? 0;
@@ -143,6 +164,8 @@ export function roomEntriesPath(
   }
   const operator = (options.operator ?? '').trim();
   if (operator) params.push('operator=' + encodeURIComponent(operator));
+  const host = (options.host ?? '').trim();
+  if (host) params.push('host=' + encodeURIComponent(host));
   return '/api/rooms/' + encodeURIComponent(room) + '/entries?' + params.join('&');
 }
 
@@ -241,16 +264,62 @@ export function roomListFrom(answer: unknown): RoomInfo[] {
   return result;
 }
 
-/** One entries page: ascending entries plus the room's last assigned seq (`nextSeq`). */
-export function roomEntriesFrom(answer: unknown): { entries: RoomEntry[]; nextSeq: number } {
-  if (!answer || typeof answer !== 'object') return { entries: [], nextSeq: 0 };
-  const source = answer as { entries?: unknown; nextSeq?: unknown };
+/**
+ * One entries page: ascending entries, the room's last assigned seq (`nextSeq`) and whether the
+ * read came from the local cache of an offline federated room (`cached`).
+ */
+export function roomEntriesFrom(answer: unknown): { entries: RoomEntry[]; nextSeq: number; cached: boolean } {
+  if (!answer || typeof answer !== 'object') return { entries: [], nextSeq: 0, cached: false };
+  const source = answer as { entries?: unknown; nextSeq?: unknown; cached?: unknown };
   const entries = Array.isArray(source.entries)
     ? source.entries.map(asEntry).filter((entry): entry is RoomEntry => entry !== null)
     : [];
   entries.sort((left, right) => left.seq - right.seq);
   const nextSeq = typeof source.nextSeq === 'number' ? source.nextSeq : entries.at(-1)?.seq ?? 0;
-  return { entries, nextSeq };
+  return { entries, nextSeq, cached: source.cached === true };
+}
+
+export type FederatedRoom = { room: string; host: string; level?: string; lastSeq?: number; members?: number; federated: true };
+export type FederatedGroup =
+  | { host: string; ok: true; rooms: FederatedRoom[] }
+  | { host: string; ok: false; code: string; error: string; rooms: FederatedRoom[] };
+
+/** The room list answer with federated groups: local rooms and each gateway's rooms or failure. */
+export function roomsPageFrom(answer: unknown): { rooms: RoomInfo[]; federated: FederatedGroup[] } {
+  const rooms = roomListFrom(answer);
+  const source = answer && typeof answer === 'object' ? (answer as Record<string, unknown>) : {};
+  const federated: FederatedGroup[] = [];
+  if (Array.isArray(source.federated)) {
+    for (const raw of source.federated) {
+      if (!raw || typeof raw !== 'object') continue;
+      const group = raw as Record<string, unknown>;
+      if (typeof group.host !== 'string' || !group.host.trim()) continue;
+      const host = group.host.trim();
+      if (group.ok === true && Array.isArray(group.rooms)) {
+        const list: FederatedRoom[] = [];
+        for (const rawRoom of group.rooms) {
+          if (!rawRoom || typeof rawRoom !== 'object') continue;
+          const item = rawRoom as Record<string, unknown>;
+          if (typeof item.room !== 'string' || !item.room.trim()) continue;
+          const entry: FederatedRoom = { room: item.room.trim(), host: typeof item.host === 'string' && item.host.trim() ? item.host.trim() : host, federated: true };
+          if (typeof item.level === 'string' && item.level.trim()) entry.level = item.level.trim();
+          if (typeof item.lastSeq === 'number') entry.lastSeq = item.lastSeq;
+          if (typeof item.members === 'number') entry.members = item.members;
+          list.push(entry);
+        }
+        federated.push({ host, ok: true, rooms: list });
+      } else {
+        federated.push({
+          host,
+          ok: false,
+          code: typeof group.code === 'string' ? group.code : '',
+          error: typeof group.error === 'string' ? group.error : '',
+          rooms: []
+        });
+      }
+    }
+  }
+  return { rooms, federated };
 }
 
 /** How a reader knows the room: `#name`. */
@@ -366,7 +435,13 @@ const OUTCOME_KEYS: Record<string, string> = {
   room_duplicate: 'rooms.error.room_duplicate',
   room_last_admin: 'rooms.error.room_last_admin',
   room_refused: 'rooms.error.room_refused',
-  room_unsupported: 'rooms.error.room_unsupported'
+  room_unsupported: 'rooms.error.room_unsupported',
+  gateway_not_configured: 'rooms.error.gateway_not_configured',
+  gateway_invalid: 'rooms.error.gateway_not_configured',
+  federated_session_conflict: 'rooms.error.federated_session_conflict',
+  federated_session_invalid: 'rooms.error.federated_session_invalid',
+  room_host_offline: 'rooms.error.room_host_offline',
+  room_timeout: 'rooms.error.room_timeout'
 };
 
 /** Map the daemon's `{outcome, code, message}` refusal to a catalogue key and its sentence. */
@@ -413,18 +488,18 @@ function operatorTail(operator: string): string {
 }
 
 /** `POST /api/rooms/{room}/entries` (body `{}`-free: the entry; 201 `{room, seq, entry, entryId}`). */
-export function roomEntryPostPath(room: string, operator: string): string {
-  return '/api/rooms/' + encodeURIComponent(room) + '/entries' + operatorTail(operator);
+export function roomEntryPostPath(room: string, operator: string, host?: string): string {
+  return withHost('/api/rooms/' + encodeURIComponent(room) + '/entries' + operatorTail(operator), host);
 }
 
 /** `POST /api/rooms/{room}/join` (body `{}`; first join creates the room with this operator as admin). */
-export function roomJoinPath(room: string, operator: string): string {
-  return '/api/rooms/' + encodeURIComponent(room) + '/join' + operatorTail(operator);
+export function roomJoinPath(room: string, operator: string, host?: string): string {
+  return withHost('/api/rooms/' + encodeURIComponent(room) + '/join' + operatorTail(operator), host);
 }
 
 /** `POST /api/rooms/{room}/leave` (body `{}`). */
-export function roomLeavePath(room: string, operator: string): string {
-  return '/api/rooms/' + encodeURIComponent(room) + '/leave' + operatorTail(operator);
+export function roomLeavePath(room: string, operator: string, host?: string): string {
+  return withHost('/api/rooms/' + encodeURIComponent(room) + '/leave' + operatorTail(operator), host);
 }
 
 /** What the composer holds before it becomes a request body. */
@@ -509,6 +584,29 @@ export function roomPostAnswer(answer: unknown): { room: string; seq: number; en
   return { room: typeof source.room === 'string' ? source.room : '', seq, entry, entryId };
 }
 
+/**
+ * The outcome of `POST /api/rooms/{room}/entries`: a `201` with the appended entry, or a federated
+ * `202` with `queued: true` when the gateway is offline (the write waits in the local outbox; it
+ * is NOT in the room yet, so it must not be inserted in the log).
+ */
+export type RoomPostOutcome =
+  | { kind: 'posted'; room: string; seq: number; entry: RoomEntry | null; entryId: string }
+  | { kind: 'queued'; room: string; host: string; requestId: string; message: string };
+
+export function roomPostOutcome(answer: unknown): RoomPostOutcome {
+  const source = answer && typeof answer === 'object' ? (answer as Record<string, unknown>) : {};
+  if (source.queued === true) {
+    return {
+      kind: 'queued',
+      room: typeof source.room === 'string' ? source.room : '',
+      host: typeof source.host === 'string' ? source.host : '',
+      requestId: typeof source.requestId === 'string' ? source.requestId : '',
+      message: typeof source.message === 'string' ? source.message : ''
+    };
+  }
+  return { kind: 'posted', ...roomPostAnswer(answer) };
+}
+
 /** The join answer: `{room, seq?}` (seq is the cursor to start reading from). */
 export function roomJoinAnswer(answer: unknown): { room: string; seq: number | null } {
   const source = answer && typeof answer === 'object' ? (answer as Record<string, unknown>) : {};
@@ -584,8 +682,8 @@ export function levelLabelKey(level: RoomLevel): string {
 }
 
 /** `GET/PUT /api/rooms/{room}/acl?operator=` — the same route reads and writes the grant list. */
-export function roomAclPath(room: string, operator: string): string {
-  return '/api/rooms/' + encodeURIComponent(room) + '/acl' + operatorTail(operator);
+export function roomAclPath(room: string, operator: string, host?: string): string {
+  return withHost('/api/rooms/' + encodeURIComponent(room) + '/acl' + operatorTail(operator), host);
 }
 
 /**
@@ -672,8 +770,8 @@ export function isRoomLinkLevel(value: unknown): value is RoomLinkLevel {
 }
 
 /** `GET/PUT /api/rooms/{room}/links?operator=`. */
-export function roomLinksPath(room: string, operator: string): string {
-  return '/api/rooms/' + encodeURIComponent(room) + '/links' + operatorTail(operator);
+export function roomLinksPath(room: string, operator: string, host?: string): string {
+  return withHost('/api/rooms/' + encodeURIComponent(room) + '/links' + operatorTail(operator), host);
 }
 
 /** The links answer: `{room, links:[{from, level, filter?}]}`, malformed rows dropped. */
@@ -835,4 +933,177 @@ export function participantOptions(context: ParticipantContext): ParticipantOpti
 export function matchesKnownParticipant(text: string, context: ParticipantContext): boolean {
   const source = participantSource(text, context);
   return text.trim() !== '' && (source === 'operator' || source === 'session');
+}
+
+
+// ---------------------------------------------------------------------------
+// Federated rooms: gateways, outbox and flush
+// ---------------------------------------------------------------------------
+
+/** `<gatewaySessionId>@fed:<fp8>`: 1-64 safe chars before `@fed:`, exactly 8 hex after. */
+export function isValidGateway(value: unknown): value is string {
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}@fed:[0-9a-fA-F]{8}$/.test(value.trim());
+}
+
+/** The gateway identity as the daemon stores it: trimmed and with the fingerprint lowercased. */
+export function normalizeGateway(value: string): string {
+  const trimmed = value.trim();
+  if (!isValidGateway(trimmed)) return '';
+  const at = trimmed.lastIndexOf('@fed:');
+  return trimmed.slice(0, at) + '@fed:' + trimmed.slice(at + 5).toLowerCase();
+}
+
+/** The gateway list as the daemon stores it: valid, normalised, unique. */
+export function normalizeGatewaysFrom(raw: unknown): string[] {
+  const source = Array.isArray(raw) ? raw : [];
+  const seen = new Set<string>();
+  const gateways: string[] = [];
+  for (const item of source) {
+    if (typeof item !== 'string') continue;
+    const gateway = normalizeGateway(item);
+    if (!gateway || seen.has(gateway)) continue;
+    seen.add(gateway);
+    gateways.push(gateway);
+  }
+  return gateways;
+}
+
+export type GatewayListResult = { ok: true; gateways: string[] } | { ok: false; error: string };
+
+export function addGateway(gateways: string[], raw: string): GatewayListResult {
+  const gateway = normalizeGateway(typeof raw === 'string' ? raw : '');
+  if (!gateway) return { ok: false, error: 'settings.rooms.gateways.invalid' };
+  if (gateways.includes(gateway)) return { ok: false, error: 'settings.rooms.gateways.duplicate' };
+  return { ok: true, gateways: [...gateways, gateway] };
+}
+
+export function removeGateway(gateways: string[], gateway: string): GatewayListResult {
+  return { ok: true, gateways: gateways.filter((item) => item !== gateway) };
+}
+
+/** The virtual federation session id: 1-64 letters, digits, '-' or '_'. */
+export function isValidFederatedSession(value: unknown): value is string {
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(value.trim());
+}
+
+/** `GET /api/rooms/outbox?operator=` — the writes queued for an offline gateway. */
+export function roomOutboxPath(operator: string): string {
+  return '/api/rooms/outbox' + operatorTail(operator);
+}
+
+/** `POST /api/rooms/flush?operator=` body `{}` or `{room?}` -> `{sent, kept, refused}`. */
+export function roomFlushPath(operator: string): string {
+  return '/api/rooms/flush' + operatorTail(operator);
+}
+
+export type RoomOutboxEntry = { room: string; host: string; envelope: unknown };
+
+/** The outbox answer: `{outbox: [{room, host, envelope?}]}`, malformed rows dropped. */
+export function roomOutboxFrom(answer: unknown): RoomOutboxEntry[] {
+  const source = answer && typeof answer === 'object' ? (answer as Record<string, unknown>) : {};
+  if (!Array.isArray(source.outbox)) return [];
+  const outbox: RoomOutboxEntry[] = [];
+  for (const raw of source.outbox) {
+    if (!raw || typeof raw !== 'object') continue;
+    const item = raw as Record<string, unknown>;
+    if (typeof item.room !== 'string' || !item.room.trim()) continue;
+    outbox.push({
+      room: item.room.trim(),
+      host: typeof item.host === 'string' ? item.host.trim() : '',
+      envelope: item.envelope ?? null
+    });
+  }
+  return outbox;
+}
+
+/** The flush answer: `{sent, kept, refused}` (never a refusal for `kept > 0`). */
+export function roomFlushFrom(answer: unknown): { sent: number; kept: number; refused: number } {
+  const source = answer && typeof answer === 'object' ? (answer as Record<string, unknown>) : {};
+  const count = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : 0);
+  return { sent: count(source.sent), kept: count(source.kept), refused: count(source.refused) };
+}
+
+/** A gateway host reads short: keep the full `<gw>@fed:<fp8>` (the fp8 is what identifies it). */
+export function gatewayLabel(host: string): string {
+  return host.trim();
+}
+
+
+// ---------------------------------------------------------------------------
+// Federated rooms seen before: the daemon lists no rooms for an offline gateway, but the
+// mirror still answers cached reads for the ones this console already knew, so they are
+// remembered per operator and kept in the list (marked offline) while the gateway is down.
+// ---------------------------------------------------------------------------
+
+export const ROOMS_FEDERATED_PREFIX = 'gentle-companion-rooms-federated:';
+export function federatedKey(operator: string): string {
+  return ROOMS_FEDERATED_PREFIX + operator;
+}
+
+/**
+ * Fold a fresh list answer with the rooms remembered from a previous one: a healthy gateway
+ * replaces its remembered rooms; an offline gateway keeps the rooms it had (rooms = []) so the
+ * cached copies stay reachable. `remembered` in the result is what to persist.
+ */
+export function mergeFederatedGroups(
+  groups: FederatedGroup[],
+  remembered: Record<string, FederatedRoom[]>
+): { groups: FederatedGroup[]; remembered: Record<string, FederatedRoom[]> } {
+  const next: Record<string, FederatedRoom[]> = {};
+  const merged: FederatedGroup[] = groups.map((group) => {
+    if (group.ok) {
+      next[group.host] = group.rooms;
+      return group;
+    }
+    const cached = remembered[group.host] ?? [];
+    if (cached.length) next[group.host] = cached;
+    return { ...group, rooms: cached };
+  });
+  return { groups: merged, remembered: next };
+}
+
+/** The remembered rooms per host, read defensively from storage. */
+export function parseRememberedFederated(raw: string | null | undefined): Record<string, FederatedRoom[]> {
+  if (!raw) return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const result: Record<string, FederatedRoom[]> = {};
+    for (const [host, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!host.trim() || !Array.isArray(value)) continue;
+      const rooms: FederatedRoom[] = [];
+      for (const item of value) {
+        if (!item || typeof item !== 'object') continue;
+        const room = item as Record<string, unknown>;
+        if (typeof room.room !== 'string' || !room.room.trim()) continue;
+        const entry: FederatedRoom = {
+          room: room.room.trim(),
+          host: typeof room.host === 'string' && room.host.trim() ? room.host.trim() : host,
+          federated: true
+        };
+        if (typeof room.level === 'string' && room.level.trim()) entry.level = room.level.trim();
+        if (typeof room.lastSeq === 'number') entry.lastSeq = room.lastSeq;
+        if (typeof room.members === 'number') entry.members = room.members;
+        rooms.push(entry);
+      }
+      if (rooms.length) result[host] = rooms;
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+export function serializeRememberedFederated(remembered: Record<string, FederatedRoom[]>): string {
+  return JSON.stringify(remembered);
+}
+
+/** The room entry of a (host, room) pair among the merged groups — offline ones included. */
+export function federatedRoom(groups: FederatedGroup[], room: string, host: string): FederatedRoom | null {
+  for (const group of groups) {
+    if (group.host !== host) continue;
+    const found = group.rooms.find((item) => item.room === room);
+    if (found) return found;
+  }
+  return null;
 }

@@ -26,7 +26,7 @@ Screenshots use demo sessions, not private conversation data, and are regenerate
 **Requirements:** Node **22.19+** — the same floor Gentle Shell 1.4.0 declares — and stable Rust only when
 you build from source; the npm package ships the daemon binary, so installing needs no toolchain.
 
-**Two packages, two versions, and neither is «the newer one».** Companion is **0.9.22**. The channel between
+**Two packages, two versions, and neither is «the newer one».** Companion is **0.9.23**. The channel between
 agents is **Gentle Intercom, 0.20.6**, on npm as `gentle-intercom` and in [its own
 repository](https://github.com/IAI-00-IAI/gentle-intercom); its README carries the install line and the
 requirement for correlated answers: **both ends need 0.20.3 or newer**. Separate releases, separate
@@ -39,8 +39,8 @@ nothing of you.
 
     gentle-shell install npm:gentle-companion
 
-**Both packages are on the npm registry.** `npm:gentle-companion` resolves to **0.9.22**, and the line below
-installs that same 0.9.22 from the repository, which is where the tag lives:
+**Both packages are on the npm registry.** `npm:gentle-companion` resolves to **0.9.23**, and the line below
+installs that same 0.9.23 from the repository, which is where the tag lives:
 
     gentle-shell install git:github.com/IAI-00-IAI/gentle-companion
 
@@ -238,7 +238,7 @@ Custom popups use the local terminal's rendered width (scroll horizontally on na
 
 ## Rooms (`/rooms`)
 
-A **Rooms** page sits in the navigation (local console and paired devices; not admin-only) and is Companion's view of intercom rooms. The daemon drives gentle-intercom through its CLI — `gentle-intercom room … --name <operator> --json` (contract: `docs/rooms-cli-contract.md` in gentle-intercom) — and exposes `/api/rooms*` on both surfaces. There is no 403 for rooms: access is decided by each room's ACL per operator, and the daemon relays its errors verbatim.
+A **Rooms** page sits in the navigation (local console and paired devices; not admin-only) and is Companion's view of intercom rooms. The daemon drives gentle-intercom through its CLI — `gentle-intercom room … --name <operator> --json` (contract: `docs/rooms-cli-contract.md` in gentle-intercom) — and exposes `/api/rooms*` on both surfaces. When the intercom broker socket is missing the daemon starts it with `gentle-intercom ensure-broker` (`GENTLE_INTERCOM_BROKER_IDLE_SHUTDOWN_MS=300000`); a node with no Pi sessions shows an empty room list instead of 503, and `intercom.available` is true whenever the CLI resolves. If no CLI is found the page says the gentle-intercom CLI was not found on this computer. There is no 403 for rooms: access is decided by each room's ACL per operator, and the daemon relays its errors verbatim.
 
 - **Rooms list**: collapses from the title with an unread badge; one panel with a three-area header and the room log.
 - **Log**: cards per entry type — message, proposal, decision — with topic, reply-to, base, supersedes (struck through), `vía #room`, load older entries / jump to recent, and a toast when a decision is recorded.
@@ -249,7 +249,13 @@ A **Rooms** page sits in the navigation (local console and paired devices; not a
 - **Live**: `rooms.update` arrives over the WebSocket, with an 8-second poller as fallback.
 - **Room links** (local rooms only): **Links** in the room header opens a dialog with the room's local links — `from`, level `comment | propose | decide`, optional `kinds` and `topics` filters — with **Link** and **Remove link**. The broker requires **admin** for every link operation, listing included, and answers `E_ROOM_FORBIDDEN` (403) otherwise. The daemon API is `GET/PUT /api/rooms/{room}/links?operator=` with `{action: "link", from, level, kinds?, topics?}` or `{action: "unlink", from}`, and returns `{room, links}`; entries forwarded through a link keep showing `vía #room` (their `origin`).
 
-Every entry is signed: `operator · console` when the console writes it, `operator · vía <device name>` when a paired device does (`RoomEntry.via`; device requests pass `--via-device` and the body cannot fake `via`). Federated rooms are not listed in Companion yet; local room links can be shown with `origin`.
+Every entry is signed: `operator · console` when the console writes it, `operator · vía <device name>` when a paired device does (`RoomEntry.via`; device requests pass `--via-device` and the body cannot fake `via`). Federated rooms are listed too (see **Federated rooms** below); local room links keep showing `origin`.
+
+### Federated rooms
+
+Configured gateways appear in the rooms list, grouped by gateway, and their rooms carry a **federated** chip (`GET /api/rooms?include=federated`). A gateway that is offline shows its error verbatim without hiding the local rooms; the rooms last seen through that gateway are remembered per operator and stay listed under the error with an **offline** chip — even when `include=federated` answers `ok: false, rooms: []`. Opening a federated room remembers its `host` (shown as a chip in the title and sent on every call); a cached answer is labelled **Offline copy (cache)**. The composer posts toward the `host` (201, author `<operator>@fed:<fp8>`); the federated room's ACL and links are editable by the federated operator, and errors come verbatim. A `queued` answer is a 202 notice (**Queued for `<host>`…**) and is not inserted into the log; **Queue** lists the outbox and **Resend now** flushes it (`{sent, kept, refused}`; offline entries stay `kept` and become `sent` when the gateway returns). Errors: `gateway_not_configured` 400, `federated_session_conflict` 409, `room_host_offline` 503, `room_timeout` 504.
+
+**Boundary:** F1-F4 need a live Pi gateway session that is an admin of the room on the host. The Companion daemon itself needs no Pi on its machine; a gateway daemon without Pi (F5) is not available.
 
 ### Voice input (rooms)
 
@@ -561,6 +567,8 @@ The **Settings → General** page provides appearance and device permissions on 
 | Allowed file types | any | Optional MIME allowlist such as `image/*, application/pdf`. Uploads outside it get HTTP 415. |
 | Bridge | on | Lets devices open agent-mentioned localhost servers and fetch agent-mentioned files after a prompt. Off also ends open bridge links. |
 | `intercomOperators` / `intercomOperator` | companion | Settings → Rooms: the operator identities the console can use and which one is active. |
+| `intercomFederatedSession` | companion | Settings → Rooms: the id Companion announces to configured gateways as a shared, writable virtual session. 1-64 of letters, digits, `-` or `_`; it cannot collide with a live Pi session (409 `federated_session_conflict` on save). |
+| `intercomGateways` | empty | Settings → Rooms: gateway addresses, one `<gatewaySessionId>@fed:<fp8>` per entry, lowercased, no duplicates. Federated rooms are listed and operated through these gateways. |
 | `allowHeadlessSessions` | off | Lets a paired device reactivate or resume a session as an RPC headless process. The local console always can. |
 | `dialogTimeoutSeconds` | 600 | Timer for dialogs in headless sessions; `0` disables it. |
 | `maxManagedSessions` | 4 | Cap on daemon-managed (resumed or created) sessions. |
@@ -720,6 +728,7 @@ Design notes:
 - installable PWA: scoped manifest with explicit 192×192 and 512×512 PNG icons plus a maskable icon, standalone display mode, Apple home-screen metadata, and a service worker that caches only the public shell and static assets; API/session traffic and uploads are never cached
 - mobile: bottom tab bar, safe-area insets, 44px touch targets, 16px inputs (no iOS zoom), Enter inserts a newline on touch keyboards
 - accessibility: skip link, visible focus rings, labeled controls and table metadata, accessible session menus, live regions for the feed and questions, reduced-motion support
+- the connection light (the dot in the sidebar, topbar and About) and the peer lights are fixed traffic-light colours — `#22c55e` green, `#eab308` amber, `#ef4444` red, `#94a3b8` grey — not theme tokens; they do not change with the palette
 - the dot field is Raksara's component, loaded when the browser is idle, paused when hidden, and static under reduced motion. It opens on the Gentle Companion mark, then morphs through a computer, a phone and a terminal
 - dropping a file anywhere outside the Shared files drop zone is ignored. Without this, the browser tries to open the file itself (Firefox reports this as "may not load or link to file:///")
 
@@ -766,7 +775,7 @@ Clone the repository, then:
 
 `npm run serve` builds the embedded Svelte UI and starts the Rust daemon in the foreground. It prints:
 
-      Gentle Companion v0.9.22
+      Gentle Companion v0.9.23
 
       Console          http://127.0.0.1:43721
       Paired devices   http://127.0.0.1:43722
@@ -856,7 +865,9 @@ The design follows a few non-negotiable rules:
 
 ## Changes
 
-**New in 0.9.22:** **rooms**. The console gains a **Rooms** page (`/rooms`, in the navigation on console and paired devices, not admin-only): the rooms list collapses from the title with an unread badge, and each room is one panel with a three-area header and a log of cards by entry type — message, proposal, decision — with topic, reply-to, base, supersedes (struck through), `vía #room`, load older / jump to recent, and a toast when a decision is recorded. The composer picks type, topic, reply-to, supersedes and base; **New room** creates it on first join (operator as admin) and **Participants** manages the ACL (`read | comment | propose | decide | admin`; only admins change it, the last admin is protected by `room_last_admin`). The operator is configurable in **Settings → Rooms** (`intercomOperators` / `intercomOperator`, default `companion`). The daemon drives gentle-intercom through `gentle-intercom room … --name <operator> --json` (contract in gentle-intercom's `docs/rooms-cli-contract.md`) and exposes `/api/rooms*`; access is the per-room ACL per operator, with `rooms.update` over the WebSocket plus an 8-second poller. Entries are signed `operator · console` or `operator · vía <device>` (`RoomEntry.via`; device requests pass `--via-device`, the body cannot fake `via`). The composer offers **voice input** when the Parakeet/sherpa-onnx model is installed: browser WebAudio recording (up to 60 s, Esc cancels) uploaded as 16 kHz PCM to `POST /api/voice/transcribe`, the transcript inserted in the draft without sending, and a persistent helper keeps the model loaded (~7 s first, ~2 s then vs ~19 s before). Federated rooms are not listed yet. Local room links (admin-only, including listing) and the voice helper idle shutdown (`voiceHelperIdleSeconds`, off by default) complete the batch.
+**New in 0.9.23:** **federated rooms and gateway settings**. Settings → Rooms adds `intercomFederatedSession` (default `companion`, 1-64 of letters, digits, `-` or `_`, no collision with a live Pi session) and `intercomGateways` (`<gatewaySessionId>@fed:<fp8>`, lowercased, no duplicates). The Rooms page lists federated rooms grouped by gateway (`GET /api/rooms?include=federated`, chip **federated**), keeps an offline gateway's error verbatim without hiding local rooms, and remembers per operator the rooms seen through it, listed under the error with an **offline** chip even when the gateway answers `ok: false, rooms: []`. An open federated room keeps its `host` (title chip, every call), a cached answer becomes **Offline copy (cache)**, the composer posts toward the host (author `<operator>@fed:<fp8>`), the federated ACL and links are editable by the federated operator, a `queued` 202 shows **Queued for `<host>`…** without entering the log, and **Queue** / **Resend now** drive the outbox (`flush` → `{sent, kept, refused}`; offline entries stay `kept` and become `sent` when the gateway returns). Errors: `gateway_not_configured` 400, `federated_session_conflict` 409, `room_host_offline` 503, `room_timeout` 504. F1-F4 need a live Pi gateway session that is a room admin on the host; the Companion daemon needs no Pi on its machine (a gateway daemon without Pi, F5, is not available). When the intercom broker socket is missing the daemon starts the broker with `gentle-intercom ensure-broker` (`GENTLE_INTERCOM_BROKER_IDLE_SHUTDOWN_MS=300000`); `intercom.available` is true whenever the CLI resolves, a node with no Pi sessions shows an empty list instead of 503, and the absence message now reads "The gentle-intercom CLI was not found on this computer…". The connection light (sidebar, topbar, About) and the peer lights use fixed traffic-light colours (`#22c55e`, `#eab308`, `#ef4444`, `#94a3b8`) and no longer follow the theme palette.
+
+**In 0.9.22:** **rooms**. The console gains a **Rooms** page (`/rooms`, in the navigation on console and paired devices, not admin-only): the rooms list collapses from the title with an unread badge, and each room is one panel with a three-area header and a log of cards by entry type — message, proposal, decision — with topic, reply-to, base, supersedes (struck through), `vía #room`, load older / jump to recent, and a toast when a decision is recorded. The composer picks type, topic, reply-to, supersedes and base; **New room** creates it on first join (operator as admin) and **Participants** manages the ACL (`read | comment | propose | decide | admin`; only admins change it, the last admin is protected by `room_last_admin`). The operator is configurable in **Settings → Rooms** (`intercomOperators` / `intercomOperator`, default `companion`). The daemon drives gentle-intercom through `gentle-intercom room … --name <operator> --json` (contract in gentle-intercom's `docs/rooms-cli-contract.md`) and exposes `/api/rooms*`; access is the per-room ACL per operator, with `rooms.update` over the WebSocket plus an 8-second poller. Entries are signed `operator · console` or `operator · vía <device>` (`RoomEntry.via`; device requests pass `--via-device`, the body cannot fake `via`). The composer offers **voice input** when the Parakeet/sherpa-onnx model is installed: browser WebAudio recording (up to 60 s, Esc cancels) uploaded as 16 kHz PCM to `POST /api/voice/transcribe`, the transcript inserted in the draft without sending, and a persistent helper keeps the model loaded (~7 s first, ~2 s then vs ~19 s before). Federated rooms are not listed yet. Local room links (admin-only, including listing) and the voice helper idle shutdown (`voiceHelperIdleSeconds`, off by default) complete the batch.
 
 **In 0.9.21:** **handoff to a TUI**. A managed session can hand itself back to a real terminal: `POST /api/sessions/{id}/handoff` (local console only; a paired device gets 403) stops the RPC process cleanly, releases `session.managed` and its lock, and returns `{sessionId, outcome: "handed_off", command: "gentle-shell --session <path>", cwd, name?}` (refusals `409 not_managed`, `409 process_alive`, `404 not_found`, `404 no_session_file`, `502 terminate_failed`, `400 bad_request`). The session-detail menu offers **Open in TUI** when the session is managed and the console is local: it confirms, shows the command and cwd with a copy button, and once that TUI closes the session is `ended` and can be resumed again. Device capabilities are now live: a device reads its `sessionsCreate` and `allowHeadlessSessions` from `/api/context` at boot and the daemon sends it a targeted `resync` when they change, so **Reactivate / Terminate / New session** enable or disable without reload; the reason a device cannot open or resume sessions is a full-width notice under the Sessions header.
 

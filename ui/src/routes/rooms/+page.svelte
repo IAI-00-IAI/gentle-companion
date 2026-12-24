@@ -28,9 +28,7 @@
     pickOperator,
     roomEntriesFrom,
     roomEntriesPath,
-    roomListFrom,
     roomsErrorState,
-    roomsPath,
     roomTitle,
     roomUnread,
     seedCursors,
@@ -47,6 +45,22 @@
     roomLinkBody,
     roomLinksFrom,
     roomLinksPath,
+    roomsFederatedListPath,
+    roomsPageFrom,
+    roomPostOutcome,
+    roomOutboxPath,
+    roomFlushPath,
+    roomOutboxFrom,
+    roomFlushFrom,
+    gatewayLabel,
+    federatedKey,
+    federatedRoom,
+    mergeFederatedGroups,
+    parseRememberedFederated,
+    serializeRememberedFederated,
+    type FederatedGroup,
+    type FederatedRoom,
+    type RoomOutboxEntry,
     abbreviateParticipant,
     participantDisplay,
     participantOptions,
@@ -57,7 +71,6 @@
     roomJoinAnswer,
     roomJoinPath,
     roomLeavePath,
-    roomPostAnswer,
     validRoomName,
     ROOM_LEVELS,
     isRoomLevel,
@@ -86,11 +99,21 @@
   const activeOperator = $derived(pickOperator(operatorChoice, context));
 
   let rooms = $state<RoomInfo[]>([]);
+  /** The federated room groups per configured gateway (`rooms.federated`). */
+  let federatedGroups = $state<FederatedGroup[]>([]);
+  /** The federated rooms this console has seen per gateway; kept while the gateway is offline. */
+  let rememberedFederated = $state<Record<string, FederatedRoom[]>>({});
+  /** Which operator the remembered map belongs to (plain bookkeeping, not a render input). */
+  let rememberedFor = '';
+  const visibleRoomCount = $derived(rooms.length + federatedGroups.reduce((total, group) => total + group.rooms.length, 0));
   let roomsLoading = $state(false);
   let roomsError = $state<RoomsErrorState | null>(null);
   let roomsLoaded = $state(false);
 
   let selected = $state('');
+  /** The gateway host when the open room is federated ('' for a local room). */
+  let selectedHost = $state('');
+  let entriesCached = $state(false);
   let entries = $state<RoomEntry[]>([]);
   let entriesLoading = $state(false);
   let entriesError = $state<RoomsErrorState | null>(null);
@@ -121,6 +144,8 @@
   let draft = $state<RoomDraft>(emptyDraft());
   let draftErrors = $state<string[]>([]);
   let postError = $state<RoomsErrorState | null>(null);
+  /** A federated write that waited for an offline gateway (202 queued). */
+  let postQueued = $state<{ room: string; host: string; requestId: string; message: string } | null>(null);
   let posting = $state(false);
   let composerText = $state<HTMLTextAreaElement | null>(null);
 
@@ -149,7 +174,11 @@
   /** The non-blocking sentence a grant returns for a participant that matches nothing. */
   let aclWarning = $state('');
   const aclLevelOfOperator = $derived(operatorLevel(aclEntries, activeOperator));
-  const aclEditable = $derived(canAdministerAcl(aclLevelOfOperator));
+  // A federated room lists the operator as `<operator>@fed:<this daemon's fingerprint>`, which
+  // the console cannot compute to compare (and another machine's same-named operator must not
+  // count); the form is offered and the broker's 403 is drawn verbatim. Local rooms keep the
+  // exact-name gate.
+  const aclEditable = $derived(selectedHost ? true : canAdministerAcl(aclLevelOfOperator));
   /** The participant universe the picker offers: configured operators and known sessions. */
   const participantContext = $derived<ParticipantContext>({
     operators: context.operators,
@@ -176,7 +205,57 @@
   let linksFormErrors = $state<string[]>([]);
   const linkSourceRooms = $derived(rooms.filter((item) => item.room !== selected));
 
-  const selectedInfo = $derived(rooms.find((item) => item.room === selected) ?? null);
+  const selectedInfo = $derived(selectedHost ? null : (rooms.find((item) => item.room === selected) ?? null));
+
+  // Federated outbox: writes queued for an offline gateway.
+  let outboxDialog = $state<HTMLDialogElement | null>(null);
+  let outboxLoading = $state(false);
+  let outboxLoaded = $state(false);
+  let outboxItems = $state<RoomOutboxEntry[]>([]);
+  let outboxError = $state<RoomsErrorState | null>(null);
+  let outboxFlushing = $state(false);
+  let outboxResult = $state<{ sent: number; kept: number; refused: number } | null>(null);
+
+  function selectionExists(list: RoomInfo[], groups: FederatedGroup[], room: string, host: string): boolean {
+    if (!host) return list.some((item) => item.room === room);
+    // Offline groups keep their remembered rooms: the open federated room must survive its
+    // gateway going down so the cached copy can still be read.
+    return groups.some((group) => group.host === host && group.rooms.some((item) => item.room === room));
+  }
+
+  function firstSelection(list: RoomInfo[], groups: FederatedGroup[]): { room: string; host: string } {
+    if (list.length) return { room: list[0].room, host: '' };
+    for (const group of groups) {
+      const online = group.ok;
+      if (group.rooms.length && online) return { room: group.rooms[0].room, host: group.rooms[0].host };
+    }
+    for (const group of groups) {
+      if (group.rooms.length) return { room: group.rooms[0].room, host: group.rooms[0].host };
+    }
+    return { room: '', host: '' };
+  }
+
+  function loadRememberedFederated(operator: string): Record<string, FederatedRoom[]> {
+    try {
+      return parseRememberedFederated(localStorage.getItem(federatedKey(operator)));
+    } catch {
+      return {};
+    }
+  }
+
+  function saveRememberedFederated(operator: string, remembered: Record<string, FederatedRoom[]>): void {
+    try {
+      localStorage.setItem(federatedKey(operator), serializeRememberedFederated(remembered));
+    } catch { /* preference only */ }
+  }
+
+  /** Merge a list answer with the remembered rooms and persist what the next offline read needs. */
+  function applyFederatedGroups(groups: FederatedGroup[], operator: string): FederatedGroup[] {
+    const merged = mergeFederatedGroups(groups, rememberedFederated);
+    rememberedFederated = merged.remembered;
+    saveRememberedFederated(operator, merged.remembered);
+    return merged.groups;
+  }
   const seqById = $derived(new Map(entries.map((entry) => [entry.id, entry.seq])));
   const superseded = $derived(supersededIds(entries));
 
@@ -209,6 +288,8 @@
     entriesLoaded = false;
     entriesError = null;
     hasOlder = false;
+    entriesCached = false;
+    postQueued = null;
     knownIds.clear();
     // A reply, basis or supersession naming an entry of the previous room is not a draft here.
     draft = emptyDraft(draft.kind);
@@ -218,23 +299,27 @@
     leaveError = null;
   }
 
-  async function loadTail(room: string, operator: string) {
+  async function loadTail(room: string, operator: string, host = '') {
     entriesLoading = true;
     entriesError = null;
     try {
-      const info = rooms.find((item) => item.room === room);
-      const window = tailWindow(info?.lastSeq ?? 0, ROOMS_PAGE_SIZE);
-      const answer = await companion.request<unknown>(roomEntriesPath(room, { ...window, operator }));
-      if (room !== selected || operator !== activeOperator) return;
+      // A federated room carries no local lastSeq unless the gateway listed one: start from 0.
+      const lastSeq = host
+        ? (federatedRoom(federatedGroups, room, host)?.lastSeq ?? 0)
+        : (rooms.find((item) => item.room === room)?.lastSeq ?? 0);
+      const window = tailWindow(lastSeq, ROOMS_PAGE_SIZE);
+      const answer = await companion.request<unknown>(roomEntriesPath(room, { ...window, operator, host }));
+      if (room !== selected || host !== selectedHost || operator !== activeOperator) return;
       const page = roomEntriesFrom(answer);
       entries = page.entries;
+      entriesCached = page.cached;
       hasOlder = hasOlderEntries(entries);
       entriesLoaded = true;
       knownIds.clear();
       for (const entry of entries) knownIds.add(entry.id);
-      markRead(room, Math.max(page.nextSeq, entries.at(-1)?.seq ?? 0));
+      if (!host) markRead(room, Math.max(page.nextSeq, entries.at(-1)?.seq ?? 0));
     } catch (error) {
-      if (room !== selected || operator !== activeOperator) return;
+      if (room !== selected || host !== selectedHost || operator !== activeOperator) return;
       entriesError = roomsErrorState(error);
       entriesLoaded = true;
     } finally {
@@ -244,21 +329,22 @@
 
   async function loadOlder() {
     const room = selected;
+    const host = selectedHost;
     const operator = activeOperator;
     if (!room || !operator || !entries.length) return;
     entriesLoading = true;
     entriesError = null;
     try {
       const window = olderWindow(entries[0].seq, ROOMS_PAGE_SIZE);
-      const answer = await companion.request<unknown>(roomEntriesPath(room, { ...window, operator }));
-      if (room !== selected || operator !== activeOperator) return;
+      const answer = await companion.request<unknown>(roomEntriesPath(room, { ...window, operator, host }));
+      if (room !== selected || host !== selectedHost || operator !== activeOperator) return;
       const page = roomEntriesFrom(answer);
       const before = entries[0].seq;
       entries = mergeEntries(page.entries, entries);
       hasOlder = hasOlderEntries(entries) && entries[0].seq < before;
       for (const entry of page.entries) knownIds.add(entry.id);
     } catch (error) {
-      if (room !== selected || operator !== activeOperator) return;
+      if (room !== selected || host !== selectedHost || operator !== activeOperator) return;
       entriesError = roomsErrorState(error);
     } finally {
       entriesLoading = false;
@@ -270,21 +356,30 @@
     roomsLoading = true;
     roomsError = null;
     try {
-      const answer = await companion.request<unknown>(roomsPath(operator));
+      const answer = await companion.request<unknown>(roomsFederatedListPath(operator));
       if (operator !== activeOperator) return;
-      rooms = roomListFrom(answer);
+      const page = roomsPageFrom(answer);
+      rooms = page.rooms;
+      if (rememberedFor !== operator) {
+        rememberedFor = operator;
+        rememberedFederated = loadRememberedFederated(operator);
+      }
+      federatedGroups = applyFederatedGroups(page.federated, operator);
       roomsLoaded = true;
       const loaded = loadCursors(operator);
       const seeded = seedCursors(loaded, rooms);
       if (JSON.stringify(seeded) !== JSON.stringify(loaded)) saveCursors(seeded);
-      if (!rooms.some((item) => item.room === selected)) {
-        selected = rooms[0]?.room ?? '';
+      if (!selectionExists(rooms, federatedGroups, selected, selectedHost)) {
+        const pick = firstSelection(rooms, federatedGroups);
+        selected = pick.room;
+        selectedHost = pick.host;
         clearRoom();
-        if (selected) void loadTail(selected, operator);
+        if (selected) void loadTail(selected, operator, selectedHost);
       }
     } catch (error) {
       if (operator !== activeOperator) return;
       rooms = [];
+      federatedGroups = [];
       roomsError = roomsErrorState(error);
       roomsLoaded = true;
     } finally {
@@ -292,55 +387,68 @@
     }
   }
 
-  function selectRoom(room: string) {
-    if (room === selected && entriesLoaded) return;
+  function selectRoom(room: string, host = '') {
+    if (room === selected && host === selectedHost && entriesLoaded) return;
     selected = room;
+    selectedHost = host;
     clearRoom();
-    void loadTail(room, activeOperator);
+    void loadTail(room, activeOperator, host);
   }
 
   function changeOperator(name: string) {
     operatorChoice = name;
     storeOperator(name);
     selected = '';
+    selectedHost = '';
     rooms = [];
+    federatedGroups = [];
+    rememberedFederated = {};
+    rememberedFor = '';
     roomsLoaded = false;
     clearRoom();
   }
 
   /**
    * `rooms.update` is a signal with no content: the daemon never broadcasts entries (that would
-   * cross ACLs), so the page re-reads the list and appends what is new in the open room.
+   * cross ACLs), so the page re-reads the list and appends what is new in the open room. A
+   * federated room has no local lastSeq to compare, so its tail is re-read on every signal.
    */
   async function onRoomsSignal() {
     const operator = activeOperator;
     if (!operator || !companion.intercomAvailable) return;
-    let next: RoomInfo[];
+    let page: { rooms: RoomInfo[]; federated: FederatedGroup[] };
     try {
-      next = roomListFrom(await companion.request<unknown>(roomsPath(operator)));
+      page = roomsPageFrom(await companion.request<unknown>(roomsFederatedListPath(operator)));
     } catch {
       return;
     }
     if (operator !== activeOperator) return;
-    rooms = next;
-    if (!next.some((item) => item.room === selected)) {
-      selected = next[0]?.room ?? '';
+    rooms = page.rooms;
+    federatedGroups = applyFederatedGroups(page.federated, operator);
+    if (!selectionExists(rooms, federatedGroups, selected, selectedHost)) {
+      const pick = firstSelection(rooms, federatedGroups);
+      selected = pick.room;
+      selectedHost = pick.host;
       clearRoom();
-      if (selected) void loadTail(selected, operator);
+      if (selected) void loadTail(selected, operator, selectedHost);
       return;
     }
+    const room = selected;
+    const host = selectedHost;
     const since = entries.at(-1)?.seq ?? 0;
-    const info = next.find((item) => item.room === selected);
-    if (!info || info.lastSeq <= since) return;
+    if (!host) {
+      const info = rooms.find((item) => item.room === room);
+      if (!info || info.lastSeq <= since) return;
+    }
     try {
-      const answer = await companion.request<unknown>(roomEntriesPath(selected, { since, limit: 200, operator }));
-      if (operator !== activeOperator) return;
-      const page = roomEntriesFrom(answer);
-      const fresh = newDecisions(knownIds, page.entries);
-      entries = mergeEntries(entries, page.entries);
-      for (const entry of page.entries) knownIds.add(entry.id);
-      markRead(selected, Math.max(page.nextSeq, entries.at(-1)?.seq ?? 0));
-      for (const decision of fresh) toastDecision(selected, decision);
+      const answer = await companion.request<unknown>(roomEntriesPath(room, { since, limit: 200, operator, host }));
+      if (operator !== activeOperator || room !== selected || host !== selectedHost) return;
+      const entriesPage = roomEntriesFrom(answer);
+      const fresh = newDecisions(knownIds, entriesPage.entries);
+      entries = mergeEntries(entries, entriesPage.entries);
+      for (const entry of entriesPage.entries) knownIds.add(entry.id);
+      if (!host) markRead(room, Math.max(entriesPage.nextSeq, entries.at(-1)?.seq ?? 0));
+      for (const decision of fresh) toastDecision(room, decision);
     } catch {
       /* the signal is best effort; the next one or a manual refresh retries */
     }
@@ -389,30 +497,42 @@
     }
     draftErrors = [];
     postError = null;
+    postQueued = null;
     posting = true;
     const room = selected;
+    const host = selectedHost;
     const operator = activeOperator;
     try {
-      const answer = roomPostAnswer(await companion.request<unknown>(roomEntryPostPath(room, operator), {
+      const answer = await companion.request<unknown>(roomEntryPostPath(room, operator, host), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(result.body)
-      }));
-      if (room !== selected || operator !== activeOperator) return;
-      const entry = answer.entry;
+      });
+      if (room !== selected || host !== selectedHost || operator !== activeOperator) return;
+      const outcome = roomPostOutcome(answer);
+      if (outcome.kind === 'queued') {
+        // 202: the gateway is offline and the write waits in the local outbox; it is not in the
+        // room yet, so it is not inserted in the log.
+        postQueued = { room: outcome.room || room, host: outcome.host || host, requestId: outcome.requestId, message: outcome.message };
+        draft = emptyDraft(result.body.kind);
+        return;
+      }
+      const entry = outcome.entry;
       if (entry) {
         entries = mergeEntries(entries, [entry]);
         knownIds.add(entry.id);
-        markRead(room, Math.max(answer.seq, entries.at(-1)?.seq ?? 0));
-        rooms = rooms.map((item) => (item.room === room ? { ...item, lastSeq: Math.max(item.lastSeq, answer.seq, entry.seq) } : item));
+        if (!host) {
+          markRead(room, Math.max(outcome.seq, entries.at(-1)?.seq ?? 0));
+          rooms = rooms.map((item) => (item.room === room ? { ...item, lastSeq: Math.max(item.lastSeq, outcome.seq, entry.seq) } : item));
+        }
         if (entry.kind === 'decision') toasts.show(t('rooms.composer.success.decision', { room: roomTitle(room) }), 'success');
       } else {
-        void loadTail(room, operator);
+        void loadTail(room, operator, host);
       }
       draft = emptyDraft(result.body.kind);
       jumpToLatest();
     } catch (error) {
-      if (room !== selected || operator !== activeOperator) return;
+      if (room !== selected || host !== selectedHost || operator !== activeOperator) return;
       postError = roomsErrorState(error);
     } finally {
       posting = false;
@@ -449,10 +569,12 @@
       newRoomDialog?.close();
       const joined = answer.room || name;
       selected = joined;
+      selectedHost = '';
       clearRoom();
       await loadRooms(operator);
       if (selected !== joined) {
         selected = joined;
+        selectedHost = '';
         clearRoom();
       }
       void loadTail(joined, operator);
@@ -469,18 +591,19 @@
     leaving = true;
     leaveError = null;
     const room = selected;
+    const host = selectedHost;
     const operator = activeOperator;
     try {
-      await companion.request(roomLeavePath(room, operator), {
+      await companion.request(roomLeavePath(room, operator, host), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({})
       });
-      if (room !== selected || operator !== activeOperator) return;
+      if (room !== selected || host !== selectedHost || operator !== activeOperator) return;
       leaveConfirm = false;
       await loadRooms(operator);
     } catch (error) {
-      if (room !== selected || operator !== activeOperator) return;
+      if (room !== selected || host !== selectedHost || operator !== activeOperator) return;
       leaveConfirm = false;
       leaveError = roomsErrorState(error);
     } finally {
@@ -491,18 +614,19 @@
   async function loadAcl() {
     if (!selected || !activeOperator) return;
     const room = selected;
+    const host = selectedHost;
     const operator = activeOperator;
     aclLoading = true;
     aclError = null;
     aclActionError = null;
     aclWarning = '';
     try {
-      const answer = roomAclFrom(await companion.request<unknown>(roomAclPath(room, operator)));
-      if (room !== selected || operator !== activeOperator) return;
+      const answer = roomAclFrom(await companion.request<unknown>(roomAclPath(room, operator, host)));
+      if (room !== selected || host !== selectedHost || operator !== activeOperator) return;
       aclEntries = answer.acl;
       aclLoaded = true;
     } catch (error) {
-      if (room !== selected || operator !== activeOperator) return;
+      if (room !== selected || host !== selectedHost || operator !== activeOperator) return;
       aclError = roomsErrorState(error);
       aclEntries = [];
     } finally {
@@ -538,14 +662,15 @@
     aclWarning = '';
     aclSaving = true;
     const room = selected;
+    const host = selectedHost;
     const operator = activeOperator;
     try {
-      const answer = roomAclFrom(await companion.request<unknown>(roomAclPath(room, operator), {
+      const answer = roomAclFrom(await companion.request<unknown>(roomAclPath(room, operator, host), {
         method: 'PUT',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(built.body)
       }));
-      if (room !== selected || operator !== activeOperator) return;
+      if (room !== selected || host !== selectedHost || operator !== activeOperator) return;
       aclEntries = answer.acl;
       aclLoaded = true;
       // The daemon's non-blocking sentence for a grant that matches nothing: kept beside the
@@ -554,7 +679,7 @@
       if (action === 'grant' && built.body.participant === aclParticipant.trim()) aclParticipant = '';
       toasts.show(t('rooms.acl.saved'), 'success');
     } catch (error) {
-      if (room !== selected || operator !== activeOperator) return;
+      if (room !== selected || host !== selectedHost || operator !== activeOperator) return;
       aclActionError = roomsErrorState(error);
     } finally {
       aclSaving = false;
@@ -590,17 +715,18 @@
   async function loadLinks() {
     if (!selected || !activeOperator) return;
     const room = selected;
+    const host = selectedHost;
     const operator = activeOperator;
     linksLoading = true;
     linksError = null;
     linksActionError = null;
     try {
-      const answer = roomLinksFrom(await companion.request<unknown>(roomLinksPath(room, operator)));
-      if (room !== selected || operator !== activeOperator) return;
+      const answer = roomLinksFrom(await companion.request<unknown>(roomLinksPath(room, operator, host)));
+      if (room !== selected || host !== selectedHost || operator !== activeOperator) return;
       linksEntries = answer.links;
       linksLoaded = true;
     } catch (error) {
-      if (room !== selected || operator !== activeOperator) return;
+      if (room !== selected || host !== selectedHost || operator !== activeOperator) return;
       linksError = roomsErrorState(error);
       linksEntries = [];
     } finally {
@@ -637,14 +763,15 @@
     linksActionError = null;
     linksSaving = true;
     const room = selected;
+    const host = selectedHost;
     const operator = activeOperator;
     try {
-      const answer = roomLinksFrom(await companion.request<unknown>(roomLinksPath(room, operator), {
+      const answer = roomLinksFrom(await companion.request<unknown>(roomLinksPath(room, operator, host), {
         method: 'PUT',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(built.body)
       }));
-      if (room !== selected || operator !== activeOperator) return;
+      if (room !== selected || host !== selectedHost || operator !== activeOperator) return;
       linksEntries = answer.links;
       linksLoaded = true;
       if (action === 'link') {
@@ -654,7 +781,7 @@
       }
       toasts.show(t('rooms.links.saved'), 'success');
     } catch (error) {
-      if (room !== selected || operator !== activeOperator) return;
+      if (room !== selected || host !== selectedHost || operator !== activeOperator) return;
       linksActionError = roomsErrorState(error);
     } finally {
       linksSaving = false;
@@ -671,6 +798,49 @@
 
   function toggleLinkKind(kind: RoomEntryKind, checked: boolean) {
     linkKinds = checked ? [...new Set([...linkKinds, kind])] : linkKinds.filter((item) => item !== kind);
+  }
+
+  async function loadOutbox() {
+    if (!activeOperator) return;
+    outboxLoading = true;
+    outboxError = null;
+    try {
+      outboxItems = roomOutboxFrom(await companion.request<unknown>(roomOutboxPath(activeOperator)));
+      outboxLoaded = true;
+    } catch (error) {
+      outboxError = roomsErrorState(error);
+      outboxItems = [];
+      outboxLoaded = true;
+    } finally {
+      outboxLoading = false;
+    }
+  }
+
+  function openOutbox() {
+    outboxItems = [];
+    outboxLoaded = false;
+    outboxError = null;
+    outboxResult = null;
+    outboxDialog?.showModal();
+    void loadOutbox();
+  }
+
+  async function flushOutbox() {
+    if (outboxFlushing || !activeOperator) return;
+    outboxFlushing = true;
+    outboxError = null;
+    try {
+      outboxResult = roomFlushFrom(await companion.request<unknown>(roomFlushPath(activeOperator), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({})
+      }));
+      await loadOutbox();
+    } catch (error) {
+      outboxError = roomsErrorState(error);
+    } finally {
+      outboxFlushing = false;
+    }
   }
 
   onMount(() => {
@@ -750,19 +920,26 @@
             onclick={togglePanel}>
             <Icon name="chevron" size={14} class="panel-caret" />
             <span>{t('rooms.list.label')}</span>
-            <span class="badge count quiet" aria-label={t('rooms.list.count.aria', { count: rooms.length })}>{rooms.length}</span>
+            <span class="badge count quiet" aria-label={t('rooms.list.count.aria', { count: visibleRoomCount })}>{visibleRoomCount}</span>
           </button>
         </div>
         <div class="head-center">
           {#if selected}
             <h2>{roomTitle(selected)}</h2>
-            {#if selectedInfo}<span class="subtle">{t('rooms.list.members', { count: selectedInfo.members })}</span>{/if}
+            {#if selectedHost}
+              <span class="chip host-chip" title={selectedHost}>{gatewayLabel(selectedHost)}</span>
+            {:else if selectedInfo}
+              <span class="subtle">{t('rooms.list.members', { count: selectedInfo.members })}</span>
+            {/if}
           {:else}
             <h2>{t('rooms.title')}</h2>
           {/if}
         </div>
         <div class="head-right">
           {#if selected}
+            <button type="button" class="btn btn-ghost btn-sm" onclick={openOutbox} aria-haspopup="dialog">
+              <Icon name="archive" size={14} />{t('rooms.outbox.action')}
+            </button>
             <button type="button" class="btn btn-ghost btn-sm" onclick={openLinks} aria-haspopup="dialog">
               <Icon name="link" size={14} />{t('rooms.links.action')}
             </button>
@@ -796,29 +973,69 @@
           </p>
         {:else if roomsLoading && !roomsLoaded}
           <p class="rooms-note" role="status">{t('rooms.loading')}</p>
-        {:else if !rooms.length}
+        {:else if !rooms.length && !federatedGroups.length}
           <p class="rooms-note">{t('rooms.list.empty')}</p>
         {:else}
-          <ul class="room-items">
-            {#each rooms as info (info.room)}
-              <li>
-                <button
-                  type="button"
-                  class="room-item"
-                  class:picked={info.room === selected}
-                  aria-current={info.room === selected ? 'true' : undefined}
-                  onclick={() => selectRoom(info.room)}>
-                  <span class="room-name">{roomTitle(info.room)}</span>
-                  <span class="room-meta">
-                    <span>{t('rooms.list.members', { count: info.members })}</span>
-                    {#if roomUnread(info, cursors[info.room]) > 0}
-                      <span class="badge count" aria-label={t('rooms.list.unread.aria', { count: roomUnread(info, cursors[info.room]) })}>{roomUnread(info, cursors[info.room])}</span>
-                    {/if}
-                  </span>
-                </button>
-              </li>
+          {#if rooms.length}
+            <ul class="room-items">
+              {#each rooms as info (info.room)}
+                <li>
+                  <button
+                    type="button"
+                    class="room-item"
+                    class:picked={info.room === selected && selectedHost === ''}
+                    aria-current={info.room === selected && selectedHost === '' ? 'true' : undefined}
+                    onclick={() => selectRoom(info.room)}>
+                    <span class="room-name">{roomTitle(info.room)}</span>
+                    <span class="room-meta">
+                      <span>{t('rooms.list.members', { count: info.members })}</span>
+                      {#if roomUnread(info, cursors[info.room]) > 0}
+                        <span class="badge count" aria-label={t('rooms.list.unread.aria', { count: roomUnread(info, cursors[info.room]) })}>{roomUnread(info, cursors[info.room])}</span>
+                      {/if}
+                    </span>
+                  </button>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+          {#if federatedGroups.length}
+            <p class="rooms-subgroup">{t('rooms.list.federated')}</p>
+            {#each federatedGroups as group (group.host)}
+              <div class="federated-group">
+                <span class="federated-host" title={group.host}>{gatewayLabel(group.host)}</span>
+                {#if !group.ok}
+                  <p class="rooms-note federated-offline" role="status">{t('rooms.list.federated.offline', { error: group.error || group.code })}</p>
+                {/if}
+                {#if group.rooms.length}
+                  <ul class="room-items">
+                    {#each group.rooms as info (info.host + '/' + info.room)}
+                      <li>
+                        <button
+                          type="button"
+                          class="room-item"
+                          class:picked={info.room === selected && info.host === selectedHost}
+                          aria-current={info.room === selected && info.host === selectedHost ? 'true' : undefined}
+                          onclick={() => selectRoom(info.room, info.host)}>
+                          <span class="room-name">
+                            {roomTitle(info.room)} <span class="chip federated-chip">{t('rooms.list.federated.chip')}</span>
+                            {#if !group.ok}<span class="chip offline-chip">{t('rooms.list.federated.offline_chip')}</span>{/if}
+                          </span>
+                          {#if typeof info.lastSeq === 'number' || typeof info.members === 'number'}
+                            <span class="room-meta">
+                              {#if typeof info.members === 'number'}<span>{t('rooms.list.members', { count: info.members })}</span>{/if}
+                              {#if typeof info.lastSeq === 'number'}<span>#{info.lastSeq}</span>{/if}
+                            </span>
+                          {/if}
+                        </button>
+                      </li>
+                    {/each}
+                  </ul>
+                {:else if group.ok}
+                  <p class="rooms-note">{t('rooms.list.federated.empty')}</p>
+                {/if}
+              </div>
             {/each}
-          </ul>
+          {/if}
         {/if}
           </aside>
         {/if}
@@ -827,6 +1044,9 @@
           {#if !selected}
             <p class="rooms-note">{t('rooms.list.pick')}</p>
           {:else}
+            {#if entriesCached}
+              <p class="rooms-note cached-note" role="status">{t('rooms.entries.cached')}</p>
+            {/if}
           {#if leaveError}
             <p class="rooms-message error" role="alert">
               <span>{t(leaveError.messageKey)}</span>
@@ -978,6 +1198,13 @@
               <p class="rooms-message error" role="alert">
                 <span>{t(postError.messageKey)}</span>
                 {#if postError.detail}<span class="detail">{postError.detail}</span>{/if}
+              </p>
+            {/if}
+            {#if postQueued}
+              <!-- 202: the gateway is offline and the write waits in the local outbox. -->
+              <p class="rooms-message acl-warning" role="status">
+                <span><strong>{t('rooms.composer.queued.title', { host: postQueued.host || selectedHost })}</strong> — {t('rooms.composer.queued.body')}</span>
+                {#if postQueued.message}<span class="detail">{postQueued.message}</span>{/if}
               </p>
             {/if}
             <div class="composer-actions">
@@ -1286,6 +1513,52 @@
         {/if}
       </div>
     </dialog>
+
+    <dialog class="dialog room-outbox" bind:this={outboxDialog} aria-labelledby="outbox-title">
+      <div class="acl-panel">
+        <header class="acl-head">
+          <div>
+            <h2 id="outbox-title">{t('rooms.outbox.title')}</h2>
+            <p class="subtle">{t('rooms.outbox.subtitle')}</p>
+          </div>
+          <button type="button" class="btn btn-ghost btn-icon" aria-label={t('rooms.outbox.close')} onclick={() => outboxDialog?.close()}>
+            <Icon name="close" />
+          </button>
+        </header>
+        {#if outboxLoading && !outboxLoaded}
+          <p class="rooms-note" role="status">{t('rooms.outbox.loading')}</p>
+        {:else if outboxError}
+          <p class="rooms-message error" role="alert">
+            <span>{t(outboxError.messageKey)}</span>
+            {#if outboxError.detail}<span class="detail">{outboxError.detail}</span>{/if}
+          </p>
+          <button type="button" class="btn" onclick={() => void loadOutbox()}>{t('rooms.outbox.retry')}</button>
+        {:else}
+          {#if outboxResult}
+            <p class="rooms-message" role="status">{t('rooms.outbox.result', outboxResult)}</p>
+          {/if}
+          {#if !outboxItems.length}
+            <p class="rooms-note">{t('rooms.outbox.empty')}</p>
+          {:else}
+            <ul class="acl-list">
+              {#each outboxItems as item, index (item.room + '|' + item.host + '|' + index)}
+                <li class="acl-row">
+                  <span class="link-main">
+                    <strong>{roomTitle(item.room)}</strong>
+                    {#if item.host}<span class="chip host-chip" title={item.host}>{gatewayLabel(item.host)}</span>{/if}
+                  </span>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+          <div class="composer-actions">
+            <button type="button" class="btn btn-primary" disabled={outboxFlushing || !outboxItems.length} onclick={() => void flushOutbox()}>
+              {outboxFlushing ? t('rooms.outbox.flushing') : t('rooms.outbox.flush')}
+            </button>
+          </div>
+        {/if}
+      </div>
+    </dialog>
   {/if}
 </div>
 
@@ -1361,8 +1634,16 @@
   .basis-chip.picked { color: var(--text); border-color: var(--accent); background: var(--accent-soft, var(--surface-3)); }
   .composer-actions { display: flex; gap: calc(8px * var(--dens)); justify-content: flex-end; flex-wrap: wrap; }
   .reply-action { margin-left: auto; }
-  .dialog.room-acl, .dialog.room-links { width: min(520px, calc(100vw - 24px)); max-height: calc(100dvh - 48px); overflow: auto; padding: calc(20px * var(--dens)); border: 1px solid var(--border-strong); border-radius: var(--radius-lg); background: var(--surface); color: var(--text); box-shadow: var(--shadow); }
-  .dialog.room-acl::backdrop, .dialog.room-links::backdrop { background: var(--overlay); }
+  .dialog.room-acl, .dialog.room-links, .dialog.room-outbox { width: min(520px, calc(100vw - 24px)); max-height: calc(100dvh - 48px); overflow: auto; padding: calc(20px * var(--dens)); border: 1px solid var(--border-strong); border-radius: var(--radius-lg); background: var(--surface); color: var(--text); box-shadow: var(--shadow); }
+  .dialog.room-acl::backdrop, .dialog.room-links::backdrop, .dialog.room-outbox::backdrop { background: var(--overlay); }
+  .host-chip { font-size: 0.68rem; font-family: var(--mono); }
+  .federated-chip { font-size: 0.64rem; padding: 0 calc(6px * var(--dens)); min-height: 18px; }
+  .rooms-subgroup { margin: calc(8px * var(--dens)) 0 calc(2px * var(--dens)); padding: 0 calc(6px * var(--dens)); color: var(--text-3); font-size: 0.68rem; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; }
+  .federated-group { display: grid; gap: calc(2px * var(--dens)); min-width: 0; }
+  .federated-host { display: block; padding: calc(2px * var(--dens)) calc(6px * var(--dens)); color: var(--text-2); font-family: var(--mono); font-size: 0.68rem; overflow-wrap: anywhere; }
+  .federated-offline { color: var(--warning); }
+  .offline-chip { font-size: 0.64rem; padding: 0 calc(6px * var(--dens)); min-height: 18px; color: var(--warning); border-color: color-mix(in srgb, var(--warning) 40%, transparent); }
+  .cached-note { border-bottom: 1px solid var(--border); }
   .link-row { align-items: flex-start; }
   .link-main { display: flex; align-items: center; gap: calc(6px * var(--dens)); flex-wrap: wrap; flex: 1 1 200px; min-width: 0; }
   .link-filter { display: inline-flex; align-items: center; gap: calc(4px * var(--dens)); flex-wrap: wrap; }
