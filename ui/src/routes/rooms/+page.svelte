@@ -1,0 +1,1407 @@
+<script lang="ts">
+  import { onMount, onDestroy } from 'svelte';
+  import PageHero from '#lib/PageHero.svelte';
+  import Icon from '#lib/Icon.svelte';
+  import clayIcon from '../../assets/clay/chat-bubble.webp';
+  import { companion } from '#lib/companion.svelte.ts';
+  import { relativeTime } from '#lib/format.ts';
+  import { toasts } from '#lib/toast.svelte.ts';
+  import { t, langStore } from '#lib/i18n.svelte.ts';
+  import {
+    ROOMS_OPERATOR_KEY,
+    ROOMS_PAGE_SIZE,
+    ROOMS_PANEL_KEY,
+    parsePanelOpen,
+    cursorsKey,
+    entryAuthor,
+    entryKindKey,
+    entryReferenceLabel,
+    entrySummary,
+    entryVia,
+    hasOlderEntries,
+    intercomContext,
+    mergeEntries,
+    moveCursor,
+    newDecisions,
+    olderWindow,
+    parseCursors,
+    pickOperator,
+    roomEntriesFrom,
+    roomEntriesPath,
+    roomListFrom,
+    roomsErrorState,
+    roomsPath,
+    roomTitle,
+    roomUnread,
+    seedCursors,
+    supersededIds,
+    tailWindow,
+    emptyDraft,
+    loadedDecisions,
+    roomDraftBody,
+    roomAclBody,
+    roomAclFrom,
+    roomAclPath,
+    ROOM_LINK_LEVELS,
+    parseLinkTopics,
+    roomLinkBody,
+    roomLinksFrom,
+    roomLinksPath,
+    abbreviateParticipant,
+    participantDisplay,
+    participantOptions,
+    participantSource,
+    aclResolvedDisplay,
+    type ParticipantContext,
+    roomEntryPostPath,
+    roomJoinAnswer,
+    roomJoinPath,
+    roomLeavePath,
+    roomPostAnswer,
+    validRoomName,
+    ROOM_LEVELS,
+    isRoomLevel,
+    levelLabelKey,
+    operatorLevel,
+    canAdministerAcl,
+    type RoomAclEntry,
+    type RoomDraft,
+    type RoomEntryKind,
+    type RoomLevel,
+    type RoomLink,
+    type RoomLinkLevel,
+    type RoomEntry,
+    type RoomInfo,
+    type RoomsErrorState
+  } from '#lib/rooms.ts';
+
+  // The context is the source; the daemon only signals changes (`intercom.update`).
+  const context = $derived(intercomContext({
+    available: companion.intercomAvailable,
+    operators: companion.intercomOperators,
+    defaultOperator: companion.intercomOperator
+  }));
+  /** What the operator picker says; a stored name survives while it is still configured. */
+  let operatorChoice = $state('');
+  const activeOperator = $derived(pickOperator(operatorChoice, context));
+
+  let rooms = $state<RoomInfo[]>([]);
+  let roomsLoading = $state(false);
+  let roomsError = $state<RoomsErrorState | null>(null);
+  let roomsLoaded = $state(false);
+
+  let selected = $state('');
+  let entries = $state<RoomEntry[]>([]);
+  let entriesLoading = $state(false);
+  let entriesError = $state<RoomsErrorState | null>(null);
+  let entriesLoaded = $state(false);
+  let hasOlder = $state(false);
+  let highlightSeq = $state(0);
+
+  let cursors = $state<Record<string, number>>({});
+  /** Which operator the loaded cursors belong to (plain: it is bookkeeping, not a render input). */
+  let cursorOperator = '';
+  /** Entry ids already seen in the open room; a decision outside this set is news. */
+  const knownIds = new Set<string>();
+
+  let entriesEl = $state<HTMLDivElement | null>(null);
+  let highlightTimer: ReturnType<typeof setTimeout> | undefined;
+
+  /** The rooms panel folds from its own title so it costs no room when folded; remembered. */
+  let panelOpen = $state(true);
+  function readPanelOpen(): boolean {
+    try { return parsePanelOpen(localStorage.getItem(ROOMS_PANEL_KEY)); } catch { return true; }
+  }
+  function togglePanel() {
+    panelOpen = !panelOpen;
+    try { localStorage.setItem(ROOMS_PANEL_KEY, panelOpen ? 'open' : 'closed'); } catch { /* preference only */ }
+  }
+
+  // F2: the composer, the new-room dialog and leaving the room.
+  let draft = $state<RoomDraft>(emptyDraft());
+  let draftErrors = $state<string[]>([]);
+  let postError = $state<RoomsErrorState | null>(null);
+  let posting = $state(false);
+  let composerText = $state<HTMLTextAreaElement | null>(null);
+
+  let newRoomDialog = $state<HTMLDialogElement | null>(null);
+  let newRoomInput = $state<HTMLInputElement | null>(null);
+  let newRoomName = $state('');
+  let newRoomErrorKey = $state('');
+  let joinError = $state<RoomsErrorState | null>(null);
+  let joining = $state(false);
+
+  let leaveConfirm = $state(false);
+  let leaving = $state(false);
+  let leaveError = $state<RoomsErrorState | null>(null);
+
+  // F3: the room ACL dialog (participants, grant, revoke).
+  let aclDialog = $state<HTMLDialogElement | null>(null);
+  let aclLoading = $state(false);
+  let aclLoaded = $state(false);
+  let aclEntries = $state<RoomAclEntry[]>([]);
+  let aclError = $state<RoomsErrorState | null>(null);
+  let aclActionError = $state<RoomsErrorState | null>(null);
+  let aclSaving = $state(false);
+  let aclParticipant = $state('');
+  let aclLevel = $state<RoomLevel>('comment');
+  let aclFormErrors = $state<string[]>([]);
+  /** The non-blocking sentence a grant returns for a participant that matches nothing. */
+  let aclWarning = $state('');
+  const aclLevelOfOperator = $derived(operatorLevel(aclEntries, activeOperator));
+  const aclEditable = $derived(canAdministerAcl(aclLevelOfOperator));
+  /** The participant universe the picker offers: configured operators and known sessions. */
+  const participantContext = $derived<ParticipantContext>({
+    operators: context.operators,
+    sessions: companion.sessions.map((session) => ({ id: session.id, name: session.name?.trim() || session.shortTitle || '' }))
+  });
+  const aclOptions = $derived(participantOptions(participantContext));
+  /** The picked known option ('' when none) and whether the manual entry is open. */
+  let aclPick = $state('');
+  let aclManual = $state(false);
+
+  // F4: local room-to-room links dialog (source room -> this room, level and optional filter).
+  const LINK_KINDS: RoomEntryKind[] = ['message', 'proposal', 'decision'];
+  let linksDialog = $state<HTMLDialogElement | null>(null);
+  let linksLoading = $state(false);
+  let linksLoaded = $state(false);
+  let linksEntries = $state<RoomLink[]>([]);
+  let linksError = $state<RoomsErrorState | null>(null);
+  let linksActionError = $state<RoomsErrorState | null>(null);
+  let linksSaving = $state(false);
+  let linkFrom = $state('');
+  let linkLevel = $state<RoomLinkLevel>('comment');
+  let linkKinds = $state<RoomEntryKind[]>([]);
+  let linkTopics = $state('');
+  let linksFormErrors = $state<string[]>([]);
+  const linkSourceRooms = $derived(rooms.filter((item) => item.room !== selected));
+
+  const selectedInfo = $derived(rooms.find((item) => item.room === selected) ?? null);
+  const seqById = $derived(new Map(entries.map((entry) => [entry.id, entry.seq])));
+  const superseded = $derived(supersededIds(entries));
+
+  function readStoredOperator(): string {
+    try { return localStorage.getItem(ROOMS_OPERATOR_KEY) ?? ''; } catch { return ''; }
+  }
+  function storeOperator(name: string) {
+    try { localStorage.setItem(ROOMS_OPERATOR_KEY, name); } catch { /* preference only */ }
+  }
+  function loadCursors(operator: string): Record<string, number> {
+    cursorOperator = operator;
+    try { return parseCursors(localStorage.getItem(cursorsKey(operator))); } catch { return {}; }
+  }
+  function saveCursors(next: Record<string, number>) {
+    cursors = next;
+    if (!cursorOperator) return;
+    try { localStorage.setItem(cursorsKey(cursorOperator), JSON.stringify(next)); } catch { /* preference only */ }
+  }
+  function markRead(room: string, seq: number) {
+    const next = moveCursor(cursors, room, seq);
+    if (next !== cursors) saveCursors(next);
+  }
+
+  function toastDecision(room: string, entry: RoomEntry) {
+    toasts.show(t('rooms.toast.decision', { room: roomTitle(room), text: entrySummary(entry) }), 'success');
+  }
+
+  function clearRoom() {
+    entries = [];
+    entriesLoaded = false;
+    entriesError = null;
+    hasOlder = false;
+    knownIds.clear();
+    // A reply, basis or supersession naming an entry of the previous room is not a draft here.
+    draft = emptyDraft(draft.kind);
+    draftErrors = [];
+    postError = null;
+    leaveConfirm = false;
+    leaveError = null;
+  }
+
+  async function loadTail(room: string, operator: string) {
+    entriesLoading = true;
+    entriesError = null;
+    try {
+      const info = rooms.find((item) => item.room === room);
+      const window = tailWindow(info?.lastSeq ?? 0, ROOMS_PAGE_SIZE);
+      const answer = await companion.request<unknown>(roomEntriesPath(room, { ...window, operator }));
+      if (room !== selected || operator !== activeOperator) return;
+      const page = roomEntriesFrom(answer);
+      entries = page.entries;
+      hasOlder = hasOlderEntries(entries);
+      entriesLoaded = true;
+      knownIds.clear();
+      for (const entry of entries) knownIds.add(entry.id);
+      markRead(room, Math.max(page.nextSeq, entries.at(-1)?.seq ?? 0));
+    } catch (error) {
+      if (room !== selected || operator !== activeOperator) return;
+      entriesError = roomsErrorState(error);
+      entriesLoaded = true;
+    } finally {
+      entriesLoading = false;
+    }
+  }
+
+  async function loadOlder() {
+    const room = selected;
+    const operator = activeOperator;
+    if (!room || !operator || !entries.length) return;
+    entriesLoading = true;
+    entriesError = null;
+    try {
+      const window = olderWindow(entries[0].seq, ROOMS_PAGE_SIZE);
+      const answer = await companion.request<unknown>(roomEntriesPath(room, { ...window, operator }));
+      if (room !== selected || operator !== activeOperator) return;
+      const page = roomEntriesFrom(answer);
+      const before = entries[0].seq;
+      entries = mergeEntries(page.entries, entries);
+      hasOlder = hasOlderEntries(entries) && entries[0].seq < before;
+      for (const entry of page.entries) knownIds.add(entry.id);
+    } catch (error) {
+      if (room !== selected || operator !== activeOperator) return;
+      entriesError = roomsErrorState(error);
+    } finally {
+      entriesLoading = false;
+    }
+  }
+
+  async function loadRooms(operator: string) {
+    if (!operator || !companion.intercomAvailable) return;
+    roomsLoading = true;
+    roomsError = null;
+    try {
+      const answer = await companion.request<unknown>(roomsPath(operator));
+      if (operator !== activeOperator) return;
+      rooms = roomListFrom(answer);
+      roomsLoaded = true;
+      const loaded = loadCursors(operator);
+      const seeded = seedCursors(loaded, rooms);
+      if (JSON.stringify(seeded) !== JSON.stringify(loaded)) saveCursors(seeded);
+      if (!rooms.some((item) => item.room === selected)) {
+        selected = rooms[0]?.room ?? '';
+        clearRoom();
+        if (selected) void loadTail(selected, operator);
+      }
+    } catch (error) {
+      if (operator !== activeOperator) return;
+      rooms = [];
+      roomsError = roomsErrorState(error);
+      roomsLoaded = true;
+    } finally {
+      roomsLoading = false;
+    }
+  }
+
+  function selectRoom(room: string) {
+    if (room === selected && entriesLoaded) return;
+    selected = room;
+    clearRoom();
+    void loadTail(room, activeOperator);
+  }
+
+  function changeOperator(name: string) {
+    operatorChoice = name;
+    storeOperator(name);
+    selected = '';
+    rooms = [];
+    roomsLoaded = false;
+    clearRoom();
+  }
+
+  /**
+   * `rooms.update` is a signal with no content: the daemon never broadcasts entries (that would
+   * cross ACLs), so the page re-reads the list and appends what is new in the open room.
+   */
+  async function onRoomsSignal() {
+    const operator = activeOperator;
+    if (!operator || !companion.intercomAvailable) return;
+    let next: RoomInfo[];
+    try {
+      next = roomListFrom(await companion.request<unknown>(roomsPath(operator)));
+    } catch {
+      return;
+    }
+    if (operator !== activeOperator) return;
+    rooms = next;
+    if (!next.some((item) => item.room === selected)) {
+      selected = next[0]?.room ?? '';
+      clearRoom();
+      if (selected) void loadTail(selected, operator);
+      return;
+    }
+    const since = entries.at(-1)?.seq ?? 0;
+    const info = next.find((item) => item.room === selected);
+    if (!info || info.lastSeq <= since) return;
+    try {
+      const answer = await companion.request<unknown>(roomEntriesPath(selected, { since, limit: 200, operator }));
+      if (operator !== activeOperator) return;
+      const page = roomEntriesFrom(answer);
+      const fresh = newDecisions(knownIds, page.entries);
+      entries = mergeEntries(entries, page.entries);
+      for (const entry of page.entries) knownIds.add(entry.id);
+      markRead(selected, Math.max(page.nextSeq, entries.at(-1)?.seq ?? 0));
+      for (const decision of fresh) toastDecision(selected, decision);
+    } catch {
+      /* the signal is best effort; the next one or a manual refresh retries */
+    }
+  }
+
+  function jumpTo(id: string) {
+    const seq = seqById.get(id);
+    if (seq === undefined) return;
+    const element = document.getElementById('entry-' + seq);
+    element?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    highlightSeq = seq;
+    clearTimeout(highlightTimer);
+    highlightTimer = setTimeout(() => (highlightSeq = 0), 1600);
+  }
+
+  function jumpToLatest() {
+    const last = entries.at(-1);
+    if (last) jumpTo(last.id);
+  }
+
+  function toggleBasis(id: string, checked: boolean) {
+    const rest = draft.basis.filter((item) => item !== id);
+    draft.basis = checked ? [...rest, id] : rest;
+  }
+
+  function startReply(entry: RoomEntry) {
+    draft.replyTo = entry.id;
+    composerText?.focus();
+    composerText?.scrollIntoView({ block: 'nearest' });
+  }
+
+  /**
+   * Publish the draft: `POST /api/rooms/{room}/entries` with the body the daemon's kind table
+   * accepts. The 201 carries the appended entry, so it goes straight into the log (no waiting
+   * for the signal); the daemon's refusal is drawn verbatim. A posted decision is recorded in
+   * the room log and announced with a toast — no confirmation dialog, the ACL is the authority.
+   */
+  async function submitEntry() {
+    if (posting || !selected || !activeOperator) return;
+    const ids = new Set(entries.map((entry) => entry.id));
+    const decisionIds = new Set(loadedDecisions(entries).map((entry) => entry.id));
+    const result = roomDraftBody(draft, { entryIds: ids, decisionIds });
+    if (!result.ok) {
+      draftErrors = result.errors;
+      return;
+    }
+    draftErrors = [];
+    postError = null;
+    posting = true;
+    const room = selected;
+    const operator = activeOperator;
+    try {
+      const answer = roomPostAnswer(await companion.request<unknown>(roomEntryPostPath(room, operator), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(result.body)
+      }));
+      if (room !== selected || operator !== activeOperator) return;
+      const entry = answer.entry;
+      if (entry) {
+        entries = mergeEntries(entries, [entry]);
+        knownIds.add(entry.id);
+        markRead(room, Math.max(answer.seq, entries.at(-1)?.seq ?? 0));
+        rooms = rooms.map((item) => (item.room === room ? { ...item, lastSeq: Math.max(item.lastSeq, answer.seq, entry.seq) } : item));
+        if (entry.kind === 'decision') toasts.show(t('rooms.composer.success.decision', { room: roomTitle(room) }), 'success');
+      } else {
+        void loadTail(room, operator);
+      }
+      draft = emptyDraft(result.body.kind);
+      jumpToLatest();
+    } catch (error) {
+      if (room !== selected || operator !== activeOperator) return;
+      postError = roomsErrorState(error);
+    } finally {
+      posting = false;
+    }
+  }
+
+  function openNewRoom() {
+    newRoomName = '';
+    newRoomErrorKey = '';
+    joinError = null;
+    newRoomDialog?.showModal();
+    queueMicrotask(() => newRoomInput?.focus());
+  }
+
+  /** Join (first join creates the room with the active operator as admin). */
+  async function submitNewRoom() {
+    if (joining || !activeOperator) return;
+    const name = newRoomName.trim().replace(/^#+/, '');
+    if (!validRoomName(name)) {
+      newRoomErrorKey = 'rooms.new.error.name';
+      return;
+    }
+    newRoomErrorKey = '';
+    joinError = null;
+    joining = true;
+    const operator = activeOperator;
+    try {
+      const answer = roomJoinAnswer(await companion.request<unknown>(roomJoinPath(name, operator), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({})
+      }));
+      if (operator !== activeOperator) return;
+      newRoomDialog?.close();
+      const joined = answer.room || name;
+      selected = joined;
+      clearRoom();
+      await loadRooms(operator);
+      if (selected !== joined) {
+        selected = joined;
+        clearRoom();
+      }
+      void loadTail(joined, operator);
+    } catch (error) {
+      if (operator !== activeOperator) return;
+      joinError = roomsErrorState(error);
+    } finally {
+      joining = false;
+    }
+  }
+
+  async function leaveRoom() {
+    if (leaving || !selected || !activeOperator) return;
+    leaving = true;
+    leaveError = null;
+    const room = selected;
+    const operator = activeOperator;
+    try {
+      await companion.request(roomLeavePath(room, operator), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({})
+      });
+      if (room !== selected || operator !== activeOperator) return;
+      leaveConfirm = false;
+      await loadRooms(operator);
+    } catch (error) {
+      if (room !== selected || operator !== activeOperator) return;
+      leaveConfirm = false;
+      leaveError = roomsErrorState(error);
+    } finally {
+      leaving = false;
+    }
+  }
+
+  async function loadAcl() {
+    if (!selected || !activeOperator) return;
+    const room = selected;
+    const operator = activeOperator;
+    aclLoading = true;
+    aclError = null;
+    aclActionError = null;
+    aclWarning = '';
+    try {
+      const answer = roomAclFrom(await companion.request<unknown>(roomAclPath(room, operator)));
+      if (room !== selected || operator !== activeOperator) return;
+      aclEntries = answer.acl;
+      aclLoaded = true;
+    } catch (error) {
+      if (room !== selected || operator !== activeOperator) return;
+      aclError = roomsErrorState(error);
+      aclEntries = [];
+    } finally {
+      aclLoading = false;
+    }
+  }
+
+  function openAcl() {
+    aclEntries = [];
+    aclLoaded = false;
+    aclError = null;
+    aclActionError = null;
+    aclWarning = '';
+    aclFormErrors = [];
+    aclParticipant = '';
+    aclPick = '';
+    aclManual = false;
+    aclLevel = 'comment';
+    aclDialog?.showModal();
+    void loadAcl();
+  }
+
+  /** Grant, re-level or revoke: `PUT /api/rooms/{room}/acl`; the answer carries the new list. */
+  async function putAcl(action: 'grant' | 'revoke', participant: string, level?: RoomLevel) {
+    if (aclSaving || !selected || !activeOperator) return;
+    const built = roomAclBody(action, participant, level);
+    if (!built.ok) {
+      aclFormErrors = built.errors;
+      return;
+    }
+    aclFormErrors = [];
+    aclActionError = null;
+    aclWarning = '';
+    aclSaving = true;
+    const room = selected;
+    const operator = activeOperator;
+    try {
+      const answer = roomAclFrom(await companion.request<unknown>(roomAclPath(room, operator), {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(built.body)
+      }));
+      if (room !== selected || operator !== activeOperator) return;
+      aclEntries = answer.acl;
+      aclLoaded = true;
+      // The daemon's non-blocking sentence for a grant that matches nothing: kept beside the
+      // list as a notice, never as an error — the grant did succeed.
+      aclWarning = action === 'grant' ? answer.warning : '';
+      if (action === 'grant' && built.body.participant === aclParticipant.trim()) aclParticipant = '';
+      toasts.show(t('rooms.acl.saved'), 'success');
+    } catch (error) {
+      if (room !== selected || operator !== activeOperator) return;
+      aclActionError = roomsErrorState(error);
+    } finally {
+      aclSaving = false;
+    }
+  }
+
+  function submitAclGrant() {
+    void putAcl('grant', aclParticipant, aclLevel);
+  }
+
+  function pickAclParticipant(value: string) {
+    aclPick = value;
+    aclManual = false;
+    aclParticipant = value;
+    aclFormErrors = [];
+  }
+
+  function switchAclManual() {
+    aclManual = true;
+    aclPick = '';
+    aclParticipant = '';
+    aclFormErrors = [];
+  }
+
+  function changeAclLevel(participant: string, level: string) {
+    if (isRoomLevel(level)) void putAcl('grant', participant, level);
+  }
+
+  function revokeAcl(participant: string) {
+    void putAcl('revoke', participant);
+  }
+
+  async function loadLinks() {
+    if (!selected || !activeOperator) return;
+    const room = selected;
+    const operator = activeOperator;
+    linksLoading = true;
+    linksError = null;
+    linksActionError = null;
+    try {
+      const answer = roomLinksFrom(await companion.request<unknown>(roomLinksPath(room, operator)));
+      if (room !== selected || operator !== activeOperator) return;
+      linksEntries = answer.links;
+      linksLoaded = true;
+    } catch (error) {
+      if (room !== selected || operator !== activeOperator) return;
+      linksError = roomsErrorState(error);
+      linksEntries = [];
+    } finally {
+      linksLoading = false;
+    }
+  }
+
+  function openLinks() {
+    linksEntries = [];
+    linksLoaded = false;
+    linksError = null;
+    linksActionError = null;
+    linksFormErrors = [];
+    linkFrom = '';
+    linkLevel = 'comment';
+    linkKinds = [];
+    linkTopics = '';
+    linksDialog?.showModal();
+    void loadLinks();
+  }
+
+  /**
+   * Link or unlink a source room: `PUT /api/rooms/{room}/links`. Who may change the links is
+   * decided by the intercom broker — the form is offered and its refusal is drawn verbatim.
+   */
+  async function putLink(action: 'link' | 'unlink', from: string, level?: RoomLinkLevel, kinds?: RoomEntryKind[], topics?: string[]) {
+    if (linksSaving || !selected || !activeOperator) return;
+    const built = roomLinkBody(action, from, level, { kinds, topics });
+    if (!built.ok) {
+      linksFormErrors = built.errors;
+      return;
+    }
+    linksFormErrors = [];
+    linksActionError = null;
+    linksSaving = true;
+    const room = selected;
+    const operator = activeOperator;
+    try {
+      const answer = roomLinksFrom(await companion.request<unknown>(roomLinksPath(room, operator), {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(built.body)
+      }));
+      if (room !== selected || operator !== activeOperator) return;
+      linksEntries = answer.links;
+      linksLoaded = true;
+      if (action === 'link') {
+        linkFrom = '';
+        linkKinds = [];
+        linkTopics = '';
+      }
+      toasts.show(t('rooms.links.saved'), 'success');
+    } catch (error) {
+      if (room !== selected || operator !== activeOperator) return;
+      linksActionError = roomsErrorState(error);
+    } finally {
+      linksSaving = false;
+    }
+  }
+
+  function submitLink() {
+    void putLink('link', linkFrom, linkLevel, linkKinds, parseLinkTopics(linkTopics));
+  }
+
+  function removeLink(from: string) {
+    void putLink('unlink', from);
+  }
+
+  function toggleLinkKind(kind: RoomEntryKind, checked: boolean) {
+    linkKinds = checked ? [...new Set([...linkKinds, kind])] : linkKinds.filter((item) => item !== kind);
+  }
+
+  onMount(() => {
+    operatorChoice = readStoredOperator();
+    panelOpen = readPanelOpen();
+    companion.onRoomsUpdate = () => void onRoomsSignal();
+  });
+
+  onDestroy(() => {
+    if (companion.onRoomsUpdate) companion.onRoomsUpdate = undefined;
+    clearTimeout(highlightTimer);
+  });
+
+  // Reload whenever the operator in force or intercom availability changes.
+  $effect(() => {
+    const operator = activeOperator;
+    const available = companion.intercomAvailable;
+    if (!available || !operator) {
+      if (!available) {
+        rooms = [];
+        roomsLoaded = false;
+        selected = '';
+        clearRoom();
+      }
+      return;
+    }
+    if (operator !== cursorOperator) cursors = loadCursors(operator);
+    void loadRooms(operator);
+  });
+
+  $effect(() => { $langStore; });
+</script>
+
+<svelte:head><title>{t('rooms.title')} · Gentle Companion</title></svelte:head>
+
+<div class="page automation-workspace rooms-page">
+  <PageHero icon={clayIcon} eyebrow={t('rooms.eyebrow')} title={t('rooms.title')} subtitle={t('rooms.subtitle')}>
+    {#if companion.intercomAvailable && context.operators.length}
+      <label class="operator-pick">
+        <span class="field-label">{t('rooms.operator.label')}</span>
+        <select
+          class="input"
+          value={activeOperator}
+          aria-label={t('rooms.operator.aria')}
+          onchange={(event) => changeOperator(event.currentTarget.value)}>
+          {#each context.operators as name (name)}
+            <option value={name}>{name}</option>
+          {/each}
+        </select>
+      </label>
+    {/if}
+  </PageHero>
+
+  {#if !companion.intercomAvailable}
+    <section class="card card-pad rooms-unavailable" role="status">
+      <h2>{t('rooms.unavailable.title')}</h2>
+      <p class="subtle">{t('rooms.unavailable.body')}</p>
+    </section>
+  {:else if !context.operators.length}
+    <section class="card card-pad rooms-unavailable" role="status">
+      <h2>{t('rooms.unavailable.title')}</h2>
+      <p class="subtle">{t('rooms.unavailable.operators')}</p>
+    </section>
+  {:else}
+    <section class="room-panel card" aria-label={selected ? roomTitle(selected) : t('rooms.log.label')}>
+      <!-- One panel: the rooms subpanel and its switch live inside it, at the left of the
+           header; the active room's title is centred there. -->
+      <header class="room-head">
+        <div class="head-left">
+          <!-- «Salas» is the switch of the rooms subpanel: folded, only this line stays and
+               the log keeps the width. The count says how many rooms this operator can read. -->
+          <button
+            type="button"
+            class="rooms-toggle"
+            aria-expanded={panelOpen}
+            aria-controls="rooms-list-items"
+            onclick={togglePanel}>
+            <Icon name="chevron" size={14} class="panel-caret" />
+            <span>{t('rooms.list.label')}</span>
+            <span class="badge count quiet" aria-label={t('rooms.list.count.aria', { count: rooms.length })}>{rooms.length}</span>
+          </button>
+        </div>
+        <div class="head-center">
+          {#if selected}
+            <h2>{roomTitle(selected)}</h2>
+            {#if selectedInfo}<span class="subtle">{t('rooms.list.members', { count: selectedInfo.members })}</span>{/if}
+          {:else}
+            <h2>{t('rooms.title')}</h2>
+          {/if}
+        </div>
+        <div class="head-right">
+          {#if selected}
+            <button type="button" class="btn btn-ghost btn-sm" onclick={openLinks} aria-haspopup="dialog">
+              <Icon name="link" size={14} />{t('rooms.links.action')}
+            </button>
+            <button type="button" class="btn btn-ghost btn-sm" onclick={openAcl} aria-haspopup="dialog">
+              <Icon name="user" size={14} />{t('rooms.acl.action')}
+            </button>
+            {#if leaveConfirm}
+              <span class="leave-confirm" role="alert">{t('rooms.leave.confirm', { room: roomTitle(selected) })}</span>
+              <button type="button" class="btn btn-sm" disabled={leaving} onclick={() => void leaveRoom()}>{t('rooms.leave.confirm.action')}</button>
+              <button type="button" class="btn btn-ghost btn-sm" disabled={leaving} onclick={() => (leaveConfirm = false)}>{t('rooms.leave.confirm.cancel')}</button>
+            {:else}
+              <button type="button" class="btn btn-ghost btn-sm" onclick={() => { leaveError = null; leaveConfirm = true; }}>{t('rooms.leave.action')}</button>
+            {/if}
+            <button type="button" class="btn btn-ghost btn-sm" onclick={jumpToLatest} disabled={!entries.length}>
+              <Icon name="back" size={14} />{t('rooms.entries.latest')}
+            </button>
+          {/if}
+        </div>
+      </header>
+
+      <div class="room-body" class:with-list={panelOpen}>
+        {#if panelOpen}
+          <aside id="rooms-list-items" class="rooms-subpanel" aria-label={t('rooms.list.label')}>
+            <button type="button" class="btn btn-ghost btn-sm new-room-action" onclick={openNewRoom} aria-haspopup="dialog">
+              <Icon name="plus" size={14} />{t('rooms.new.action')}
+            </button>
+        {#if roomsError}
+          <p class="rooms-message error" role="alert">
+            <span>{t(roomsError.messageKey)}</span>
+            {#if roomsError.detail}<span class="detail">{roomsError.detail}</span>{/if}
+          </p>
+        {:else if roomsLoading && !roomsLoaded}
+          <p class="rooms-note" role="status">{t('rooms.loading')}</p>
+        {:else if !rooms.length}
+          <p class="rooms-note">{t('rooms.list.empty')}</p>
+        {:else}
+          <ul class="room-items">
+            {#each rooms as info (info.room)}
+              <li>
+                <button
+                  type="button"
+                  class="room-item"
+                  class:picked={info.room === selected}
+                  aria-current={info.room === selected ? 'true' : undefined}
+                  onclick={() => selectRoom(info.room)}>
+                  <span class="room-name">{roomTitle(info.room)}</span>
+                  <span class="room-meta">
+                    <span>{t('rooms.list.members', { count: info.members })}</span>
+                    {#if roomUnread(info, cursors[info.room]) > 0}
+                      <span class="badge count" aria-label={t('rooms.list.unread.aria', { count: roomUnread(info, cursors[info.room]) })}>{roomUnread(info, cursors[info.room])}</span>
+                    {/if}
+                  </span>
+                </button>
+              </li>
+            {/each}
+          </ul>
+        {/if}
+          </aside>
+        {/if}
+
+        <div class="room-main">
+          {#if !selected}
+            <p class="rooms-note">{t('rooms.list.pick')}</p>
+          {:else}
+          {#if leaveError}
+            <p class="rooms-message error" role="alert">
+              <span>{t(leaveError.messageKey)}</span>
+              {#if leaveError.detail}<span class="detail">{leaveError.detail}</span>{/if}
+            </p>
+          {/if}
+          <div class="entries" bind:this={entriesEl}>
+            {#if entriesError}
+              <p class="rooms-message error" role="alert">
+                <span>{t(entriesError.messageKey)}</span>
+                {#if entriesError.detail}<span class="detail">{entriesError.detail}</span>{/if}
+              </p>
+            {:else if entriesLoading && !entriesLoaded}
+              <p class="rooms-note" role="status">{t('rooms.entries.loading')}</p>
+            {:else if !entries.length}
+              <p class="rooms-note">{t('rooms.entries.empty')}</p>
+            {:else}
+              {#if hasOlder}
+                <button type="button" class="btn btn-ghost btn-sm load-older" disabled={entriesLoading} onclick={() => void loadOlder()}>
+                  {t('rooms.entries.older')}
+                </button>
+              {/if}
+              <ol class="entry-list">
+                {#each entries as entry (entry.id)}
+                  {@const where = entryVia(entry)}
+                  <li
+                    id={'entry-' + entry.seq}
+                    class="entry {entry.kind}"
+                    class:revealed={highlightSeq === entry.seq}
+                    class:superseded={superseded.has(entry.id)}>
+                    <header class="entry-head">
+                      <span class="entry-kind {entry.kind}">{t(entryKindKey(entry.kind))}</span>
+                      <span class="entry-seq">#{entry.seq}</span>
+                      <strong class="entry-author">{entryAuthor(entry)}</strong>
+                      <span class="entry-via">{where.console ? t('rooms.entry.via.console') : t('rooms.entry.via.device', { device: where.device })}</span>
+                      <time class="entry-time" datetime={new Date(entry.ts).toISOString()}>{relativeTime(entry.ts)}</time>
+                      {#if entry.origin}
+                        <span class="chip via">{t('rooms.entry.via', { room: roomTitle(entry.origin.room) })}</span>
+                      {/if}
+                      {#if superseded.has(entry.id)}
+                        <span class="chip superseded-mark">{t('rooms.entry.superseded')}</span>
+                      {/if}
+                    </header>
+                    {#if entry.topic}
+                      <p class="entry-topic"><span class="chip topic" aria-label={t('rooms.entry.topic.aria', { topic: entry.topic })}>{entry.topic}</span></p>
+                    {/if}
+                    <p class="entry-text">{entry.text}</p>
+                    <footer class="entry-refs">
+                      {#if entry.replyTo}
+                        <button
+                          type="button"
+                          class="chip ref"
+                          onclick={() => jumpTo(entry.replyTo!)}
+                          aria-label={t('rooms.entry.reply.aria', { ref: entryReferenceLabel(entry.replyTo, seqById) })}>
+                          ↳ {entryReferenceLabel(entry.replyTo, seqById)}
+                        </button>
+                      {/if}
+                      {#if entry.basis?.length}
+                        <span class="ref-label">{t('rooms.entry.basis')}</span>
+                        {#each entry.basis as ref (ref)}
+                          <button type="button" class="chip ref" onclick={() => jumpTo(ref)}>{entryReferenceLabel(ref, seqById)}</button>
+                        {/each}
+                      {/if}
+                      {#if entry.supersedes}
+                        <button type="button" class="chip ref" onclick={() => jumpTo(entry.supersedes!)}>
+                          {t('rooms.entry.supersedes', { ref: entryReferenceLabel(entry.supersedes, seqById) })}
+                        </button>
+                      {/if}
+                      <button type="button" class="chip ref reply-action" onclick={() => startReply(entry)}>{t('rooms.entry.reply.action')}</button>
+                    </footer>
+                  </li>
+                {/each}
+              </ol>
+            {/if}
+          </div>
+
+          <!-- The composer: controls, not the TUI prefix. The kind decides which fields exist
+               (proposal needs a topic, message forbids it, only a decision takes basis and
+               supersedes) and `roomDraftBody` reproduces the daemon's kind table before asking. -->
+          <form class="composer" onsubmit={(event) => { event.preventDefault(); void submitEntry(); }}>
+            <h3 class="composer-title">{t('rooms.composer.label')}</h3>
+            <div class="composer-row">
+              <label class="composer-field">
+                <span class="field-label">{t('rooms.composer.kind')}</span>
+                <select class="input" bind:value={draft.kind} aria-label={t('rooms.composer.kind')}>
+                  <option value="message">{t('rooms.kind.message')}</option>
+                  <option value="proposal">{t('rooms.kind.proposal')}</option>
+                  <option value="decision">{t('rooms.kind.decision')}</option>
+                </select>
+              </label>
+              {#if draft.kind !== 'message'}
+                <label class="composer-field grow">
+                  <span class="field-label">
+                    {t('rooms.composer.topic.label')}
+                    {#if draft.kind === 'proposal'}<span class="req" aria-hidden="true">*</span>{/if}
+                  </span>
+                  <input class="input" type="text" bind:value={draft.topic} placeholder={t('rooms.composer.topic.placeholder')} autocomplete="off" />
+                </label>
+              {/if}
+            </div>
+            <div class="composer-row">
+              <label class="composer-field grow">
+                <span class="field-label">{t('rooms.composer.reply.label')}</span>
+                <select class="input" bind:value={draft.replyTo} aria-label={t('rooms.composer.reply.label')}>
+                  <option value="">{t('rooms.composer.reply.none')}</option>
+                  {#each [...entries].reverse() as option (option.id)}
+                    <option value={option.id}>#{option.seq} · {entryAuthor(option)} · {entrySummary(option, 48)}</option>
+                  {/each}
+                </select>
+              </label>
+              {#if draft.kind === 'decision'}
+                <label class="composer-field grow">
+                  <span class="field-label">{t('rooms.composer.supersedes.label')}</span>
+                  <select class="input" bind:value={draft.supersedes} aria-label={t('rooms.composer.supersedes.label')}>
+                    <option value="">{t('rooms.composer.supersedes.none')}</option>
+                    {#each loadedDecisions(entries) as option (option.id)}
+                      <option value={option.id}>#{option.seq} · {entrySummary(option, 48)}</option>
+                    {/each}
+                  </select>
+                </label>
+              {/if}
+            </div>
+            {#if draft.kind === 'decision'}
+              <fieldset class="composer-basis">
+                <legend class="field-label">{t('rooms.composer.basis.label')} <span class="subtle">{t('rooms.composer.basis.hint')}</span></legend>
+                <div class="chips">
+                  {#each entries as option (option.id)}
+                    <label class="chip basis-chip" class:picked={draft.basis.includes(option.id)}>
+                      <input
+                        type="checkbox"
+                        checked={draft.basis.includes(option.id)}
+                        onchange={(event) => toggleBasis(option.id, event.currentTarget.checked)} />
+                      <span>#{option.seq} {entryAuthor(option)}</span>
+                    </label>
+                  {/each}
+                </div>
+              </fieldset>
+            {/if}
+            <label class="composer-field">
+              <span class="field-label">{t('rooms.composer.text.label')}</span>
+              <textarea class="textarea" rows="3" bind:this={composerText} bind:value={draft.text} placeholder={t('rooms.composer.text.placeholder')}></textarea>
+            </label>
+            {#if draftErrors.length}
+              <p class="rooms-message error" role="alert">
+                {#each draftErrors as key (key)}<span>{t(key)}</span>{/each}
+              </p>
+            {/if}
+            {#if postError}
+              <p class="rooms-message error" role="alert">
+                <span>{t(postError.messageKey)}</span>
+                {#if postError.detail}<span class="detail">{postError.detail}</span>{/if}
+              </p>
+            {/if}
+            <div class="composer-actions">
+              <button type="submit" class="btn btn-primary" disabled={posting}>
+                <Icon name="send" size={16} /><span>{posting ? t('rooms.composer.sending') : t('rooms.composer.send.' + draft.kind)}</span>
+              </button>
+            </div>
+          </form>
+          {/if}
+        </div>
+      </div>
+    </section>
+
+    <dialog class="dialog new-room" bind:this={newRoomDialog} aria-labelledby="new-room-title">
+      <form class="new-room-form" onsubmit={(event) => { event.preventDefault(); void submitNewRoom(); }}>
+        <h2 id="new-room-title">{t('rooms.new.title')}</h2>
+        <p class="subtle">{t('rooms.new.body')}</p>
+        <label class="field">
+          <span class="field-label">{t('rooms.new.name.label')}</span>
+          <input class="input" type="text" bind:this={newRoomInput} bind:value={newRoomName} placeholder={t('rooms.new.name.placeholder')} autocomplete="off" spellcheck="false" maxlength={64} />
+        </label>
+        {#if newRoomErrorKey}<p class="rooms-message error" role="alert">{t(newRoomErrorKey)}</p>{/if}
+        {#if joinError}
+          <p class="rooms-message error" role="alert">
+            <span>{t(joinError.messageKey)}</span>
+            {#if joinError.detail}<span class="detail">{joinError.detail}</span>{/if}
+          </p>
+        {/if}
+        <div class="composer-actions">
+          <button type="button" class="btn" onclick={() => newRoomDialog?.close()}>{t('rooms.new.cancel')}</button>
+          <button type="submit" class="btn btn-primary" disabled={joining}>
+            {joining ? t('rooms.composer.sending') : t('rooms.new.create')}
+          </button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog class="dialog room-acl" bind:this={aclDialog} aria-labelledby="acl-title">
+      <div class="acl-panel">
+        <header class="acl-head">
+          <div>
+            <h2 id="acl-title">{t('rooms.acl.title')}</h2>
+            <p class="subtle">{t('rooms.acl.subtitle', { room: roomTitle(selected) })}</p>
+          </div>
+          <button type="button" class="btn btn-ghost btn-icon" aria-label={t('rooms.acl.close')} onclick={() => aclDialog?.close()}>
+            <Icon name="close" />
+          </button>
+        </header>
+        <p class="hint acl-help">{t('rooms.acl.help')}</p>
+        {#if aclLoading && !aclLoaded}
+          <p class="rooms-note" role="status">{t('rooms.acl.loading')}</p>
+        {:else if aclError}
+          <p class="rooms-message error" role="alert">
+            <span>{t(aclError.messageKey)}</span>
+            {#if aclError.detail}<span class="detail">{aclError.detail}</span>{/if}
+          </p>
+          <button type="button" class="btn" onclick={() => void loadAcl()}>{t('rooms.acl.retry')}</button>
+        {:else}
+          {#if !aclEditable}
+            <p class="rooms-note">{t('rooms.acl.readonly')}</p>
+          {/if}
+          {#if aclActionError}
+            <p class="rooms-message error" role="alert">
+              <span>{t(aclActionError.messageKey)}</span>
+              {#if aclActionError.detail}<span class="detail">{aclActionError.detail}</span>{/if}
+            </p>
+          {/if}
+          {#if aclWarning}
+            <!-- Non-blocking: the grant succeeded; the daemon says the participant matches nothing
+                 connected, saved as-is. Amber notice (role=status), not an error. -->
+            <p class="rooms-message acl-warning" role="status">
+              <span>{aclWarning}</span>
+            </p>
+          {/if}
+          {#if !aclEntries.length}
+            <p class="rooms-note">{t('rooms.acl.empty')}</p>
+          {:else}
+            <ul class="acl-list">
+              {#each aclEntries as entry (entry.participant)}
+                {@const display = participantDisplay(entry.participant, participantContext)}
+                {@const resolved = aclResolvedDisplay(entry.resolved)}
+                <li class="acl-row">
+                  <span class="acl-who">
+                    <strong title={display.full}>{display.label}</strong>
+                    {#if !(resolved && (display.source === 'federated' || display.source === 'link'))}
+                      <span class="chip kind-label">{t('rooms.acl.kind.' + display.source)}</span>
+                    {/if}
+                    {#if resolved}
+                      <span
+                        class="chip resolved-chip {entry.resolved?.status ?? ''}"
+                        title={entry.resolved?.status === 'connected'
+                          ? [entry.resolved.name, entry.resolved.sessionId].filter(Boolean).join(' · ') || undefined
+                          : undefined}>
+                        {resolved.params ? t(resolved.key, resolved.params) : t(resolved.key)}
+                      </span>
+                    {/if}
+                    {#if entry.participant === activeOperator}<span class="subtle">{t('rooms.acl.you')}</span>{/if}
+                  </span>
+                  {#if aclEditable}
+                    <select
+                      class="input acl-level"
+                      value={entry.level}
+                      disabled={aclSaving}
+                      aria-label={t('rooms.acl.level.aria', { participant: entry.participant })}
+                      onchange={(event) => changeAclLevel(entry.participant, event.currentTarget.value)}>
+                      {#each ROOM_LEVELS as level (level)}
+                        <option value={level}>{t(levelLabelKey(level))}</option>
+                      {/each}
+                    </select>
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-sm"
+                      disabled={aclSaving}
+                      aria-label={t('rooms.acl.revoke.aria', { participant: entry.participant })}
+                      onclick={() => revokeAcl(entry.participant)}>
+                      <Icon name="trash" size={14} />{t('rooms.acl.revoke')}
+                    </button>
+                  {:else}
+                    <span class="chip level-chip">{t(levelLabelKey(entry.level))}</span>
+                  {/if}
+                </li>
+              {/each}
+            </ul>
+          {/if}
+          {#if aclEditable}
+            <form class="acl-grant" onsubmit={(event) => { event.preventDefault(); submitAclGrant(); }}>
+              <h3>{t('rooms.acl.grant.title')}</h3>
+              <!-- A participant is the session's long UUID, the full session name or its alias
+                   (case-insensitive), an operator name, or <id>@fed:<fp>; the broker does not
+                   validate existence, so the form offers what is known and lets a manual entry
+                   through with a non-blocking hint about whether it matches anything. -->
+              <div class="acl-pick">
+                <label class="composer-field grow">
+                  <span class="field-label">{t('rooms.acl.pick.label')}</span>
+                  <select class="input" value={aclPick} aria-label={t('rooms.acl.pick.label')} onchange={(event) => pickAclParticipant(event.currentTarget.value)}>
+                    <option value="">{t('rooms.acl.pick.none')}</option>
+                    {#each aclOptions as option (option.value)}
+                      <option value={option.value}>
+                        {option.source === 'operator'
+                          ? t('rooms.acl.option.operator', { name: option.label })
+                          : t('rooms.acl.option.session', { name: option.label, id: option.detail })}
+                      </option>
+                    {/each}
+                  </select>
+                </label>
+                <button type="button" class="btn" onclick={switchAclManual}>{t('rooms.acl.pick.other')}</button>
+              </div>
+              {#if !aclManual && aclPick}
+                <p class="hint acl-match known" role="status">{aclPick}</p>
+              {/if}
+              {#if aclManual}
+                <label class="composer-field">
+                  <span class="field-label">{t('rooms.acl.participant')}</span>
+                  <input class="input" type="text" bind:value={aclParticipant} placeholder={t('rooms.acl.participant.placeholder')} autocomplete="off" spellcheck="false" />
+                </label>
+                {#if aclParticipant.trim()}
+                  {@const source = participantSource(aclParticipant, participantContext)}
+                  <p class="hint acl-match" class:known={source === 'operator' || source === 'session'} role="status">
+                    {source === 'operator' || source === 'session'
+                      ? t('rooms.acl.hint.known', { kind: t('rooms.acl.kind.' + source) })
+                      : source === 'federated'
+                        ? t('rooms.acl.hint.federated')
+                        : t('rooms.acl.hint.unknown')}
+                  </p>
+                {/if}
+              {/if}
+              <div class="acl-grant-row">
+                <label class="composer-field">
+                  <span class="field-label">{t('rooms.acl.levels.legend')}</span>
+                  <select class="input" bind:value={aclLevel} aria-label={t('rooms.acl.levels.legend')}>
+                    {#each ROOM_LEVELS as level (level)}
+                      <option value={level}>{t(levelLabelKey(level))}</option>
+                    {/each}
+                  </select>
+                </label>
+              </div>
+              {#if aclFormErrors.length}
+                <p class="rooms-message error" role="alert">
+                  {#each aclFormErrors as key (key)}<span>{t(key)}</span>{/each}
+                </p>
+              {/if}
+              <div class="composer-actions">
+                <button type="submit" class="btn btn-primary" disabled={aclSaving}>{t('rooms.acl.grant')}</button>
+              </div>
+            </form>
+          {/if}
+        {/if}
+      </div>
+    </dialog>
+
+    <dialog class="dialog room-links" bind:this={linksDialog} aria-labelledby="links-title">
+      <div class="acl-panel">
+        <header class="acl-head">
+          <div>
+            <h2 id="links-title">{t('rooms.links.title')}</h2>
+            <p class="subtle">{t('rooms.links.subtitle', { room: roomTitle(selected) })}</p>
+          </div>
+          <button type="button" class="btn btn-ghost btn-icon" aria-label={t('rooms.links.close')} onclick={() => linksDialog?.close()}>
+            <Icon name="close" />
+          </button>
+        </header>
+        {#if linksLoading && !linksLoaded}
+          <p class="rooms-note" role="status">{t('rooms.links.loading')}</p>
+        {:else if linksError}
+          <p class="rooms-message error" role="alert">
+            <span>{t(linksError.messageKey)}</span>
+            {#if linksError.detail}<span class="detail">{linksError.detail}</span>{/if}
+          </p>
+          <button type="button" class="btn" onclick={() => void loadLinks()}>{t('rooms.links.retry')}</button>
+        {:else}
+          {#if linksActionError}
+            <p class="rooms-message error" role="alert">
+              <span>{t(linksActionError.messageKey)}</span>
+              {#if linksActionError.detail}<span class="detail">{linksActionError.detail}</span>{/if}
+            </p>
+          {/if}
+          {#if !linksEntries.length}
+            <p class="rooms-note">{t('rooms.links.empty')}</p>
+          {:else}
+            <ul class="acl-list">
+              {#each linksEntries as link (link.from)}
+                <li class="acl-row link-row">
+                  <span class="link-main">
+                    <strong>{t('rooms.links.row', { from: roomTitle(link.from), room: roomTitle(selected) })}</strong>
+                    <span class="chip level-chip">{t(levelLabelKey(link.level))}</span>
+                    {#if link.filter?.kinds?.length}
+                      <span class="link-filter">
+                        <span class="ref-label">{t('rooms.links.filter.kinds')}</span>
+                        {#each link.filter.kinds as kind (kind)}
+                          <span class="chip kind-chip">{t(entryKindKey(kind))}</span>
+                        {/each}
+                      </span>
+                    {/if}
+                    {#if link.filter?.topics?.length}
+                      <span class="link-filter">
+                        <span class="ref-label">{t('rooms.links.filter.topics')}</span>
+                        {#each link.filter.topics as topic (topic)}
+                          <span class="chip topic">{topic}</span>
+                        {/each}
+                      </span>
+                    {/if}
+                    {#if !link.filter}<span class="subtle">{t('rooms.links.filter.all')}</span>{/if}
+                  </span>
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-sm"
+                    disabled={linksSaving}
+                    aria-label={t('rooms.links.remove.aria', { from: roomTitle(link.from) })}
+                    onclick={() => removeLink(link.from)}>
+                    <Icon name="trash" size={14} />{t('rooms.links.remove')}
+                  </button>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+          <form class="acl-grant" onsubmit={(event) => { event.preventDefault(); submitLink(); }}>
+            <h3>{t('rooms.links.add.title')}</h3>
+            {#if !linkSourceRooms.length}
+              <p class="rooms-note">{t('rooms.links.from.none')}</p>
+            {:else}
+              <div class="acl-grant-row">
+                <label class="composer-field grow">
+                  <span class="field-label">{t('rooms.links.from.label')}</span>
+                  <select class="input" bind:value={linkFrom} aria-label={t('rooms.links.from.label')}>
+                    <option value="">{t('rooms.links.from.pick')}</option>
+                    {#each linkSourceRooms as option (option.room)}
+                      <option value={option.room}>{roomTitle(option.room)}</option>
+                    {/each}
+                  </select>
+                </label>
+                <label class="composer-field">
+                  <span class="field-label">{t('rooms.links.level.label')}</span>
+                  <select class="input" bind:value={linkLevel} aria-label={t('rooms.links.level.label')}>
+                    {#each ROOM_LINK_LEVELS as level (level)}
+                      <option value={level}>{t(levelLabelKey(level))}</option>
+                    {/each}
+                  </select>
+                </label>
+              </div>
+              <fieldset class="composer-basis">
+                <legend class="field-label">{t('rooms.links.kinds.label')} <span class="subtle">{t('rooms.links.kinds.hint')}</span></legend>
+                <div class="chips">
+                  {#each LINK_KINDS as kind (kind)}
+                    <label class="chip basis-chip" class:picked={linkKinds.includes(kind)}>
+                      <input type="checkbox" checked={linkKinds.includes(kind)} onchange={(event) => toggleLinkKind(kind, event.currentTarget.checked)} />
+                      <span>{t(entryKindKey(kind))}</span>
+                    </label>
+                  {/each}
+                </div>
+              </fieldset>
+              <label class="composer-field">
+                <span class="field-label">{t('rooms.links.topics.label')}</span>
+                <input class="input" type="text" bind:value={linkTopics} placeholder={t('rooms.links.topics.placeholder')} autocomplete="off" />
+              </label>
+              {#if linksFormErrors.length}
+                <p class="rooms-message error" role="alert">
+                  {#each linksFormErrors as key (key)}<span>{t(key)}</span>{/each}
+                </p>
+              {/if}
+              <div class="composer-actions">
+                <button type="submit" class="btn btn-primary" disabled={linksSaving}>{t('rooms.links.add')}</button>
+              </div>
+            {/if}
+          </form>
+          <p class="subtle link-authority">{t('rooms.links.authority')}</p>
+        {/if}
+      </div>
+    </dialog>
+  {/if}
+</div>
+
+<style>
+  .operator-pick { display: grid; gap: calc(6px * var(--dens)); min-width: 0; }
+  .operator-pick .input { min-height: 44px; min-width: 180px; }
+  .rooms-unavailable { display: grid; gap: calc(8px * var(--dens)); }
+  .rooms-unavailable h2 { font-size: 1rem; }
+  .rooms-unavailable p { margin: 0; }
+  .room-panel { display: grid; align-content: start; min-width: 0; min-height: 240px; }
+  .room-head { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); grid-template-areas: 'left center right'; align-items: center; gap: calc(10px * var(--dens)); padding: calc(10px * var(--dens)) calc(14px * var(--dens)); border-bottom: 1px solid var(--border); }
+  .head-left { grid-area: left; justify-self: start; display: flex; align-items: center; gap: calc(6px * var(--dens)); min-width: 0; }
+  .head-center { grid-area: center; justify-self: center; display: grid; justify-items: center; gap: calc(2px * var(--dens)); text-align: center; min-width: 0; }
+  .head-center h2 { font-size: 1rem; overflow-wrap: anywhere; }
+  .head-right { grid-area: right; justify-self: end; display: flex; align-items: center; gap: calc(6px * var(--dens)); flex-wrap: wrap; min-width: 0; }
+  .room-body { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; }
+  .room-body.with-list { grid-template-columns: minmax(190px, 240px) minmax(0, 1fr); }
+  .rooms-subpanel { display: grid; gap: calc(6px * var(--dens)); align-content: start; padding: calc(10px * var(--dens)); border-right: 1px solid var(--border); min-width: 0; }
+  .new-room-action { justify-self: start; }
+  .room-main { display: grid; align-content: start; min-width: 0; }
+  .room-items { display: grid; gap: calc(4px * var(--dens)); margin: 0; padding: 0; list-style: none; }
+  .room-item { display: grid; gap: calc(4px * var(--dens)); width: 100%; padding: calc(10px * var(--dens)) calc(10px * var(--dens)); border: 1px solid transparent; border-radius: 14px; background: transparent; color: var(--text); text-align: left; cursor: pointer; }
+  .room-item:hover { background: var(--surface-2); }
+  .room-item.picked { border-color: var(--border); background: var(--surface-2); box-shadow: var(--clay-soft); }
+  .room-name { font-weight: 650; font-size: 0.88rem; overflow-wrap: anywhere; }
+  .room-meta { display: flex; align-items: center; gap: calc(8px * var(--dens)); color: var(--text-2); font-size: 0.74rem; }
+  .entries { display: grid; gap: calc(8px * var(--dens)); padding: calc(14px * var(--dens)); min-width: 0; }
+  .load-older { justify-self: start; }
+  .entry-list { display: grid; gap: calc(10px * var(--dens)); margin: 0; padding: 0; list-style: none; }
+  .entry { display: grid; gap: calc(6px * var(--dens)); padding: calc(12px * var(--dens)) calc(14px * var(--dens)); border: 1px solid var(--border); border-left: 3px solid var(--border-strong, var(--border)); border-radius: 14px; background: var(--surface-2); min-width: 0; }
+  .entry.proposal { border-left-color: var(--accent); }
+  .entry.decision { border-left-color: var(--ok); background: var(--surface-2); }
+  .entry.revealed { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .entry.superseded .entry-text { color: var(--text-2); text-decoration: line-through; text-decoration-color: var(--text-3); }
+  .entry-head { display: flex; align-items: baseline; gap: calc(8px * var(--dens)); flex-wrap: wrap; font-size: 0.78rem; color: var(--text-2); }
+  .entry-kind { padding: calc(1px * var(--dens)) calc(8px * var(--dens)); border-radius: 999px; border: 1px solid var(--border); font-size: 0.68rem; font-weight: 700; letter-spacing: 0.02em; text-transform: uppercase; }
+  .entry-kind.proposal { color: var(--accent-text); border-color: var(--accent); }
+  .entry-kind.decision { color: var(--ok); border-color: var(--ok); }
+  .entry-seq { font-family: var(--mono); color: var(--text-3); }
+  .entry-author { color: var(--text); font-size: 0.82rem; }
+  .entry-via { color: var(--text-3); font-size: 0.72rem; }
+  .entry-via::before { content: '·'; margin-right: calc(5px * var(--dens)); color: var(--text-3); }
+  .entry-time { color: var(--text-3); }
+  .entry-topic { margin: 0; }
+  .chip.topic { color: var(--text); background: var(--accent-soft, var(--surface-3)); border-color: transparent; }
+  .entry-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.88rem; line-height: 1.45; }
+  .entry-refs { display: flex; align-items: center; gap: calc(6px * var(--dens)); flex-wrap: wrap; }
+  .ref-label { color: var(--text-2); font-size: 0.74rem; }
+  .chip.ref { cursor: pointer; font-size: 0.74rem; }
+  .chip.ref:hover { color: var(--text); }
+  .chip.superseded-mark { color: var(--text-2); border-style: dashed; }
+  .rooms-note { margin: 0; padding: calc(10px * var(--dens)); color: var(--text-2); font-size: 0.82rem; }
+  .rooms-message { display: grid; gap: calc(4px * var(--dens)); margin: calc(8px * var(--dens)); padding: calc(10px * var(--dens)) calc(12px * var(--dens)); border: 1px solid var(--border); border-radius: 12px; background: var(--surface-2); font-size: 0.84rem; }
+  .rooms-message.error { border-color: var(--danger); color: var(--danger); background: var(--danger-soft); }
+  .rooms-message .detail { color: var(--text-2); font-size: 0.78rem; overflow-wrap: anywhere; }
+  .rooms-message.error .detail { color: var(--danger); }
+  .rooms-toggle { display: inline-flex; align-items: center; gap: calc(6px * var(--dens)); min-height: 44px; padding: 0 calc(4px * var(--dens)); border: 0; border-radius: 10px; background: transparent; color: var(--text); font: inherit; font-weight: 700; cursor: pointer; }
+  .rooms-toggle:hover { color: var(--accent-text); }
+  .rooms-toggle :global(.panel-caret) { flex: none; color: var(--text-3); transition: rotate 150ms var(--ease); }
+  .rooms-toggle[aria-expanded='true'] :global(.panel-caret) { rotate: 90deg; }
+  .leave-confirm { color: var(--text); font-size: 0.8rem; }
+  .composer { display: grid; gap: calc(10px * var(--dens)); padding: calc(14px * var(--dens)) calc(16px * var(--dens)) calc(16px * var(--dens)); border-top: 1px solid var(--border); }
+  .composer-title { font-size: 0.86rem; color: var(--text-2); font-weight: 650; }
+  .composer-row { display: flex; gap: calc(10px * var(--dens)); flex-wrap: wrap; align-items: end; }
+  .composer-field { display: grid; gap: calc(5px * var(--dens)); min-width: 0; }
+  .composer-field.grow { flex: 1 1 200px; }
+  .composer-field .input, .composer-field .textarea { min-height: 44px; }
+  .req { color: var(--accent-text); }
+  .composer-basis { display: grid; gap: calc(6px * var(--dens)); margin: 0; padding: 0; border: 0; min-width: 0; }
+  .composer-basis legend { padding: 0; }
+  .basis-chip { cursor: pointer; gap: calc(4px * var(--dens)); }
+  .basis-chip input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+  .basis-chip.picked { color: var(--text); border-color: var(--accent); background: var(--accent-soft, var(--surface-3)); }
+  .composer-actions { display: flex; gap: calc(8px * var(--dens)); justify-content: flex-end; flex-wrap: wrap; }
+  .reply-action { margin-left: auto; }
+  .dialog.room-acl, .dialog.room-links { width: min(520px, calc(100vw - 24px)); max-height: calc(100dvh - 48px); overflow: auto; padding: calc(20px * var(--dens)); border: 1px solid var(--border-strong); border-radius: var(--radius-lg); background: var(--surface); color: var(--text); box-shadow: var(--shadow); }
+  .dialog.room-acl::backdrop, .dialog.room-links::backdrop { background: var(--overlay); }
+  .link-row { align-items: flex-start; }
+  .link-main { display: flex; align-items: center; gap: calc(6px * var(--dens)); flex-wrap: wrap; flex: 1 1 200px; min-width: 0; }
+  .link-filter { display: inline-flex; align-items: center; gap: calc(4px * var(--dens)); flex-wrap: wrap; }
+  .kind-chip { font-size: 0.72rem; }
+  .link-authority { margin: 0; font-size: 0.76rem; }
+  .acl-panel { display: grid; gap: calc(12px * var(--dens)); }
+  .acl-head { display: flex; align-items: flex-start; justify-content: space-between; gap: calc(8px * var(--dens)); }
+  .acl-head h2 { font-size: 1rem; }
+  .acl-head p { margin: calc(4px * var(--dens)) 0 0; }
+  .acl-list { display: grid; gap: calc(6px * var(--dens)); margin: 0; padding: 0; list-style: none; }
+  .acl-row { display: flex; align-items: center; gap: calc(8px * var(--dens)); flex-wrap: wrap; padding: calc(8px * var(--dens)) calc(10px * var(--dens)); border: 1px solid var(--border); border-radius: 12px; background: var(--surface-2); min-width: 0; }
+  .acl-who { display: flex; align-items: center; gap: calc(6px * var(--dens)); flex: 1 1 100%; flex-wrap: wrap; min-width: 0; overflow-wrap: anywhere; }
+  .acl-row .acl-level { margin-left: auto; }
+  .acl-level { min-height: 44px; flex: 0 1 150px; }
+  .acl-grant { display: grid; gap: calc(8px * var(--dens)); border-top: 1px solid var(--border); padding-top: calc(10px * var(--dens)); }
+  .acl-grant h3 { font-size: 0.86rem; color: var(--text-2); font-weight: 650; }
+  .acl-grant-row { display: flex; gap: calc(10px * var(--dens)); flex-wrap: wrap; align-items: end; }
+  .acl-help { margin: 0; font-size: 0.76rem; }
+  .acl-pick { display: flex; gap: calc(8px * var(--dens)); flex-wrap: wrap; align-items: end; }
+  .acl-match { margin: 0; font-size: 0.76rem; }
+  .acl-match.known { color: var(--ok); }
+  .kind-label { font-size: 0.7rem; }
+  .resolved-chip { font-size: 0.7rem; }
+  .resolved-chip.connected { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 35%, transparent); }
+  .resolved-chip.unknown { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 40%, transparent); }
+  .rooms-message.acl-warning { border-color: var(--warning); background: var(--warning-soft); color: var(--text); }
+  .level-chip { font-size: 0.74rem; }
+  .dialog.new-room { width: min(420px, calc(100vw - 24px)); padding: calc(20px * var(--dens)); border: 1px solid var(--border-strong); border-radius: var(--radius-lg); background: var(--surface); color: var(--text); box-shadow: var(--shadow); }
+  .dialog.new-room::backdrop { background: var(--overlay); }
+  .new-room-form { display: grid; gap: calc(12px * var(--dens)); }
+  .new-room-form h2 { font-size: 1rem; }
+  .new-room-form p { margin: 0; }
+  @media (max-width: 900px) {
+    .room-body.with-list { grid-template-columns: minmax(0, 1fr); }
+    .rooms-subpanel { max-height: 34vh; overflow: auto; border-right: 0; border-bottom: 1px solid var(--border); }
+  }
+  @media (max-width: 700px) {
+    /* The header keeps the switch and the actions on one line and centres the room title under them. */
+    .room-head { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: 'left right' 'center center'; row-gap: calc(4px * var(--dens)); }
+    .head-center { justify-self: center; }
+  }
+</style>

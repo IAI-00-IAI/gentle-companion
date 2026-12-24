@@ -21,6 +21,9 @@
   const nav = $derived<NavItem[]>([
     { href: '/', label: t('shell.nav.overview'), icon: 'home' },
     { href: '/sessions', label: t('shell.nav.sessions'), icon: 'sessions' },
+    // Rooms are shared by agents and people, not owned by one session; visible to the local
+    // console and to a paired device alike — the operator's room ACL decides what is listed.
+    { href: '/rooms', label: t('shell.nav.rooms'), icon: 'chat' },
     { href: '/automations', label: t('shell.nav.automations'), icon: 'lightning' },
     { href: '/devices', label: t('shell.nav.devices'), icon: 'devices', admin: true },
     // Federation is visible to a paired client, and **not** admin-only any more.

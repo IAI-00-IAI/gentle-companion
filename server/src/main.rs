@@ -10,6 +10,8 @@ mod usage;
 mod automation;
 mod assets;
 mod managed_sessions;
+mod intercom_rooms;
+mod voice;
 mod bridge;
 mod config;
 mod env_names;
@@ -386,6 +388,11 @@ struct AppState {
     /// Targeted messages for one paired device's WebSocket (e.g. hiding a session whose
     /// access was revoked without disturbing other devices or the console).
     device_messages: broadcast::Sender<(String, Value)>,
+    /// Serializes every gentle-intercom CLI invocation: the broker refuses a second live
+    /// process with the same operator name, so polling and user calls must not overlap.
+    intercom_lock: Arc<Mutex<()>>,
+    /// Persistent local voice helper plus the one-at-a-time transcription lock.
+    voice: Arc<Mutex<voice::VoiceRuntime>>,
     /// Open paired-device sockets per device id.
     device_connections: Arc<RwLock<HashMap<String, usize>>>,
     settings: Arc<RwLock<Settings>>,
@@ -492,6 +499,8 @@ impl AppState {
             bridge_features: Arc::new(RwLock::new(HashMap::new())),
             session_device_grants: Arc::new(RwLock::new(session_device_grants)),
             device_messages,
+            intercom_lock: Arc::new(Mutex::new(())),
+            voice: Arc::new(Mutex::new(voice::VoiceRuntime::new())),
             device_connections: Arc::new(RwLock::new(HashMap::new())),
             settings: Arc::new(RwLock::new(settings)),
             tailcat: Arc::new(RwLock::new(tailcat::TailcatManager::new())),
@@ -832,6 +841,8 @@ async fn main() {
     // Spawned after both listeners are bound so the restarted bridges can register at once.
     let resume_state = state.clone();
     tokio::spawn(async move { auto_resume_managed(&resume_state).await; });
+    let rooms_state = state.clone();
+    tokio::spawn(async move { intercom_rooms::poll_loop(rooms_state).await; });
 
     // Small, latency-sensitive frames (questions, answers, deltas): disable Nagle.
     let (local_result, remote_result) = tokio::join!(
@@ -847,6 +858,7 @@ async fn main() {
     stop_tailcat(&state).await;
     stop_portal(&state).await;
     stop_ssh(&state).await;
+    state.voice.lock().await.shutdown().await;
     local_result.expect("local server failed");
     remote_result.expect("remote server failed");
 }
@@ -3551,6 +3563,23 @@ fn local_router(state: AppState) -> Router {
         .route("/api/sessions/{session_id}/terminate", post(terminate_local))
         .route("/api/sessions/{session_id}/handoff", post(handoff_local))
         .route("/api/sessions/{session_id}/devices", get(get_session_devices).put(put_session_devices))
+        .route("/api/rooms", get(intercom_rooms::list_rooms_local))
+        .route(
+            "/api/rooms/{room}/entries",
+            get(intercom_rooms::entries_local).post(intercom_rooms::post_entry_local),
+        )
+        .route("/api/rooms/{room}/join", post(intercom_rooms::join_local))
+        .route("/api/rooms/{room}/leave", post(intercom_rooms::leave_local))
+        .route(
+            "/api/rooms/{room}/acl",
+            get(intercom_rooms::get_acl_local).put(intercom_rooms::put_acl_local),
+        )
+        .route(
+            "/api/rooms/{room}/links",
+            get(intercom_rooms::get_links_local).put(intercom_rooms::put_links_local),
+        )
+        .route("/api/voice/status", get(voice::status_local))
+        .route("/api/voice/transcribe", post(voice::transcribe_local))
         .route("/api/sessions/{session_id}/files", get(list_files).post(upload_file))
         .route("/api/sessions/{session_id}/files/{file_id}", get(download_file_local).delete(delete_file_local))
         .route("/api/sessions/{session_id}/bridge/file", post(bridge::fetch_file_local))
@@ -3685,6 +3714,23 @@ fn remote_router(state: AppState) -> Router {
         .route("/api/sessions/{session_id}/reactivate", post(reactivate_remote))
         .route("/api/sessions/{session_id}/terminate", post(terminate_remote))
         .route("/api/sessions/{session_id}/handoff", post(handoff_remote))
+        .route("/api/rooms", get(intercom_rooms::list_rooms_remote))
+        .route(
+            "/api/rooms/{room}/entries",
+            get(intercom_rooms::entries_remote).post(intercom_rooms::post_entry_remote),
+        )
+        .route("/api/rooms/{room}/join", post(intercom_rooms::join_remote))
+        .route("/api/rooms/{room}/leave", post(intercom_rooms::leave_remote))
+        .route(
+            "/api/rooms/{room}/acl",
+            get(intercom_rooms::get_acl_remote).put(intercom_rooms::put_acl_remote),
+        )
+        .route(
+            "/api/rooms/{room}/links",
+            get(intercom_rooms::get_links_remote).put(intercom_rooms::put_links_remote),
+        )
+        .route("/api/voice/status", get(voice::status_remote))
+        .route("/api/voice/transcribe", post(voice::transcribe_remote))
         .route("/api/sessions/{session_id}/files", get(list_files_remote).post(upload_file_remote))
         .route("/api/sessions/{session_id}/files/{file_id}", get(download_file_remote).delete(delete_file_remote))
         .route("/api/sessions/{session_id}/bridge/file", post(bridge::fetch_file_remote))
@@ -5153,11 +5199,14 @@ async fn bridge_enabled(state: &AppState) -> bool {
 }
 
 async fn local_context(State(state): State<AppState>) -> Json<Value> {
-    let allow_headless = state.settings.read().await.allow_headless_sessions;
+    let settings = state.settings.read().await.clone();
+    let allow_headless = settings.allow_headless_sessions;
+    let intercom = intercom_rooms::context_json(&settings);
     Json(serde_json::json!({
         "remote": false, "version": VERSION, "build": build_line(), "pid": std::process::id(),
         "uploadPolicy": upload_policy(&state).await, "bridgeEnabled": bridge_enabled(&state).await,
-        "sessionsCreate": true, "allowHeadlessSessions": allow_headless
+        "sessionsCreate": true, "allowHeadlessSessions": allow_headless,
+        "intercom": intercom
     }))
 }
 
@@ -5167,7 +5216,9 @@ async fn remote_context(State(state): State<AppState>, headers: HeaderMap) -> Js
     let enabled = state.settings.read().await.tailcat_enabled;
     let status = state.tailcat.read().await.status(enabled);
     let https_port = state.tls_port.load(std::sync::atomic::Ordering::Relaxed);
-    let allow_headless = state.settings.read().await.allow_headless_sessions;
+    let settings = state.settings.read().await.clone();
+    let allow_headless = settings.allow_headless_sessions;
+    let intercom = intercom_rooms::context_json(&settings);
     // The caller's own session capability, so the UI can disable "Reactivar"/"Nueva sesión"
     // with the reason instead of offering a button that answers 403.
     let sessions_create = match bearer_token(&headers) {
@@ -5181,6 +5232,7 @@ async fn remote_context(State(state): State<AppState>, headers: HeaderMap) -> Js
         "remote": true, "version": VERSION, "build": build_line(),
         "uploadPolicy": upload_policy(&state).await, "bridgeEnabled": bridge_enabled(&state).await,
         "sessionsCreate": sessions_create, "allowHeadlessSessions": allow_headless,
+        "intercom": intercom,
         "tailcatStatus": { "enabled": status.enabled, "running": status.running, "address": "", "port": status.port, "error": status.error }
     });
     if https_port != 0 {
@@ -5390,6 +5442,16 @@ fn merge_settings(mut current: Settings, patch: &Value) -> Result<Settings, Stri
                 current.max_managed_sessions = usize::try_from(value).map_err(|_| format!("{key} is too large."))?;
             }
             "sessionRoots" => current.session_roots = normalize_session_roots(value)?,
+            "intercomOperators" => {
+                let list = value.as_array().ok_or_else(|| format!("{key} must be a list."))?;
+                current.intercom_operators = list
+                    .iter()
+                    .map(|entry| entry.as_str().map(str::to_string).ok_or_else(|| format!("{key} must contain strings.")))
+                    .collect::<Result<Vec<_>, _>>()?;
+            }
+            "intercomOperator" => current.intercom_operator = string_field(key, value)?,
+            "voiceHome" => current.voice_home = string_field(key, value)?,
+            "voiceHelperIdleSeconds" => current.voice_helper_idle_seconds = u64_field(key, value)?,
             other => return Err(format!("Unknown setting: {other}")),
         }
     }
@@ -5519,6 +5581,9 @@ async fn put_settings(
         stop_ssh(&state).await;
     }
     persist(&state).await;
+    if old_settings.voice_helper_idle_seconds != valid.voice_helper_idle_seconds {
+        state.voice.lock().await.reschedule_idle(&state, valid.voice_helper_idle_seconds).await;
+    }
     {
         let message = serde_json::json!({ "type": "settings", "dialogTimeoutSeconds": valid.dialog_timeout_seconds });
         let features = state.bridge_features.read().await.clone();
@@ -5530,6 +5595,11 @@ async fn put_settings(
         }
     }
     broadcast(&state, serde_json::json!({ "type": "settings.update" }));
+    if old_settings.intercom_operator != valid.intercom_operator
+        || old_settings.intercom_operators != valid.intercom_operators
+    {
+        broadcast(&state, serde_json::json!({ "type": "intercom.update" }));
+    }
     Ok(get_settings(State(state)).await)
 }
 
@@ -6840,7 +6910,10 @@ async fn browser_ws_remote(
 async fn visible_to_device(state: &AppState, value: &Value, device_id: Option<&str>) -> bool {
     // Tunnel status is connection state, not session content: a paired phone needs
     // it for its live indicator, and it carries no session data.
-    if value.get("type").and_then(Value::as_str) == Some("tailcat.update") {
+    if matches!(
+        value.get("type").and_then(Value::as_str),
+        Some("tailcat.update" | "rooms.update" | "intercom.update")
+    ) {
         return true;
     }
     let session_id = value

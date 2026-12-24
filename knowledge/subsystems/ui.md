@@ -169,3 +169,4 @@ Language comes from localStorage `gentle-companion:lang`, defaulting to `en`. Th
 - [Tunnel fallback](../flows/tunnel-fallback.md) — the policy as a sequence
 - [Tunnel shims](../subsystems/tunnel-shims.md) — what the tunnel transport calls
 - [Protocol](../subsystems/protocol.md) — the messages this consumes
+- [Rooms](rooms.md) — the /rooms page and its daemon endpoints

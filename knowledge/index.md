@@ -40,6 +40,7 @@ web app, reached over the LAN or through a tailcat tunnel.
 | [TLS](subsystems/tls.md) | Opt-in HTTPS on a dedicated port — three modes, the wildcard rule, the Firefox-on-Android constraint, `/cert.pem` |
 | [Assets](subsystems/assets.md) | Embedded SPA, CSP, caching |
 | [UI](subsystems/ui.md) | Routes, connection state machine, direct-first |
+| [Rooms](subsystems/rooms.md) | Intercom rooms: the /rooms page, /api/rooms*, operator identity, live updates, attribution |
 | [Tunnel shims](subsystems/tunnel-shims.md) | HTTP/1.1 and RFC 6455 clients over the tunnel |
 
 ## Flows

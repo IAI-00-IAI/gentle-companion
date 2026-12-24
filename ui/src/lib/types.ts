@@ -260,6 +260,19 @@ export type Settings = {
    * configured. Add allowed directories in Settings.") before it looks at the requested path.
    */
   sessionRoots: string[];
+  /**
+   * Seconds of inactivity after which the voice helper process (which keeps the ~670 MB Parakeet
+   * model loaded) is recycled. 0 disables it (never recycle); at most 86400.
+   */
+  voiceHelperIdleSeconds: number;
+  /** Explicit voice root (`.../voice` with `models/` and `runtime/`); empty = auto-detect. */
+  voiceHome: string;
+  /**
+   * The named operators that sign room requests (1-64 `[A-Za-z0-9._-]`, no duplicates, at least
+   * one), and the default one the daemon signs with. Each name is a room ACL participant too.
+   */
+  intercomOperators: string[];
+  intercomOperator: string;
 };
 
 export type TailcatStatus = {

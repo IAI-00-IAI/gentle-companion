@@ -13,6 +13,7 @@
   import { portalLight, PORTAL_LIGHT_KEY, seedPortalStatus } from '#lib/portal-tunnel.ts';
   import { sshLight, SSH_LIGHT_KEY, seedSshStatus } from '#lib/ssh-tunnel.ts';
   import { HEADLESS_LOSS_KEYS, dialogTimeoutNotice } from '#lib/reactivate.ts';
+  import { addOperator, normalizeOperators, pickDefaultOperator, removeOperator } from '#lib/rooms.ts';
   import { estimatedCost, providerSnapshots, reportedTime, snapshotStatus, sourceLabel, usagePercent, weeklyConsumption } from '#lib/usage.ts';
 
   let tab = $state<'general' | 'usage'>('general');
@@ -36,12 +37,15 @@
   }
 
   let data = $state<SettingsResponse | null>(null);
-  let draft = $state<Settings>({ publicUrl: '', pairingTtlMinutes: 5, maxUploadMb: 25, allowedUploadTypes: [], bridgeEnabled: true, tailcatEnabled: false, tailcatAddress: '', tailcatPort: 0, deviceBind: '', pairingHttps: false, tlsSelfSigned: false, portalEnabled: false, relayUrl: '', portalName: '', portalUrl: '', allowedOrigins: [], sshEnabled: false, sshHost: '', sshUser: '', sshPort: 0, sshKeyPath: '', sshRemoteBind: '', allowHeadlessSessions: false, dialogTimeoutSeconds: 600, maxManagedSessions: 4, sessionRoots: [] });
+  let draft = $state<Settings>({ publicUrl: '', pairingTtlMinutes: 5, maxUploadMb: 25, allowedUploadTypes: [], bridgeEnabled: true, tailcatEnabled: false, tailcatAddress: '', tailcatPort: 0, deviceBind: '', pairingHttps: false, tlsSelfSigned: false, portalEnabled: false, relayUrl: '', portalName: '', portalUrl: '', allowedOrigins: [], sshEnabled: false, sshHost: '', sshUser: '', sshPort: 0, sshKeyPath: '', sshRemoteBind: '', allowHeadlessSessions: false, dialogTimeoutSeconds: 600, maxManagedSessions: 4, sessionRoots: [], voiceHelperIdleSeconds: 0, voiceHome: '', intercomOperators: ['companion'], intercomOperator: 'companion' });
   /**
    * The path being typed into the session-roots editor. Only a staging value: a root reaches the
    * daemon by being added to the draft and then saved, which is what validates it.
    */
   let rootDraft = $state('');
+  /** The operator name being typed into the rooms list; added by the button or Enter. */
+  let operatorDraft = $state('');
+  let operatorError = $state('');
   /** Comma or newline separated MIME patterns, edited as text. */
   let typesText = $state('');
   /** Comma or newline separated origins, edited as text like the upload types. */
@@ -121,6 +125,14 @@
         // and a NUL separator cannot appear in a canonical path, so two different lists can
         // never compare equal here.
         (draft.sessionRoots ?? []).join('\u0000') !== (data!.settings.sessionRoots ?? []).join('\u0000') ||
+        // Voice: the idle recycle and the explicit voice root. Both are sent on save, so both
+        // are compared here: a field outside this check never shows the save bar.
+        Number(draft.voiceHelperIdleSeconds) !== Number(data!.settings.voiceHelperIdleSeconds) ||
+        draft.voiceHome.trim() !== (data!.settings.voiceHome ?? '') ||
+        // Rooms: the operator list and the default operator. Both are sent on save, so both are
+        // compared here; the list is compared as a list (order matters to the daemon).
+        (draft.intercomOperators ?? []).join('\u0000') !== (data!.settings.intercomOperators ?? []).join('\u0000') ||
+        draft.intercomOperator !== data!.settings.intercomOperator ||
         parseTypes(typesText).join(',') !== (data!.settings.allowedUploadTypes ?? []).join(','))
   );
 
@@ -262,7 +274,14 @@
       // paths, never the text that was typed here.
       sessionRoots: Array.isArray(response.settings?.sessionRoots)
         ? response.settings.sessionRoots.filter((root): root is string => typeof root === 'string')
-        : []
+        : [],
+      voiceHelperIdleSeconds: Number(response.settings?.voiceHelperIdleSeconds ?? 0),
+      voiceHome: response.settings?.voiceHome ?? '',
+      intercomOperators: normalizeOperators(response.settings?.intercomOperators ?? ['companion']),
+      intercomOperator: pickDefaultOperator(
+        normalizeOperators(response.settings?.intercomOperators ?? ['companion']),
+        response.settings?.intercomOperator ?? 'companion'
+      )
     };
     tailcatStatus = response.tailcatStatus ?? null;
     portalStatus = response.portalStatus ?? seedPortalStatus(settings);
@@ -270,6 +289,8 @@
     data = { ...response, settings };
     draft = { ...settings };
     rootDraft = '';
+    operatorDraft = '';
+    operatorError = '';
     typesText = settings.allowedUploadTypes.join(', ');
     originsText = settings.allowedOrigins.join(', ');
   }
@@ -291,6 +312,30 @@
 
   function removeRoot(path: string) {
     draft.sessionRoots = draft.sessionRoots.filter((root) => root !== path);
+  }
+
+  function addOperatorToDraft() {
+    const result = addOperator(draft.intercomOperators, operatorDraft);
+    if (!result.ok) {
+      operatorError = result.error;
+      return;
+    }
+    operatorError = '';
+    draft.intercomOperators = result.operators;
+    operatorDraft = '';
+  }
+
+  function removeOperatorFromDraft(name: string) {
+    const result = removeOperator(draft.intercomOperators, name);
+    if (!result.ok) {
+      operatorError = result.error;
+      return;
+    }
+    operatorError = '';
+    draft.intercomOperators = result.operators;
+    if (!draft.intercomOperators.includes(draft.intercomOperator)) {
+      draft.intercomOperator = pickDefaultOperator(draft.intercomOperators, '');
+    }
   }
 
   onMount(() => {
@@ -351,7 +396,16 @@
           // Sent as typed: the daemon canonicalises each entry and answers a 400 with its own
           // sentence for a relative, missing, file or system-root path, and that sentence is
           // what the save bar shows verbatim.
-          sessionRoots: [...draft.sessionRoots]
+          sessionRoots: [...draft.sessionRoots],
+          // Both sent as the daemon expects: a number for the u64 (the daemon refuses a string
+          // with its own sentence) and the path trimmed (empty means auto-detect).
+          voiceHelperIdleSeconds: Number(draft.voiceHelperIdleSeconds),
+          voiceHome: draft.voiceHome.trim(),
+          // Sent as the edited list and its default: the daemon refuses an invalid name, a
+          // duplicate, an empty list or a default outside the list with its own sentence, and
+          // that sentence is what the save bar shows.
+          intercomOperators: [...draft.intercomOperators],
+          intercomOperator: draft.intercomOperator
         })
       );
       toasts.show(t('settings.toast.saved'), 'success');
@@ -910,6 +964,99 @@
             <label for="max-managed">{t('settings.sessions.max.label')}</label>
             <input id="max-managed" class="input" type="number" min="1" max="64" inputmode="numeric" bind:value={draft.maxManagedSessions} aria-describedby="max-managed-hint" />
             <span class="hint" id="max-managed-hint">{t('settings.sessions.max.hint')}</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Local dictation. The model stays loaded in RAM inside the helper process; the idle
+           recycle closes it after N seconds (0 = never), and voiceHome overrides the directory
+           the daemon searches for the gentle-shell install. The daemon's own refusals reach the
+           save bar verbatim (idle > 86400, a relative voiceHome). -->
+      <section class="card tile section" aria-labelledby="voice">
+        <div class="section-copy">
+          <h2 id="voice">{t('settings.voice.title')}</h2>
+          <p class="muted">{t('settings.voice.hint')}</p>
+        </div>
+        <div class="fields">
+          <div class="field short">
+            <label for="voice-idle">{t('settings.voice.idle.label')}</label>
+            <div class="unit">
+              <!-- 0 is a value, not an absence: it never recycles the helper. -->
+              <input id="voice-idle" class="input" type="number" min="0" max="86400" inputmode="numeric" bind:value={draft.voiceHelperIdleSeconds} aria-describedby="voice-idle-hint" />
+              <span>{t('settings.voice.idle.unit')}</span>
+            </div>
+            <span class="hint" id="voice-idle-hint">{t('settings.voice.idle.hint')}</span>
+          </div>
+          <div class="field">
+            <label for="voice-home">{t('settings.voice.home.label')}</label>
+            <input id="voice-home" class="input" type="text" placeholder={t('settings.voice.home.placeholder')} bind:value={draft.voiceHome} autocomplete="off" spellcheck="false" aria-describedby="voice-home-hint" />
+            <span class="hint" id="voice-home-hint">{t('settings.voice.home.hint')}</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- The named operators that sign room requests. The daemon signs with the default one and
+           every console can pick another from the list; each name is also an ACL participant, so
+           the help says it has to be in each room's ACL too. A refusal (bad name, duplicate,
+           empty list, default outside the list) arrives in the save bar verbatim. -->
+      <section class="card tile section" aria-labelledby="rooms-settings">
+        <div class="section-copy">
+          <h2 id="rooms-settings">{t('settings.rooms.title')}</h2>
+          <p class="muted">{t('settings.rooms.hint')}</p>
+        </div>
+        <div class="fields">
+          <div class="field">
+            <span class="roots-label" id="rooms-operators-label">{t('settings.rooms.operators.label')}</span>
+            <ul class="roots" aria-labelledby="rooms-operators-label">
+              {#each draft.intercomOperators as name (name)}
+                <li>
+                  <code title={name}>{name}</code>
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-sm roots-remove"
+                    disabled={draft.intercomOperators.length <= 1}
+                    aria-label={t('settings.rooms.operators.remove', { name })}
+                    title={t('settings.rooms.operators.remove', { name })}
+                    onclick={() => removeOperatorFromDraft(name)}>
+                    <Icon name="trash" size={14} />
+                  </button>
+                </li>
+              {/each}
+            </ul>
+            <label for="rooms-operator-add">{t('settings.rooms.operators.add.label')}</label>
+            <div class="unit">
+              <input
+                id="rooms-operator-add"
+                class="input"
+                type="text"
+                placeholder={t('settings.rooms.operators.add.placeholder')}
+                bind:value={operatorDraft}
+                autocomplete="off"
+                spellcheck="false"
+                maxlength="64"
+                aria-describedby="rooms-operators-hint"
+                onkeydown={(event) => {
+                  if (event.key !== 'Enter') return;
+                  event.preventDefault();
+                  addOperatorToDraft();
+                }} />
+              <button type="button" class="btn roots-add" onclick={addOperatorToDraft}>
+                <Icon name="plus" size={14} />{t('settings.rooms.operators.add.action')}
+              </button>
+            </div>
+            {#if operatorError}
+              <p class="hint warn" role="alert">{t(operatorError)}</p>
+            {/if}
+            <span class="hint" id="rooms-operators-hint">{t('settings.rooms.operators.hint')}</span>
+          </div>
+          <div class="field short">
+            <label for="rooms-default-operator">{t('settings.rooms.default.label')}</label>
+            <select id="rooms-default-operator" class="input" bind:value={draft.intercomOperator} aria-describedby="rooms-default-hint">
+              {#each draft.intercomOperators as name (name)}
+                <option value={name}>{name}</option>
+              {/each}
+            </select>
+            <span class="hint" id="rooms-default-hint">{t('settings.rooms.default.hint')}</span>
           </div>
         </div>
       </section>

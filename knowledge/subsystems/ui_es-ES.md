@@ -174,3 +174,4 @@ detección de `navigator.language`: el valor guardado es la única entrada.
 - [Fallback de túnel](../flows/tunnel-fallback_es-ES.md) — la política como secuencia
 - [Shims del túnel](../subsystems/tunnel-shims_es-ES.md) — lo que el transporte del túnel llama
 - [Protocolo](../subsystems/protocol_es-ES.md) — los mensajes que esto consume
+- [Salas](rooms_es-ES.md) — la página /rooms y sus endpoints del daemon

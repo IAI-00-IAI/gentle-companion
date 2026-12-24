@@ -156,6 +156,29 @@ pub struct Settings {
     /// sessions. Saved canonicalized; validated when saved.
     #[serde(default)]
     pub session_roots: Vec<String>,
+    /// Named gentle-intercom operators this daemon may act as. Each name is an ACL
+    /// participant; the CLI receives `--name <operator>`.
+    #[serde(default = "intercom_operators_default")]
+    pub intercom_operators: Vec<String>,
+    /// Active/default gentle-intercom operator when a request does not pass `?operator=`.
+    #[serde(default = "intercom_operator_default")]
+    pub intercom_operator: String,
+    /// Explicit voice root (`.../voice`, containing `models/` and `runtime/`); empty
+    /// auto-detects the gentle-shell config home candidates.
+    #[serde(default)]
+    pub voice_home: String,
+    /// Close the persistent voice helper after this many seconds without a request
+    /// (0 disables idle eviction; the model is reloaded on the next transcription).
+    #[serde(default)]
+    pub voice_helper_idle_seconds: u64,
+}
+
+fn intercom_operators_default() -> Vec<String> {
+    vec!["companion".to_string()]
+}
+
+fn intercom_operator_default() -> String {
+    "companion".to_string()
 }
 
 fn default_dialog_timeout_seconds() -> u64 { 600 }
@@ -163,7 +186,7 @@ fn default_max_managed_sessions() -> usize { 4 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { public_url: String::new(), pairing_ttl_minutes: 5, max_upload_mb: 25, allowed_upload_types: Vec::new(), bridge_enabled: true, tailcat_enabled: false, tailcat_address: String::new(), tailcat_port: 0, portal_enabled: false, relay_url: String::new(), portal_name: String::new(), portal_url: String::new(), allowed_origins: Vec::new(), ssh_enabled: false, ssh_host: String::new(), ssh_user: String::new(), ssh_port: 0, ssh_key_path: String::new(), ssh_remote_bind: String::new(), device_bind: String::new(), pairing_https: false, tls_self_signed: false, federation_enabled: federation_enabled_default(), federation_default_level: federation_default_level_default(), allow_headless_sessions: false, dialog_timeout_seconds: default_dialog_timeout_seconds(), max_managed_sessions: default_max_managed_sessions(), session_roots: Vec::new() }
+        Self { public_url: String::new(), pairing_ttl_minutes: 5, max_upload_mb: 25, allowed_upload_types: Vec::new(), bridge_enabled: true, tailcat_enabled: false, tailcat_address: String::new(), tailcat_port: 0, portal_enabled: false, relay_url: String::new(), portal_name: String::new(), portal_url: String::new(), allowed_origins: Vec::new(), ssh_enabled: false, ssh_host: String::new(), ssh_user: String::new(), ssh_port: 0, ssh_key_path: String::new(), ssh_remote_bind: String::new(), device_bind: String::new(), pairing_https: false, tls_self_signed: false, federation_enabled: federation_enabled_default(), federation_default_level: federation_default_level_default(), allow_headless_sessions: false, dialog_timeout_seconds: default_dialog_timeout_seconds(), max_managed_sessions: default_max_managed_sessions(), session_roots: Vec::new(), intercom_operators: intercom_operators_default(), intercom_operator: intercom_operator_default(), voice_home: String::new(), voice_helper_idle_seconds: 0 }
     }
 }
 
@@ -259,7 +282,16 @@ impl Settings {
         if !(1..=64).contains(&self.max_managed_sessions) {
             return Err("Max managed sessions must be between 1 and 64.".into());
         }
-        Ok(Settings { public_url, allowed_upload_types, device_bind, relay_url, portal_name, allowed_origins, ssh_host, ssh_user, ssh_remote_bind, ssh_key_path, ..self.clone() })
+        let (intercom_operators, intercom_operator) =
+            crate::intercom_rooms::validate_operators(&self.intercom_operators, &self.intercom_operator)?;
+        let voice_home = self.voice_home.trim().to_string();
+        if !voice_home.is_empty() && !std::path::Path::new(&voice_home).is_absolute() {
+            return Err("Voice home must be an absolute path.".into());
+        }
+        if self.voice_helper_idle_seconds > 86_400 {
+            return Err("Voice helper idle timeout must be at most 86400 seconds (0 disables it).".into());
+        }
+        Ok(Settings { public_url, allowed_upload_types, device_bind, relay_url, portal_name, allowed_origins, ssh_host, ssh_user, ssh_remote_bind, ssh_key_path, intercom_operators, intercom_operator, voice_home, ..self.clone() })
     }
 
     /// The inverse SSH tunnel's own rules, kept in a helper so `validate()` stays readable.

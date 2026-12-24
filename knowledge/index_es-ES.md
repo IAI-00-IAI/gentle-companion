@@ -40,6 +40,7 @@ teléfono como una app web real, alcanzable por la LAN o a través de un túnel 
 | [TLS](subsystems/tls_es-ES.md) | HTTPS optativo en puerto dedicado — tres modos, regla del wildcard, restricción de Firefox en Android, `/cert.pem` |
 | [Assets](subsystems/assets_es-ES.md) | SPA embebido, CSP, caché |
 | [UI](subsystems/ui_es-ES.md) | Rutas, máquina de estados de conexión, direct-first |
+| [Salas](subsystems/rooms_es-ES.md) | Salas de intercom: página /rooms, /api/rooms*, identidad de operador, actualizaciones en vivo, atribución |
 | [Shims del túnel](subsystems/tunnel-shims_es-ES.md) | Clientes HTTP/1.1 y RFC 6455 sobre el túnel |
 
 ## Flujos

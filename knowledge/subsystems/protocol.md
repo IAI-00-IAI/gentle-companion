@@ -106,3 +106,4 @@ back after a routine upgrade.
 - [Auth](../architecture/auth.md) — how the socket authenticates
 - [Live session flow](../flows/live-session.md) — the protocol in motion
 - [UI](../subsystems/ui.md) — how the client consumes it
+- [Rooms](rooms.md) — the rooms API and the `rooms.update` / `intercom.update` signals it relays

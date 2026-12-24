@@ -21,6 +21,7 @@ const source = runeModule('../ui/src/lib/companion.svelte.ts', '\nexport { Compa
   .replaceAll("'./format.ts'", JSON.stringify(new URL('../ui/src/lib/format.ts', import.meta.url).href))
   .replaceAll("'./usage.ts'", JSON.stringify(new URL('../ui/src/lib/usage.ts', import.meta.url).href))
   .replaceAll("'./model-controls.ts'", JSON.stringify(new URL('../ui/src/lib/model-controls.ts', import.meta.url).href))
+  .replaceAll("'./rooms.ts'", JSON.stringify(new URL('../ui/src/lib/rooms.ts', import.meta.url).href))
   .replaceAll("'./workspace-connection.ts'", JSON.stringify(new URL('../ui/src/lib/workspace-connection.ts', import.meta.url).href))
   .replaceAll("'./tailcat-tunnel.ts'", JSON.stringify(new URL('../ui/src/lib/tailcat-tunnel.ts', import.meta.url).href))
   .replaceAll("'./tailcat-transport.ts'", JSON.stringify(new URL('../ui/src/lib/tailcat-transport.ts', import.meta.url).href))

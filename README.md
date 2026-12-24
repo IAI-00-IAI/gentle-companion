@@ -26,7 +26,7 @@ Screenshots use demo sessions, not private conversation data, and are regenerate
 **Requirements:** Node **22.19+** — the same floor Gentle Shell 1.4.0 declares — and stable Rust only when
 you build from source; the npm package ships the daemon binary, so installing needs no toolchain.
 
-**Two packages, two versions, and neither is «the newer one».** Companion is **0.9.21**. The channel between
+**Two packages, two versions, and neither is «the newer one».** Companion is **0.9.22**. The channel between
 agents is **Gentle Intercom, 0.20.6**, on npm as `gentle-intercom` and in [its own
 repository](https://github.com/IAI-00-IAI/gentle-intercom); its README carries the install line and the
 requirement for correlated answers: **both ends need 0.20.3 or newer**. Separate releases, separate
@@ -39,8 +39,8 @@ nothing of you.
 
     gentle-shell install npm:gentle-companion
 
-**Both packages are on the npm registry.** `npm:gentle-companion` resolves to **0.9.21**, and the line below
-installs that same 0.9.21 from the repository, which is where the tag lives:
+**Both packages are on the npm registry.** `npm:gentle-companion` resolves to **0.9.22**, and the line below
+installs that same 0.9.22 from the repository, which is where the tag lives:
 
     gentle-shell install git:github.com/IAI-00-IAI/gentle-companion
 
@@ -235,6 +235,26 @@ Dialogs from other extensions (`ctx.ui.select`, `ctx.ui.confirm`, `ctx.ui.input`
 Other `ctx.ui.custom` components are mirrored in a terminal-style popup, including custom slash-command screens. ANSI colors and selection highlighting are preserved inside a clay-styled, vertically and horizontally scrollable viewer. Text-size controls and view-scroll buttons make long or wide screens easier to read; separate navigation controls and expandable extra keys operate the original component. The input bar stays available while the popup body scrolls, and unsent text is retained if the connection drops. Enter submits according to the extension's keybindings; Close sends Escape so the component supplies its own cancellation result. Components that ignore Escape may remain open. Local completion closes the companion view, and pending frames survive browser reconnects. Ending sharing stops mirroring without closing the local component.
 
 Custom popups use the local terminal's rendered width (scroll horizontally on narrow screens), not an independently resized terminal. Mouse-only interactions, terminal images, and direct terminal I/O are not mirrored. RPC automation sessions cannot mirror custom terminal components because Gentle Shell does not create them in RPC mode. `ctx.ui.editor` remains terminal-only.
+
+## Rooms (`/rooms`)
+
+A **Rooms** page sits in the navigation (local console and paired devices; not admin-only) and is Companion's view of intercom rooms. The daemon drives gentle-intercom through its CLI — `gentle-intercom room … --name <operator> --json` (contract: `docs/rooms-cli-contract.md` in gentle-intercom) — and exposes `/api/rooms*` on both surfaces. There is no 403 for rooms: access is decided by each room's ACL per operator, and the daemon relays its errors verbatim.
+
+- **Rooms list**: collapses from the title with an unread badge; one panel with a three-area header and the room log.
+- **Log**: cards per entry type — message, proposal, decision — with topic, reply-to, base, supersedes (struck through), `vía #room`, load older entries / jump to recent, and a toast when a decision is recorded.
+- **Composer**: entry type (message / proposal / decision), topic, reply-to, supersedes, base; **New room** (the first join creates it with the operator as admin), **Leave room**, and **Participants** — the ACL list with levels `read | comment | propose | decide | admin`. Only an admin changes a level or grants/revokes; the last admin is protected (error `room_last_admin`).
+- **Participants (ACL)**: each row carries a resolved-status chip — `connected as …`, `offline`, `federated`, `link` or `unknown` — and a kind chip (operator / session / federated / external); `GET /api/rooms/{room}/acl` returns `resolved` per entry. Granting to an unknown participant is a 200 with a non-blocking `warning` shown as an amber notice (verbatim); revoke and GET carry no warning. A **Known participant** picker offers the configured operators and known sessions plus `Other…` to paste an id, with hints for whether the typed value matches a known kind.
+- **Participant identities**: an ACL entry accepts the session's long UUID, the full session name or its alias (case-insensitive), an operator name (for example `companion`), or `<id>@fed:<fp8>` for a federated participant. A short 8-hex id does not work. `grant` does not check that the participant exists: a mistyped entry grants nobody until that name or id exists (revoke it if it was a mistake) — there is no catch-all `human` entry — and renaming a session invalidates an entry granted by the old name.
+- **Operator**: configured in **Settings → Rooms** — the operator list `intercomOperators` (add/remove; 1-64 of `[A-Za-z0-9._-]`, no duplicates, never empty) and the default operator `intercomOperator` (a select over that list; default `companion`) — plus an active-operator selector on the rooms page. Saving broadcasts `intercom.update`, so the selector and the known-participant list refresh. The operator is an **identity, not a credential**, and must also be in the room's ACL to read or write there.
+- **Live**: `rooms.update` arrives over the WebSocket, with an 8-second poller as fallback.
+- **Room links** (local rooms only): **Links** in the room header opens a dialog with the room's local links — `from`, level `comment | propose | decide`, optional `kinds` and `topics` filters — with **Link** and **Remove link**. The broker requires **admin** for every link operation, listing included, and answers `E_ROOM_FORBIDDEN` (403) otherwise. The daemon API is `GET/PUT /api/rooms/{room}/links?operator=` with `{action: "link", from, level, kinds?, topics?}` or `{action: "unlink", from}`, and returns `{room, links}`; entries forwarded through a link keep showing `vía #room` (their `origin`).
+
+Every entry is signed: `operator · console` when the console writes it, `operator · vía <device name>` when a paired device does (`RoomEntry.via`; device requests pass `--via-device` and the body cannot fake `via`). Federated rooms are not listed in Companion yet; local room links can be shown with `origin`.
+
+### Voice input (rooms)
+
+When the optional voice stack is installed, the composer shows a **microphone** button — only if `GET /api/voice/status` reports `installed: true` (the Parakeet/sherpa-onnx model gentle-shell installs under `~/.gentle-shell/gentle-ai/voice`). Recording happens in the browser with WebAudio (up to 60 s, Esc cancels); the PCM audio (16 kHz) is uploaded to `POST /api/voice/transcribe` and the transcript is inserted into the draft, never sent. Errors: `voice_not_installed` 409, `voice_audio_empty` 400, `voice_invalid_audio` 400, `voice_too_long` 413, `voice_busy` 429, `voice_timeout` 504, `voice_transcription_failed` 502; the client gives up at 125 s. A persistent helper keeps the model loaded between requests: the first transcription loads it (about 7 s), the next ones take about 2 s for 5 s of audio (about 19 s each before). `voiceHelperIdleSeconds` (u64, default `0` = disabled, range 0..86400) closes the helper after that many seconds without a transcription so the next request relaunches the model (slower): the latency/RAM trade-off is yours to set.
+
 
 ## Refreshing your workspace
 
@@ -540,11 +560,12 @@ The **Settings → General** page provides appearance and device permissions on 
 | Largest file | 25 MB | 1 to 100 MB per upload. |
 | Allowed file types | any | Optional MIME allowlist such as `image/*, application/pdf`. Uploads outside it get HTTP 415. |
 | Bridge | on | Lets devices open agent-mentioned localhost servers and fetch agent-mentioned files after a prompt. Off also ends open bridge links. |
-
+| `intercomOperators` / `intercomOperator` | companion | Settings → Rooms: the operator identities the console can use and which one is active. |
 | `allowHeadlessSessions` | off | Lets a paired device reactivate or resume a session as an RPC headless process. The local console always can. |
 | `dialogTimeoutSeconds` | 600 | Timer for dialogs in headless sessions; `0` disables it. |
 | `maxManagedSessions` | 4 | Cap on daemon-managed (resumed or created) sessions. |
 | `sessionRoots` | empty | Allowlist of roots where `POST /api/sessions` may create a session; empty means creation is disabled. |
+| `voiceHelperIdleSeconds` | 0 | Idle timeout for the persistent voice helper (u64, 0..86400); `0` keeps it alive forever, `> 0` closes it after that many seconds without a transcription and the next one reloads the model (slower). |
 
 It also shows the daemon version, both addresses, and where settings and session files are stored.
 
@@ -658,6 +679,7 @@ A single-page SvelteKit app, embedded in the daemon binary:
 | Overview | everyone | Dot-field hero, live counts, sessions that need your answer, a labeled live-session table, and a spaced onboarding/help panel with Claymorphism actions |
 | Sessions | everyone | Searchable, filterable full-width session rows (Working / Waiting / Ended); the whole row opens the session, the status badge sits top-right, and ended sessions offer a safe Archive action. Paired devices only see shared sessions |
 | Session detail | everyone | Activity-first transcript with Markdown, highlighted code, Mermaid diagrams, collapsible tool output/thinking and question sheets. Compact header and navigation leave more space for the shell. The expanding composer includes Auto/Plan selection, attachment previews and a full-width labeled Send/Steer action; Plan uses the existing `/plan` command, not an agent permission setting. The top-right session menu opens Shared files, Changes and Archive session. The session header shows a status dot; clicking its title reveals status and session metadata. Changes offers worktree selection, staged/unstaged counts, a filename filter, and a file picker with previous/next navigation. Files without previews remain listed; selecting a file resets patch scrolling |
+| Rooms | everyone | Intercom rooms: the list with unread badge, the log of messages/proposals/decisions, the composer and participants (ACL), voice input in the composer |
 | Devices | local console only | Pairing, connection status, disconnect and revoke |
 | Settings | everyone | Theme, notification and camera permissions; on the console also daemon settings with a save bar that appears only for unsaved edits |
 | Help, Privacy, Terms | everyone | Setup stepper, commands, tools, troubleshooting; data handling; terms of use. Help is opened from the Overview |
@@ -744,7 +766,7 @@ Clone the repository, then:
 
 `npm run serve` builds the embedded Svelte UI and starts the Rust daemon in the foreground. It prints:
 
-      Gentle Companion v0.9.21
+      Gentle Companion v0.9.22
 
       Console          http://127.0.0.1:43721
       Paired devices   http://127.0.0.1:43722
@@ -834,7 +856,9 @@ The design follows a few non-negotiable rules:
 
 ## Changes
 
-**New in 0.9.21:** **handoff to a TUI**. A managed session can hand itself back to a real terminal: `POST /api/sessions/{id}/handoff` (local console only; a paired device gets 403) stops the RPC process cleanly, releases `session.managed` and its lock, and returns `{sessionId, outcome: "handed_off", command: "gentle-shell --session <path>", cwd, name?}` (refusals `409 not_managed`, `409 process_alive`, `404 not_found`, `404 no_session_file`, `502 terminate_failed`, `400 bad_request`). The session-detail menu offers **Open in TUI** when the session is managed and the console is local: it confirms, shows the command and cwd with a copy button, and once that TUI closes the session is `ended` and can be resumed again. Device capabilities are now live: a device reads its `sessionsCreate` and `allowHeadlessSessions` from `/api/context` at boot and the daemon sends it a targeted `resync` when they change, so **Reactivate / Terminate / New session** enable or disable without reload; the reason a device cannot open or resume sessions is a full-width notice under the Sessions header.
+**New in 0.9.22:** **rooms**. The console gains a **Rooms** page (`/rooms`, in the navigation on console and paired devices, not admin-only): the rooms list collapses from the title with an unread badge, and each room is one panel with a three-area header and a log of cards by entry type — message, proposal, decision — with topic, reply-to, base, supersedes (struck through), `vía #room`, load older / jump to recent, and a toast when a decision is recorded. The composer picks type, topic, reply-to, supersedes and base; **New room** creates it on first join (operator as admin) and **Participants** manages the ACL (`read | comment | propose | decide | admin`; only admins change it, the last admin is protected by `room_last_admin`). The operator is configurable in **Settings → Rooms** (`intercomOperators` / `intercomOperator`, default `companion`). The daemon drives gentle-intercom through `gentle-intercom room … --name <operator> --json` (contract in gentle-intercom's `docs/rooms-cli-contract.md`) and exposes `/api/rooms*`; access is the per-room ACL per operator, with `rooms.update` over the WebSocket plus an 8-second poller. Entries are signed `operator · console` or `operator · vía <device>` (`RoomEntry.via`; device requests pass `--via-device`, the body cannot fake `via`). The composer offers **voice input** when the Parakeet/sherpa-onnx model is installed: browser WebAudio recording (up to 60 s, Esc cancels) uploaded as 16 kHz PCM to `POST /api/voice/transcribe`, the transcript inserted in the draft without sending, and a persistent helper keeps the model loaded (~7 s first, ~2 s then vs ~19 s before). Federated rooms are not listed yet. Local room links (admin-only, including listing) and the voice helper idle shutdown (`voiceHelperIdleSeconds`, off by default) complete the batch.
+
+**In 0.9.21:** **handoff to a TUI**. A managed session can hand itself back to a real terminal: `POST /api/sessions/{id}/handoff` (local console only; a paired device gets 403) stops the RPC process cleanly, releases `session.managed` and its lock, and returns `{sessionId, outcome: "handed_off", command: "gentle-shell --session <path>", cwd, name?}` (refusals `409 not_managed`, `409 process_alive`, `404 not_found`, `404 no_session_file`, `502 terminate_failed`, `400 bad_request`). The session-detail menu offers **Open in TUI** when the session is managed and the console is local: it confirms, shows the command and cwd with a copy button, and once that TUI closes the session is `ended` and can be resumed again. Device capabilities are now live: a device reads its `sessionsCreate` and `allowHeadlessSessions` from `/api/context` at boot and the daemon sends it a targeted `resync` when they change, so **Reactivate / Terminate / New session** enable or disable without reload; the reason a device cannot open or resume sessions is a full-width notice under the Sessions header.
 
 **In 0.9.20:** **session lifecycle**. Sessions report one of six statuses — `active`, `idle`, `sharing_off`, `reconnecting`, `disconnected_live`, `ended` — and only `ended` blocks or archives; a lost WebSocket for more than 30 seconds while Pi is alive is `disconnected_live`, not a finished session. A dormant `sharing_off` session can be **reactivated** from the console (`POST /api/sessions/{id}/reactivate`: RPC headless session with `GENTLE_COMPANION_SHARE=1`, pid guard + lockfile, `maxManagedSessions`), a managed one **terminated** (`POST /api/sessions/{id}/terminate`), and managed sessions resume after a daemon restart (`session.managed` in the snapshot; `allowHeadlessSessions` default off, `dialogTimeoutSeconds` default 600, 0 disables). A client can create a **new session** with `POST /api/sessions {cwd, name?, model?, prompt?}` behind `sessionRoots` (empty = disabled), `maxManagedSessions` (4) and the per-device `sessionsCreate` capability. **Per-session device access** (`GET/PUT /api/sessions/{id}/devices`: `all` or selected devices; empty = console only) covers device routes, WebSockets and bridge tokens (404 if denied; `session.removed` on revoke; resync when granted). The **design canvas** renders embedded in the bridge preview instead of another tab (no `frame-ancestors` in the bridge CSP, the sandbox stays; the shim survives `replaceState`), extension command notices reach the feed as a **Command** entry (`command.notice`), the daemon and bridge negotiate a `settings` feature so old bridges keep working and an unknown message never breaks the socket, `/reload` no longer marks a session `ended`, the Spanish UI is neutral (`tú`, no voseo), and `npm run check:readme` compares the READMEs' version claims with `package.json` before tagging.
 

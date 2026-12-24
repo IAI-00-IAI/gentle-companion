@@ -4,6 +4,7 @@ import { activityCursorParam, adoptActivityCursor } from './activity-cursor.ts';
 import { sortSessions } from './format.ts';
 import { retainUsageSnapshots, type UsageSnapshot } from './usage.ts';
 import { commandReceipt, type CommandReceipt } from './model-controls.ts';
+import { intercomContext } from './rooms.ts';
 import { toasts } from './toast.svelte.ts';
 import { LiveConnection, type Connection, type LiveSocket } from './connection.ts';
 export type { Connection } from './connection.ts';
@@ -53,6 +54,10 @@ class Companion {
   bootError = $state('');
   connectionError = $state('');
   uploadPolicy = $state<UploadPolicy>({ maxUploadMb: 25, allowedUploadTypes: [] });
+  /** What this console knows about intercom: whether it answers and which named operators exist. */
+  intercomAvailable = $state(false);
+  intercomOperators = $state<string[]>([]);
+  intercomOperator = $state('');
   remote = $state(false);
   /** Whether this surface may open/resume sessions: the device's capability, always true locally. */
   sessionsCreate = $state(true);
@@ -316,7 +321,7 @@ class Companion {
       const contextHeaders: RequestInit = storedToken
         ? { headers: { authorization: 'Bearer ' + storedToken } }
         : {};
-      const context = await workspaceRequest<{ remote: boolean; version: string; uploadPolicy?: UploadPolicy; tailcatStatus?: TailcatStatus; httpsPort?: number; sessionsCreate?: boolean; allowHeadlessSessions?: boolean }>('/api/context', contextHeaders, undefined, 'json', this.effectiveTransport());
+      const context = await workspaceRequest<{ remote: boolean; version: string; uploadPolicy?: UploadPolicy; tailcatStatus?: TailcatStatus; httpsPort?: number; sessionsCreate?: boolean; allowHeadlessSessions?: boolean; intercom?: unknown }>('/api/context', contextHeaders, undefined, 'json', this.effectiveTransport());
       if (this.directUsable === false && tunnelConfig()) {
         // Tunnel worked: re-probe direct on the next boot (the phone may have moved).
         this.directUsable = null;
@@ -326,6 +331,7 @@ class Companion {
         throw new WorkspaceConnectionError('This address is not responding as a Gentle Companion workspace. Check the current tunnel URL.');
       }
       this.setUploadPolicy(context.uploadPolicy);
+      this.applyIntercom(context.intercom);
       this.remote = context.remote;
       // Absent means an older daemon that did not gate anything: do not disable the controls.
       this.sessionsCreate = context.sessionsCreate !== false;
@@ -584,11 +590,20 @@ class Companion {
   }
 
   async refreshUploadPolicy() {
-    const context = await this.request<{ uploadPolicy?: UploadPolicy; sessionsCreate?: boolean; allowHeadlessSessions?: boolean }>('/api/context');
+    const context = await this.request<{ uploadPolicy?: UploadPolicy; sessionsCreate?: boolean; allowHeadlessSessions?: boolean; intercom?: unknown }>('/api/context');
     this.setUploadPolicy(context.uploadPolicy);
     if (typeof context.sessionsCreate === 'boolean') this.sessionsCreate = context.sessionsCreate;
     if (typeof context.allowHeadlessSessions === 'boolean') this.allowHeadlessSessions = context.allowHeadlessSessions;
+    this.applyIntercom(context.intercom);
     return this.uploadPolicy;
+  }
+
+  /** The context is the source for intercom; the daemon only signals changes (`intercom.update`). */
+  private applyIntercom(raw: unknown) {
+    const context = intercomContext(raw);
+    this.intercomAvailable = context.available;
+    this.intercomOperators = context.operators;
+    this.intercomOperator = context.defaultOperator;
   }
 
   async refreshFiles(sessionId: string) {
@@ -660,6 +675,8 @@ class Companion {
   onFederatedEvent?: (frame: { peer: string; session: string; message: unknown }) => void;
   /** Observer for a federated channel that closed, with the reason the daemon gave. */
   onFederatedClosed?: (frame: { peer: string; session: string; reason: string }) => void;
+  /** Observer for `rooms.update`: a signal with no content, the rooms page re-reads with its operator. */
+  onRoomsUpdate?: () => void;
 
   private handle(message: any) {
     switch (message.type) {
@@ -721,6 +738,16 @@ class Companion {
           void this.refreshDevices().catch(() => {});
           void this.refreshUploadPolicy().catch(() => {});
         }, 150);
+        break;
+      case 'intercom.update':
+        // The daemon announces that the named operators (or the default) changed; the context is
+        // the source, so re-read it. Coalesced with the same timer `devices.update` uses.
+        void this.refreshUploadPolicy().catch(() => {});
+        break;
+      case 'rooms.update':
+        // Signal only: the daemon never broadcasts entry content (that would cross ACLs). The
+        // rooms page re-reads with the operator it has selected.
+        this.onRoomsUpdate?.();
         break;
       case 'tailcat.update':
         const status = message.status as TailcatStatus;

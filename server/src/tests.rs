@@ -10577,3 +10577,1419 @@ async fn changing_device_capability_notifies_the_affected_device_over_ws() {
     assert_eq!(next_matching(&mut device, |v| v["type"] == "resync").await["type"], "resync");
     assert_no_frame(&mut other, 150, |v| v["type"] == "resync" || v["type"] == "devices.update").await;
 }
+
+// ------------------------------------------------------- Intercom rooms F1
+
+#[cfg(unix)]
+fn write_intercom_fake_cli(dir: &FsPath) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
+    std::fs::create_dir_all(dir).unwrap();
+    let script = dir.join("fake-gentle-intercom.sh");
+    let args = dir.join("args.txt");
+    let envs = dir.join("env.txt");
+    let response = dir.join("response.json");
+    let sleep = dir.join("sleep");
+    let content = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\nprintf 'PI=%s\\nSCOPE=%s\\n' \"${{PI_CODING_AGENT_DIR-<unset>}}\" \"${{GENTLE_INTERCOM_SCOPE_ID-<unset>}}\" >> '{}'\nif [ -f '{}' ]; then /bin/sleep 1; fi\n/bin/cat '{}'\n",
+        args.display(), envs.display(), sleep.display(), response.display()
+    );
+    std::fs::write(&script, content).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (script, args, envs, response, sleep)
+}
+
+#[cfg(unix)]
+fn read_fake_args(path: &FsPath) -> Vec<String> {
+    std::fs::read_to_string(path).unwrap_or_default().lines().map(str::to_string).collect()
+}
+
+#[cfg(unix)]
+fn write_fake_response(path: &FsPath, value: serde_json::Value) {
+    std::fs::write(path, value.to_string()).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn intercom_settings_context_and_updates_are_exposed() {
+    let _env = EnvGuard::lock(&["GENTLE_INTERCOM_CLI", "GENTLE_PI_AGENT_HOME", "PI_CODING_AGENT_DIR", "GENTLE_INTERCOM_SCOPE_ID"]);
+    let dir = scratch("intercom-context");
+    let (script, _args, _envs, _response, _sleep) = write_intercom_fake_cli(&dir);
+    let agent = dir.join("agent");
+    std::fs::create_dir_all(agent.join("gentle-intercom")).unwrap();
+    let broker_socket = agent.join("gentle-intercom").join("broker.sock");
+    std::fs::write(&broker_socket, "").unwrap();
+    unsafe {
+        std::env::set_var("GENTLE_INTERCOM_CLI", &script);
+        std::env::set_var("PI_CODING_AGENT_DIR", &agent);
+        std::env::remove_var("GENTLE_PI_AGENT_HOME");
+    }
+    let state = test_state();
+    let local = local_router(state.clone());
+
+    let (status, body) = call(&local, get("/api/context", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let context: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(context["intercom"]["available"], true);
+    assert_eq!(context["intercom"]["operators"], json!(["companion"]));
+    assert_eq!(context["intercom"]["defaultOperator"], "companion");
+
+    std::fs::remove_file(&broker_socket).unwrap();
+    let (_, body) = call(&local, get("/api/context", Some(CONSOLE_ORIGIN), None)).await;
+    let context: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(context["intercom"]["available"], false, "missing broker socket makes intercom unavailable");
+    std::fs::write(&broker_socket, "").unwrap();
+
+    let (status, body) = call(&local, put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({
+        "intercomOperators": ["companion", "alice"], "intercomOperator": "alice"
+    }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let saved: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(saved["settings"]["intercomOperators"], json!(["companion", "alice"]));
+    assert_eq!(saved["settings"]["intercomOperator"], "alice");
+    let (_, body) = call(&local, get("/api/context", Some(CONSOLE_ORIGIN), None)).await;
+    let context: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(context["intercom"]["operators"], json!(["companion", "alice"]));
+    assert_eq!(context["intercom"]["defaultOperator"], "alice");
+    let (device_id, token) = pair(&state).await;
+    let remote = remote_router(state.clone());
+    let (_, body) = call(&remote, get("/api/context", Some(DEVICE_ORIGIN), Some(&token))).await;
+    let remote_context: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(remote_context["intercom"]["available"], true);
+    assert_eq!(remote_context["intercom"]["operators"], json!(["companion", "alice"]));
+    assert_eq!(remote_context["intercom"]["defaultOperator"], "alice");
+
+    for invalid in [
+        json!({"intercomOperators": []}),
+        json!({"intercomOperators": ["bad name"]}),
+        json!({"intercomOperators": ["a", "a"]}),
+        json!({"intercomOperator": "ghost"}),
+        json!({"intercomOperators": ["companion"]}),
+    ] {
+        let (status, body) = call(&local, put_json("/api/settings", Some(CONSOLE_ORIGIN), invalid.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}: {body}");
+    }
+
+    // Changing the active operator notifies both console and device sockets.
+    let console_address = serve(local.clone()).await;
+    let device_address = serve(remote).await;
+    let mut console_ws = ws_connect(console_address, "/ws/browser", Some(CONSOLE_ORIGIN), None).await.unwrap();
+    next_matching(&mut console_ws, |v| v["type"] == "resync").await;
+    let proto = format!("pi-companion, token.{token}");
+    let mut device_ws = ws_connect(device_address, "/ws/browser", Some(DEVICE_ORIGIN), Some(&proto)).await.unwrap();
+    next_matching(&mut device_ws, |v| v["type"] == "resync").await;
+    let (status, body) = call(&local, put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({"intercomOperator": "companion"}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    next_matching(&mut console_ws, |v| v["type"] == "intercom.update").await;
+    next_matching(&mut device_ws, |v| v["type"] == "intercom.update").await;
+    assert!(visible_to_device(&state, &json!({"type": "rooms.update"}), Some(&device_id)).await);
+    assert!(!visible_to_device(&state, &json!({"type": "session.update", "sessionId": "not-shared"}), Some(&device_id)).await);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn intercom_rooms_reads_on_console_and_device_and_maps_cli_errors() {
+    let _env = EnvGuard::lock(&["GENTLE_INTERCOM_CLI", "GENTLE_PI_AGENT_HOME", "PI_CODING_AGENT_DIR", "GENTLE_INTERCOM_SCOPE_ID"]);
+    let dir = scratch("intercom-read");
+    let (script, args, envs, response, _sleep) = write_intercom_fake_cli(&dir);
+    let agent = dir.join("agent");
+    std::fs::create_dir_all(&agent).unwrap();
+    unsafe {
+        std::env::set_var("GENTLE_INTERCOM_CLI", &script);
+        std::env::set_var("PI_CODING_AGENT_DIR", &agent);
+        std::env::set_var("GENTLE_INTERCOM_SCOPE_ID", "scope-7");
+        std::env::remove_var("GENTLE_PI_AGENT_HOME");
+    }
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+    let (status, body) = call(&local, put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({
+        "intercomOperators": ["companion", "alice"], "intercomOperator": "companion"
+    }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (device_id, token) = pair(&state).await;
+    let _ = device_id;
+
+    write_fake_response(&response, json!({"ok": true, "rooms": [{"room": "design", "members": 2, "lastSeq": 7}]}));
+    let (status, body) = call(&local, get("/api/rooms", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!({"rooms": [{"room": "design", "members": 2, "lastSeq": 7}]}));
+    assert_eq!(read_fake_args(&args), vec!["room", "list", "--name", "companion", "--json"]);
+    let env_log = std::fs::read_to_string(&envs).unwrap();
+    assert!(env_log.contains(&format!("PI={}", agent.display())), "{env_log}");
+    assert!(env_log.contains("SCOPE=scope-7"), "{env_log}");
+
+    std::fs::write(&args, "").unwrap();
+    let (status, body) = call(&local, get("/api/rooms?operator=alice", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(read_fake_args(&args), vec!["room", "list", "--name", "alice", "--json"]);
+
+    write_fake_response(&response, json!({
+        "ok": true, "room": "design",
+        "entries": [{"seq": 1, "id": "e1", "kind": "message", "from": {"id": "alice"}, "ts": 1, "text": "hi"}],
+        "nextSeq": 1
+    }));
+    std::fs::write(&args, "").unwrap();
+    let (status, body) = call(&local, get("/api/rooms/design/entries?since=5&limit=20&operator=alice", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let entries: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(entries["room"], "design");
+    assert_eq!(entries["entries"][0]["id"], "e1");
+    assert_eq!(entries["nextSeq"], 1);
+    assert_eq!(read_fake_args(&args), vec!["room", "read", "design", "--since", "5", "--limit", "20", "--name", "alice", "--json"]);
+
+    // Device routes use the same handlers and device auth, without a 403 for rooms.
+    let (status, body) = call(&remote, get("/api/rooms?operator=alice", Some(DEVICE_ORIGIN), Some(&token))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(&remote, get("/api/rooms/design/entries?operator=companion", Some(DEVICE_ORIGIN), Some(&token))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _) = call(&remote, get("/api/rooms", Some(DEVICE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = call(&remote, get("/api/rooms", Some(DEVICE_ORIGIN), Some("unknown"))).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Query validation and unknown operator.
+    for path in [
+        "/api/rooms/design/entries?limit=0",
+        "/api/rooms/design/entries?limit=201",
+        "/api/rooms/design/entries?since=abc",
+        "/api/rooms/-bad/entries",
+    ] {
+        let (status, body) = call(&local, get(path, Some(CONSOLE_ORIGIN), None)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["outcome"], "bad_request");
+    }
+    let (status, body) = call(&local, get("/api/rooms?operator=ghost", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let unknown_operator: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(unknown_operator["outcome"], "operator_not_configured");
+    assert_eq!(unknown_operator["code"], "operator_not_configured");
+
+    // CLI errors keep their code and error message verbatim.
+    let error_cases = [
+        ("E_ROOM_FORBIDDEN", StatusCode::FORBIDDEN, "room_forbidden", "Room \"design\" is not granted to companion"),
+        ("E_ROOM_NOT_FOUND", StatusCode::NOT_FOUND, "room_not_found", "Room \"design\" does not exist; join it first"),
+        ("E_ROOM_INVALID", StatusCode::BAD_REQUEST, "room_invalid", "room_post needs entryId"),
+        ("E_ROOM_REF", StatusCode::BAD_REQUEST, "room_invalid", "replyTo must name an entry in this room"),
+        ("E_USAGE", StatusCode::BAD_REQUEST, "room_invalid", "room needs an op"),
+        ("E_INVALID", StatusCode::BAD_REQUEST, "room_invalid", "invalid value"),
+        ("E_ROOM_DUPLICATE", StatusCode::CONFLICT, "room_duplicate", "entryId already used"),
+        ("E_ROOM_LAST_ADMIN", StatusCode::CONFLICT, "room_last_admin", "cannot remove the last admin"),
+        ("E_ROOM_REFUSED", StatusCode::CONFLICT, "room_refused", "room post refused"),
+        ("E_ROOM_UNSUPPORTED", StatusCode::NOT_IMPLEMENTED, "room_unsupported", "this client does not support rooms"),
+        ("E_CONNECTION", StatusCode::SERVICE_UNAVAILABLE, "intercom_unavailable", "cannot reach the local intercom broker: boom"),
+        ("E_WEIRD", StatusCode::BAD_GATEWAY, "intercom_failed", "weird failure"),
+    ];
+    for (code, expected_status, expected_outcome, message) in error_cases {
+        write_fake_response(&response, json!({"ok": false, "code": code, "error": message}));
+        let (status, body) = call(&local, get("/api/rooms", Some(CONSOLE_ORIGIN), None)).await;
+        assert_eq!(status, expected_status, "{code}: {body}");
+        let error: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(error["outcome"], expected_outcome);
+        assert_eq!(error["code"], code);
+        assert_eq!(error["message"], message);
+    }
+
+    // When neither explicit agent env is set, PI_CODING_AGENT_DIR is omitted so the CLI
+    // keeps its own default (~/.gentle-shell/agent).
+    unsafe {
+        std::env::remove_var("PI_CODING_AGENT_DIR");
+        std::env::remove_var("GENTLE_PI_AGENT_HOME");
+    }
+    std::fs::write(&envs, "").unwrap();
+    write_fake_response(&response, json!({"ok": true, "rooms": []}));
+    let (status, body) = call(&local, get("/api/rooms", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let env_log = std::fs::read_to_string(&envs).unwrap();
+    assert!(env_log.contains("PI=<unset>"), "{env_log}");
+
+    // Missing CLI (explicit override is authoritative) surfaces as unavailable.
+    unsafe { std::env::set_var("GENTLE_INTERCOM_CLI", dir.join("missing-cli")); }
+    let (status, body) = call(&local, get("/api/rooms", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let error: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(error["outcome"], "intercom_unavailable");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn intercom_cli_timeout_and_room_polling_signal_both_surfaces() {
+    let _env = EnvGuard::lock(&["GENTLE_INTERCOM_CLI", "GENTLE_PI_AGENT_HOME", "PI_CODING_AGENT_DIR", "GENTLE_INTERCOM_SCOPE_ID"]);
+    let dir = scratch("intercom-poll");
+    let (script, _args, _envs, response, sleep) = write_intercom_fake_cli(&dir);
+    unsafe {
+        std::env::set_var("GENTLE_INTERCOM_CLI", &script);
+        std::env::remove_var("GENTLE_PI_AGENT_HOME");
+        std::env::remove_var("PI_CODING_AGENT_DIR");
+    }
+
+    std::fs::write(&sleep, "").unwrap();
+    let lock = tokio::sync::Mutex::new(());
+    let started = std::time::Instant::now();
+    let timed_out = crate::intercom_rooms::run_room_cli_with_timeout(
+        &lock, "companion", &["list".to_string()], Duration::from_millis(100)
+    ).await.unwrap_err();
+    assert_eq!(timed_out.status, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(timed_out.outcome, "intercom_timeout");
+    assert!(started.elapsed() < Duration::from_millis(900));
+    std::fs::remove_file(&sleep).unwrap();
+
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+    let (device_id, token) = pair(&state).await;
+    let console_address = serve(local).await;
+    let device_address = serve(remote).await;
+    let mut console_ws = ws_connect(console_address, "/ws/browser", Some(CONSOLE_ORIGIN), None).await.unwrap();
+    next_matching(&mut console_ws, |v| v["type"] == "resync").await;
+    let proto = format!("pi-companion, token.{token}");
+    let mut device_ws = ws_connect(device_address, "/ws/browser", Some(DEVICE_ORIGIN), Some(&proto)).await.unwrap();
+    next_matching(&mut device_ws, |v| v["type"] == "resync").await;
+
+    write_fake_response(&response, json!({"ok": true, "rooms": [{"room": "design", "members": 2, "lastSeq": 1}]}));
+    let mut last = std::collections::HashMap::new();
+    assert!(crate::intercom_rooms::poll_once(&state, &mut last).await);
+    next_matching(&mut console_ws, |v| v["type"] == "rooms.update").await;
+    next_matching(&mut device_ws, |v| v["type"] == "rooms.update").await;
+
+    write_fake_response(&response, json!({"ok": true, "rooms": [{"room": "design", "members": 2, "lastSeq": 2}]}));
+    assert!(crate::intercom_rooms::poll_once(&state, &mut last).await);
+    next_matching(&mut console_ws, |v| v["type"] == "rooms.update").await;
+    next_matching(&mut device_ws, |v| v["type"] == "rooms.update").await;
+
+    assert!(!crate::intercom_rooms::poll_once(&state, &mut last).await);
+    assert_no_frame(&mut console_ws, 150, |v| v["type"] == "rooms.update").await;
+    assert_no_frame(&mut device_ws, 150, |v| v["type"] == "rooms.update").await;
+    assert!(visible_to_device(&state, &json!({"type": "intercom.update"}), Some(&device_id)).await);
+    assert!(visible_to_device(&state, &json!({"type": "rooms.update"}), Some(&device_id)).await);
+    assert!(!visible_to_device(&state, &json!({"type": "session.update", "sessionId": "not-shared"}), Some(&device_id)).await);
+}
+
+
+#[cfg(unix)]
+#[tokio::test]
+async fn intercom_cli_resolves_from_the_agent_home_install() {
+    let _env = EnvGuard::lock(&["GENTLE_INTERCOM_CLI", "GENTLE_PI_AGENT_HOME", "PI_CODING_AGENT_DIR", "GENTLE_INTERCOM_SCOPE_ID"]);
+    let dir = scratch("intercom-agent-home");
+    let (script, args, _envs, response, _sleep) = write_intercom_fake_cli(&dir);
+    let agent = dir.join("agent");
+    let bin = agent.join("npm/node_modules/.bin/gentle-intercom");
+    std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(agent.join("gentle-intercom")).unwrap();
+    std::fs::write(agent.join("gentle-intercom").join("broker.sock"), "").unwrap();
+    std::fs::copy(&script, &bin).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    unsafe {
+        std::env::remove_var("GENTLE_INTERCOM_CLI");
+        std::env::set_var("PI_CODING_AGENT_DIR", &agent);
+        std::env::remove_var("GENTLE_PI_AGENT_HOME");
+    }
+    let state = test_state();
+    let local = local_router(state.clone());
+    write_fake_response(&response, json!({"ok": true, "rooms": [{"room": "agent-room", "members": 1, "lastSeq": 0}]}));
+    let (status, body) = call(&local, get("/api/rooms", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(read_fake_args(&args), vec!["room", "list", "--name", "companion", "--json"]);
+    let (_, body) = call(&local, get("/api/context", Some(CONSOLE_ORIGIN), None)).await;
+    let context: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(context["intercom"]["available"], true);
+}
+
+// ------------------------------------------------------- Intercom rooms F2
+
+#[cfg(unix)]
+fn intercom_post(path: &str, origin: Option<&str>, token: Option<&str>, body: Value) -> HttpRequest<Body> {
+    request("POST", path, origin, token)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn intercom_room_entries_post_validates_and_emits_rooms_update() {
+    let _env = EnvGuard::lock(&["GENTLE_INTERCOM_CLI", "GENTLE_PI_AGENT_HOME", "PI_CODING_AGENT_DIR", "GENTLE_INTERCOM_SCOPE_ID"]);
+    let dir = scratch("intercom-post");
+    let (script, args, _envs, response, _sleep) = write_intercom_fake_cli(&dir);
+    unsafe {
+        std::env::set_var("GENTLE_INTERCOM_CLI", &script);
+        std::env::remove_var("GENTLE_PI_AGENT_HOME");
+        std::env::remove_var("PI_CODING_AGENT_DIR");
+    }
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+    let (status, body) = call(&local, put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({
+        "intercomOperators": ["companion", "alice"], "intercomOperator": "companion"
+    }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_device_id, token) = pair(&state).await;
+    let console_address = serve(local.clone()).await;
+    let device_address = serve(remote.clone()).await;
+    let mut console_ws = ws_connect(console_address, "/ws/browser", Some(CONSOLE_ORIGIN), None).await.unwrap();
+    next_matching(&mut console_ws, |v| v["type"] == "resync").await;
+    let proto = format!("pi-companion, token.{token}");
+    let mut device_ws = ws_connect(device_address, "/ws/browser", Some(DEVICE_ORIGIN), Some(&proto)).await.unwrap();
+    next_matching(&mut device_ws, |v| v["type"] == "resync").await;
+
+    write_fake_response(&response, json!({
+        "ok": true, "room": "design", "seq": 12,
+        "entry": {"seq": 12, "id": "e12", "kind": "message", "from": {"id": "companion"}, "ts": 1, "text": "hello"},
+        "entryId": "e12"
+    }));
+    let (status, body) = call(&local, intercom_post("/api/rooms/design/entries", Some(CONSOLE_ORIGIN), None,
+        json!({"kind": "message", "text": "hello", "replyTo": "e1", "noWake": true}))).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let created: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(created["room"], "design");
+    assert_eq!(created["seq"], 12);
+    assert_eq!(created["entry"]["id"], "e12");
+    assert_eq!(created["entryId"], "e12");
+    assert_eq!(read_fake_args(&args), vec!["room", "post", "design", "--text", "hello", "--reply-to", "e1", "--no-wake", "--name", "companion", "--json"]);
+    next_matching(&mut console_ws, |v| v["type"] == "rooms.update").await;
+    next_matching(&mut device_ws, |v| v["type"] == "rooms.update").await;
+
+    // Device can post too (no 403 for rooms); ?operator= selects the CLI identity.
+    std::fs::write(&args, "").unwrap();
+    write_fake_response(&response, json!({
+        "ok": true, "room": "design", "seq": 13,
+        "entry": {"seq": 13, "id": "e13", "kind": "proposal", "from": {"id": "alice"}, "ts": 2, "text": "use A", "topic": "codec", "via": {"device": "Phone"}},
+        "entryId": "e13"
+    }));
+    let (status, body) = call(&remote, intercom_post("/api/rooms/design/entries?operator=alice", Some(DEVICE_ORIGIN), Some(&token),
+        json!({"kind": "proposal", "text": "use A", "topic": "codec"}))).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let device_created: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(device_created["entry"]["kind"], "proposal");
+    assert_eq!(device_created["entry"]["via"]["device"], "Phone");
+    assert_eq!(read_fake_args(&args), vec!["room", "propose", "design", "--text", "use A", "--topic", "codec", "--via-device", "Phone", "--name", "alice", "--json"]);
+    next_matching(&mut console_ws, |v| v["type"] == "rooms.update").await;
+    next_matching(&mut device_ws, |v| v["type"] == "rooms.update").await;
+
+    // Decision carries topic/replyTo/basis/supersedes; topic is optional on the API.
+    std::fs::write(&args, "").unwrap();
+    write_fake_response(&response, json!({
+        "ok": true, "room": "design", "seq": 14,
+        "entry": {"seq": 14, "id": "e14", "kind": "decision", "from": {"id": "companion"}, "ts": 3, "text": "adopt A"},
+        "entryId": "e14"
+    }));
+    let (status, body) = call(&local, intercom_post("/api/rooms/design/entries", Some(CONSOLE_ORIGIN), None,
+        json!({"kind": "decision", "text": "adopt A", "topic": "codec", "replyTo": "p1", "basis": ["p1", "m2"], "supersedes": "d0"}))).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(read_fake_args(&args), vec!["room", "decide", "design", "--text", "adopt A", "--topic", "codec", "--reply-to", "p1", "--basis", "p1,m2", "--supersedes", "d0", "--name", "companion", "--json"]);
+    next_matching(&mut console_ws, |v| v["type"] == "rooms.update").await;
+    next_matching(&mut device_ws, |v| v["type"] == "rooms.update").await;
+
+    std::fs::write(&args, "").unwrap();
+    let (status, body) = call(&local, intercom_post("/api/rooms/design/entries", Some(CONSOLE_ORIGIN), None,
+        json!({"kind": "decision", "text": "adopt B"}))).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(read_fake_args(&args), vec!["room", "decide", "design", "--text", "adopt B", "--name", "companion", "--json"]);
+    next_matching(&mut console_ws, |v| v["type"] == "rooms.update").await;
+    next_matching(&mut device_ws, |v| v["type"] == "rooms.update").await;
+
+    // Exact per-kind validation table, before any CLI call.
+    let before = std::fs::read_to_string(&args).unwrap_or_default();
+    let invalid_bodies = [
+        json!({"kind": "proposal", "text": "no topic"}),
+        json!({"kind": "proposal", "text": "empty", "topic": "  "}),
+        json!({"kind": "message", "text": "hi", "topic": "codec"}),
+        json!({"kind": "message", "text": "hi", "basis": ["e1"]}),
+        json!({"kind": "message", "text": "hi", "supersedes": "d0"}),
+        json!({"kind": "proposal", "text": "p", "topic": "t", "basis": ["e1"]}),
+        json!({"kind": "proposal", "text": "p", "topic": "t", "supersedes": "d0"}),
+        json!({"kind": "proposal", "text": "p", "topic": "t", "noWake": true}),
+        json!({"kind": "decision", "text": "d", "basis": "e1"}),
+        json!({"kind": "decision", "text": "d", "basis": [1]}),
+        json!({"kind": "decision", "text": "d", "replyTo": ""}),
+        json!({"kind": "decision", "text": "d", "supersedes": ""}),
+        json!({"kind": "decision", "text": "d", "noWake": false}),
+        json!({"kind": "other", "text": "x"}),
+        json!({"kind": "message", "text": "   "}),
+        json!({"text": "missing kind"}),
+        json!({"kind": "message", "text": "hi", "noWake": "yes"}),
+        json!({"kind": "message", "text": "hi", "replyTo": 7}),
+        json!({"kind": "message", "text": "hi", "topic": 7}),
+    ];
+    for invalid in invalid_bodies {
+        let (status, body) = call(&local, intercom_post("/api/rooms/design/entries", Some(CONSOLE_ORIGIN), None, invalid.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}: {body}");
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["outcome"], "bad_request");
+    }
+    for raw in ["[]", "not-json"] {
+        let req = request("POST", "/api/rooms/design/entries", Some(CONSOLE_ORIGIN), None)
+            .header("content-type", "application/json").body(Body::from(raw)).unwrap();
+        let (status, body) = call(&local, req).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{raw}: {body}");
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["outcome"], "bad_request");
+    }
+    let (status, body) = call(&local, intercom_post("/api/rooms/-bad/entries", Some(CONSOLE_ORIGIN), None,
+        json!({"kind": "message", "text": "hi"}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, body) = call(&local, intercom_post("/api/rooms/design/entries?operator=ghost", Some(CONSOLE_ORIGIN), None,
+        json!({"kind": "message", "text": "hi"}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["outcome"], "operator_not_configured");
+    assert_eq!(std::fs::read_to_string(&args).unwrap_or_default(), before, "validation failures never call the CLI");
+
+    // Broker/CLI refusals keep code and message verbatim, and do not signal rooms.update.
+    write_fake_response(&response, json!({"ok": false, "code": "E_ROOM_REFUSED", "error": "room post refused: not granted"}));
+    let (status, body) = call(&local, intercom_post("/api/rooms/design/entries", Some(CONSOLE_ORIGIN), None,
+        json!({"kind": "message", "text": "hello"}))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let refused: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(refused["outcome"], "room_refused");
+    assert_eq!(refused["code"], "E_ROOM_REFUSED");
+    assert_eq!(refused["message"], "room post refused: not granted");
+    assert_no_frame(&mut console_ws, 120, |v| v["type"] == "rooms.update").await;
+    assert_no_frame(&mut device_ws, 120, |v| v["type"] == "rooms.update").await;
+
+    // Device auth still applies to mutations.
+    let (status, _) = call(&remote, intercom_post("/api/rooms/design/entries", Some(DEVICE_ORIGIN), None,
+        json!({"kind": "message", "text": "hi"}))).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn intercom_room_join_and_leave_use_operator_and_emit_update() {
+    let _env = EnvGuard::lock(&["GENTLE_INTERCOM_CLI", "GENTLE_PI_AGENT_HOME", "PI_CODING_AGENT_DIR", "GENTLE_INTERCOM_SCOPE_ID"]);
+    let dir = scratch("intercom-join");
+    let (script, args, _envs, response, _sleep) = write_intercom_fake_cli(&dir);
+    unsafe {
+        std::env::set_var("GENTLE_INTERCOM_CLI", &script);
+        std::env::remove_var("GENTLE_PI_AGENT_HOME");
+        std::env::remove_var("PI_CODING_AGENT_DIR");
+    }
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+    let (status, body) = call(&local, put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({
+        "intercomOperators": ["companion", "human"], "intercomOperator": "companion"
+    }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_device_id, token) = pair(&state).await;
+    let console_address = serve(local.clone()).await;
+    let device_address = serve(remote.clone()).await;
+    let mut console_ws = ws_connect(console_address, "/ws/browser", Some(CONSOLE_ORIGIN), None).await.unwrap();
+    next_matching(&mut console_ws, |v| v["type"] == "resync").await;
+    let proto = format!("pi-companion, token.{token}");
+    let mut device_ws = ws_connect(device_address, "/ws/browser", Some(DEVICE_ORIGIN), Some(&proto)).await.unwrap();
+    next_matching(&mut device_ws, |v| v["type"] == "resync").await;
+
+    write_fake_response(&response, json!({"ok": true, "room": "new-room", "seq": 0}));
+    let (status, body) = call(&local, intercom_post("/api/rooms/new-room/join", Some(CONSOLE_ORIGIN), None, json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!({"room": "new-room", "seq": 0}));
+    assert_eq!(read_fake_args(&args), vec!["room", "join", "new-room", "--name", "companion", "--json"]);
+    next_matching(&mut console_ws, |v| v["type"] == "rooms.update").await;
+    next_matching(&mut device_ws, |v| v["type"] == "rooms.update").await;
+
+    // Device can join/leave as a selected operator.
+    std::fs::write(&args, "").unwrap();
+    let (status, body) = call(&remote, intercom_post("/api/rooms/new-room/join?operator=human", Some(DEVICE_ORIGIN), Some(&token), json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(read_fake_args(&args), vec!["room", "join", "new-room", "--name", "human", "--json"]);
+    next_matching(&mut console_ws, |v| v["type"] == "rooms.update").await;
+    next_matching(&mut device_ws, |v| v["type"] == "rooms.update").await;
+
+    std::fs::write(&args, "").unwrap();
+    write_fake_response(&response, json!({"ok": true, "room": "new-room", "seq": 1}));
+    let (status, body) = call(&local, intercom_post("/api/rooms/new-room/leave", Some(CONSOLE_ORIGIN), None, json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!({"room": "new-room", "seq": 1}));
+    assert_eq!(read_fake_args(&args), vec!["room", "leave", "new-room", "--name", "companion", "--json"]);
+    next_matching(&mut console_ws, |v| v["type"] == "rooms.update").await;
+    next_matching(&mut device_ws, |v| v["type"] == "rooms.update").await;
+
+    // CLI errors verbatim and no signal on failure.
+    write_fake_response(&response, json!({"ok": false, "code": "E_ROOM_INVALID", "error": "room join failed: bad room"}));
+    let (status, body) = call(&local, intercom_post("/api/rooms/new-room/join", Some(CONSOLE_ORIGIN), None, json!({}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let error: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(error["outcome"], "room_invalid");
+    assert_eq!(error["code"], "E_ROOM_INVALID");
+    assert_eq!(error["message"], "room join failed: bad room");
+    assert_no_frame(&mut console_ws, 120, |v| v["type"] == "rooms.update").await;
+
+    for (path, body) in [
+        ("/api/rooms/-bad/join", json!({})),
+        ("/api/rooms/new-room/join?operator=ghost", json!({})),
+    ] {
+        let (status, response_body) = call(&local, intercom_post(path, Some(CONSOLE_ORIGIN), None, body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {response_body}");
+    }
+    let (status, body) = call(&local, intercom_post("/api/rooms/new-room/join", Some(CONSOLE_ORIGIN), None, json!([]))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, _) = call(&remote, intercom_post("/api/rooms/new-room/join", Some(DEVICE_ORIGIN), None, json!({}))).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+// ------------------------------------------------------- Intercom rooms F3 (ACL)
+
+#[cfg(unix)]
+#[tokio::test]
+async fn intercom_room_acl_get_and_put_validate_and_emit_rooms_update() {
+    let _env = EnvGuard::lock(&["GENTLE_INTERCOM_CLI", "GENTLE_PI_AGENT_HOME", "PI_CODING_AGENT_DIR", "GENTLE_INTERCOM_SCOPE_ID"]);
+    let dir = scratch("intercom-acl");
+    let (script, args, _envs, response, _sleep) = write_intercom_fake_cli(&dir);
+    unsafe {
+        std::env::set_var("GENTLE_INTERCOM_CLI", &script);
+        std::env::remove_var("GENTLE_PI_AGENT_HOME");
+        std::env::remove_var("PI_CODING_AGENT_DIR");
+    }
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+    let (status, body) = call(&local, put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({
+        "intercomOperators": ["companion", "alice"], "intercomOperator": "companion"
+    }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_device_id, token) = pair(&state).await;
+    let console_address = serve(local.clone()).await;
+    let device_address = serve(remote.clone()).await;
+    let mut console_ws = ws_connect(console_address, "/ws/browser", Some(CONSOLE_ORIGIN), None).await.unwrap();
+    next_matching(&mut console_ws, |v| v["type"] == "resync").await;
+    let proto = format!("pi-companion, token.{token}");
+    let mut device_ws = ws_connect(device_address, "/ws/browser", Some(DEVICE_ORIGIN), Some(&proto)).await.unwrap();
+    next_matching(&mut device_ws, |v| v["type"] == "resync").await;
+
+    let acl_body = json!({"room": "design", "acl": [
+        {"participant": "companion", "level": "admin"},
+        {"participant": "alice", "level": "read"}
+    ]});
+    write_fake_response(&response, json!({"ok": true, "room": "design", "acl": acl_body["acl"]}));
+    let (status, body) = call(&local, get("/api/rooms/design/acl?operator=alice", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), acl_body);
+    assert_eq!(read_fake_args(&args), vec!["room", "acl", "design", "--name", "alice", "--json"]);
+    assert_no_frame(&mut console_ws, 100, |v| v["type"] == "rooms.update").await;
+    assert_no_frame(&mut device_ws, 100, |v| v["type"] == "rooms.update").await;
+
+    // Device can read the ACL too, without a 403 for rooms.
+    let (status, body) = call(&remote, get("/api/rooms/design/acl?operator=companion", Some(DEVICE_ORIGIN), Some(&token))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), acl_body);
+
+    let intercom_put = |path: &str, origin: Option<&str>, token: Option<&str>, body: Value| {
+        request("PUT", path, origin, token)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+
+    // Grant returns the updated ACL and emits rooms.update on console + device.
+    write_fake_response(&response, json!({"ok": true, "room": "design", "acl": [
+        {"participant": "companion", "level": "admin"},
+        {"participant": "alice", "level": "comment"}
+    ]}));
+    std::fs::write(&args, "").unwrap();
+    let (status, body) = call(&local, intercom_put("/api/rooms/design/acl", Some(CONSOLE_ORIGIN), None,
+        json!({"action": "grant", "participant": "alice", "level": "comment"}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let granted: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(granted["room"], "design");
+    assert_eq!(granted["acl"][1], json!({"participant": "alice", "level": "comment"}));
+    assert_eq!(read_fake_args(&args), vec!["room", "grant", "design", "--participant", "alice", "--level", "comment", "--name", "companion", "--json"]);
+    next_matching(&mut console_ws, |v| v["type"] == "rooms.update").await;
+    next_matching(&mut device_ws, |v| v["type"] == "rooms.update").await;
+
+    // Revoke from a device with a selected operator.
+    write_fake_response(&response, json!({"ok": true, "room": "design", "acl": [
+        {"participant": "companion", "level": "admin"}
+    ]}));
+    std::fs::write(&args, "").unwrap();
+    let (status, body) = call(&remote, intercom_put("/api/rooms/design/acl?operator=alice", Some(DEVICE_ORIGIN), Some(&token),
+        json!({"action": "revoke", "participant": "alice"}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["acl"], json!([{"participant": "companion", "level": "admin"}]));
+    assert_eq!(read_fake_args(&args), vec!["room", "revoke", "design", "--participant", "alice", "--name", "alice", "--json"]);
+    next_matching(&mut console_ws, |v| v["type"] == "rooms.update").await;
+    next_matching(&mut device_ws, |v| v["type"] == "rooms.update").await;
+
+    // CLI errors verbatim, no rooms.update on failure.
+    for (code, expected_status, expected_outcome, message) in [
+        ("E_ROOM_LAST_ADMIN", StatusCode::CONFLICT, "room_last_admin", "cannot demote the last admin of the room; grant admin to someone else first"),
+        ("E_ROOM_FORBIDDEN", StatusCode::FORBIDDEN, "room_forbidden", "Room \"design\" is not granted to alice"),
+        ("E_ROOM_INVALID", StatusCode::BAD_REQUEST, "room_invalid", "grant needs a level: read|comment|propose|decide|admin"),
+        ("E_ROOM_NOT_FOUND", StatusCode::NOT_FOUND, "room_not_found", "Room \"design\" does not exist; join it first"),
+    ] {
+        write_fake_response(&response, json!({"ok": false, "code": code, "error": message}));
+        let (status, body) = call(&local, intercom_put("/api/rooms/design/acl", Some(CONSOLE_ORIGIN), None,
+            json!({"action": "grant", "participant": "alice", "level": "admin"}))).await;
+        assert_eq!(status, expected_status, "{code}: {body}");
+        let error: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(error["outcome"], expected_outcome);
+        assert_eq!(error["code"], code);
+        assert_eq!(error["message"], message);
+        assert_no_frame(&mut console_ws, 100, |v| v["type"] == "rooms.update").await;
+        assert_no_frame(&mut device_ws, 100, |v| v["type"] == "rooms.update").await;
+    }
+
+    // Validation before any CLI call.
+    std::fs::write(&args, "").unwrap();
+    let before = String::new();
+    let invalid_bodies = [
+        json!({}),
+        json!({"action": "list", "participant": "alice"}),
+        json!({"participant": "alice", "level": "read"}),
+        json!({"action": "grant", "participant": "", "level": "read"}),
+        json!({"action": "grant", "participant": "   ", "level": "read"}),
+        json!({"action": "grant", "participant": 7, "level": "read"}),
+        json!({"action": "grant", "participant": "alice"}),
+        json!({"action": "grant", "participant": "alice", "level": "owner"}),
+        json!({"action": "grant", "participant": "alice", "level": 7}),
+        json!({"action": "revoke", "participant": ""}),
+        json!({"action": "revoke"}),
+    ];
+    for invalid in invalid_bodies {
+        let (status, body) = call(&local, intercom_put("/api/rooms/design/acl", Some(CONSOLE_ORIGIN), None, invalid.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}: {body}");
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["outcome"], "bad_request");
+    }
+    for raw in ["[]", "not-json"] {
+        let req = request("PUT", "/api/rooms/design/acl", Some(CONSOLE_ORIGIN), None)
+            .header("content-type", "application/json").body(Body::from(raw)).unwrap();
+        let (status, body) = call(&local, req).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{raw}: {body}");
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["outcome"], "bad_request");
+    }
+    let (status, body) = call(&local, intercom_put("/api/rooms/-bad/acl", Some(CONSOLE_ORIGIN), None,
+        json!({"action": "grant", "participant": "alice", "level": "read"}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, body) = call(&local, intercom_put("/api/rooms/design/acl?operator=ghost", Some(CONSOLE_ORIGIN), None,
+        json!({"action": "grant", "participant": "alice", "level": "read"}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["outcome"], "operator_not_configured");
+    let (status, body) = call(&local, get("/api/rooms/-bad/acl", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(std::fs::read_to_string(&args).unwrap_or_default(), before, "validation failures never call the CLI");
+
+    // Device auth still applies to ACL routes.
+    let (status, _) = call(&remote, get("/api/rooms/design/acl", Some(DEVICE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = call(&remote, intercom_put("/api/rooms/design/acl", Some(DEVICE_ORIGIN), None,
+        json!({"action": "grant", "participant": "alice", "level": "read"}))).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = call(&remote, get("/api/rooms/design/acl", Some(DEVICE_ORIGIN), Some("unknown"))).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+// ------------------------------------------------------- Voice input (option A)
+
+#[cfg(unix)]
+fn write_fake_voice_node(dir: &FsPath) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
+    std::fs::create_dir_all(dir).unwrap();
+    let script = dir.join("fake-node.cjs");
+    let args = dir.join("node-args.txt");
+    let audio = dir.join("node-audio.bin");
+    let response = dir.join("node-response.json");
+    let sleep = dir.join("node-sleep");
+    let starts = dir.join("node-starts.txt");
+    let content = format!(
+        r#"#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+fs.appendFileSync({args:?}, args.join("\n") + "\n---\n");
+fs.appendFileSync({starts:?}, "start\n");
+let buffer = Buffer.alloc(0);
+const respond = (id) => {{
+  let raw = "";
+  try {{ raw = fs.readFileSync({response:?}, "utf8").trim(); }} catch {{ raw = ""; }}
+  let object;
+  try {{ object = JSON.parse(raw); }} catch {{ process.stdout.write("not-json\n"); return; }}
+  process.stdout.write(JSON.stringify({{ id, ...object }}) + "\n");
+}};
+process.stdin.on("data", (chunk) => {{
+  buffer = Buffer.concat([buffer, chunk]);
+  while (buffer.length >= 8) {{
+    const id = buffer.readUInt32LE(0);
+    const length = buffer.readUInt32LE(4);
+    if (buffer.length < 8 + length) break;
+    const pcm = buffer.subarray(8, 8 + length);
+    buffer = buffer.subarray(8 + length);
+    fs.appendFileSync({audio:?}, pcm);
+    if (fs.existsSync({sleep:?})) setTimeout(() => respond(id), 500);
+    else respond(id);
+  }}
+}});
+process.stdin.on("end", () => process.exit(0));
+process.stdin.resume();
+"#,
+        args = args.to_string_lossy().to_string(),
+        starts = starts.to_string_lossy().to_string(),
+        response = response.to_string_lossy().to_string(),
+        audio = audio.to_string_lossy().to_string(),
+        sleep = sleep.to_string_lossy().to_string(),
+    );
+    std::fs::write(&script, content).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (script, args, audio, response, sleep, starts)
+}
+
+#[cfg(unix)]
+fn write_voice_install(root: &FsPath) {
+    let model = root.join("models").join(crate::voice::MODEL_ID);
+    std::fs::create_dir_all(&model).unwrap();
+    for file in ["encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"] {
+        std::fs::write(model.join(file), "").unwrap();
+    }
+    let runtime = root.join("runtime").join("sherpa-onnx-1.13.8-node-cpal-1.0.0-linux-x64").join("node_modules").join("sherpa-onnx-node");
+    std::fs::create_dir_all(&runtime).unwrap();
+}
+
+#[cfg(unix)]
+fn voice_post(path: &str, origin: Option<&str>, token: Option<&str>, audio: Vec<u8>) -> HttpRequest<Body> {
+    request("POST", path, origin, token)
+        .header("content-type", "audio/pcm")
+        .body(Body::from(audio))
+        .unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn voice_status_and_transcribe_contract_with_fake_node() {
+    let _env = EnvGuard::lock(&["GENTLE_COMPANION_VOICE_NODE", "GENTLE_PI_CONFIG_HOME", "GENTLE_SHELL_CONFIG_HOME", "GENTLE_SHELL_PREFIX"]);
+    let dir = scratch("voice-contract");
+    let (script, args, audio_file, response, sleep, starts) = write_fake_voice_node(&dir);
+    unsafe {
+        std::env::set_var("GENTLE_COMPANION_VOICE_NODE", &script);
+        std::env::remove_var("GENTLE_PI_CONFIG_HOME");
+        std::env::remove_var("GENTLE_SHELL_CONFIG_HOME");
+        std::env::remove_var("GENTLE_SHELL_PREFIX");
+    }
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+    let (_device_id, token) = pair(&state).await;
+    let root = dir.join("voice");
+    let (status, body) = call(&local, put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({"voiceHome": root.to_string_lossy()}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(&local, put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({"voiceHome": "relative/voice"}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    // Nothing installed: status false and transcribe refuses before spawning node.
+    let (status, body) = call(&local, get("/api/voice/status", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!({"installed": false, "model": false, "runtime": false}));
+    let (status, body) = call(&local, voice_post("/api/voice/transcribe", Some(CONSOLE_ORIGIN), None, vec![0u8; 3200])).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let missing: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(missing["outcome"], "voice_not_installed");
+    assert_eq!(missing["code"], "voice_not_installed");
+    assert!(!args.exists(), "not-installed refusal must not spawn node");
+
+    // Model only, then model + runtime.
+    let model = root.join("models").join(crate::voice::MODEL_ID);
+    std::fs::create_dir_all(&model).unwrap();
+    for file in ["encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"] {
+        std::fs::write(model.join(file), "").unwrap();
+    }
+    let (_, body) = call(&local, get("/api/voice/status", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!({"installed": false, "model": true, "runtime": false}));
+    let runtime = root.join("runtime").join("sherpa-onnx-1.13.8-node-cpal-1.0.0-linux-x64").join("node_modules").join("sherpa-onnx-node");
+    std::fs::create_dir_all(&runtime).unwrap();
+    let (_, body) = call(&local, get("/api/voice/status", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!({"installed": true, "model": true, "runtime": true}));
+    let (status, body) = call(&remote, get("/api/voice/status", Some(DEVICE_ORIGIN), Some(&token))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["installed"], true);
+    let (status, _) = call(&remote, get("/api/voice/status", Some(DEVICE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Successful transcription: raw PCM reaches node stdin, helper file is removed.
+    write_fake_response(&response, json!({"ok": true, "text": "hola mundo"}));
+    let pcm: Vec<u8> = (0..3200).map(|i| (i % 251) as u8).collect();
+    let (status, body) = call(&local, voice_post("/api/voice/transcribe", Some(CONSOLE_ORIGIN), None, pcm.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!({"text": "hola mundo"}));
+    let argv = read_fake_args(&args);
+    assert!(argv[0].contains("voice-helper-") && argv[0].ends_with(".cjs"), "{argv:?}");
+    assert_eq!(&argv[1..5], &["--model-dir", model.to_string_lossy().as_ref(), "--runtime-root", root.join("runtime").join("sherpa-onnx-1.13.8-node-cpal-1.0.0-linux-x64").to_string_lossy().as_ref()]);
+    assert_eq!(argv.last().map(String::as_str), Some("---"));
+    assert_eq!(std::fs::read(&audio_file).unwrap(), pcm);
+    if let Ok(entries) = std::fs::read_dir(&state.temp_root) {
+        let names: Vec<String> = entries.filter_map(Result::ok).map(|entry| entry.file_name().to_string_lossy().to_string()).collect();
+        assert!(!names.iter().any(|name| name.ends_with(".pcm") || name.ends_with(".raw")), "no audio temp files: {names:?}");
+        assert!(names.iter().any(|name| name.starts_with("voice-helper-")), "helper script stays alive with the helper: {names:?}");
+    }
+
+    // Device transcribe works with device auth and reuses the same helper process.
+    std::fs::write(&args, "").unwrap();
+    let (status, body) = call(&remote, voice_post("/api/voice/transcribe", Some(DEVICE_ORIGIN), Some(&token), vec![0u8; 3200])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["text"], "hola mundo");
+    assert_eq!(std::fs::read_to_string(&starts).unwrap().lines().count(), 1, "second transcription reuses the helper");
+    let (status, _) = call(&remote, voice_post("/api/voice/transcribe", Some(DEVICE_ORIGIN), None, vec![0u8; 3200])).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Audio validation happens before spawning node.
+    std::fs::write(&args, "").unwrap();
+    let cases = [
+        (vec![], StatusCode::BAD_REQUEST, "voice_audio_empty"),
+        (vec![0u8; 3198], StatusCode::BAD_REQUEST, "voice_audio_empty"),
+        (vec![0u8; 3201], StatusCode::BAD_REQUEST, "voice_invalid_audio"),
+        (vec![0u8; crate::voice::MAX_BYTES + 2], StatusCode::PAYLOAD_TOO_LARGE, "voice_too_long"),
+    ];
+    for (body_bytes, expected_status, expected_outcome) in cases {
+        let (status, body) = call(&local, voice_post("/api/voice/transcribe", Some(CONSOLE_ORIGIN), None, body_bytes)).await;
+        assert_eq!(status, expected_status, "{expected_outcome}: {body}");
+        let error: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(error["outcome"], expected_outcome);
+        assert_eq!(error["code"], expected_outcome);
+    }
+    assert_eq!(std::fs::read_to_string(&args).unwrap_or_default(), "", "validation failures never spawn node");
+
+    // Helper failures map to generic 502 without leaking paths or native text.
+    write_fake_response(&response, json!({"ok": false, "code": "runtime-load"}));
+    let (status, body) = call(&local, voice_post("/api/voice/transcribe", Some(CONSOLE_ORIGIN), None, vec![0u8; 3200])).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    let failed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(failed["outcome"], "voice_transcription_failed");
+    assert_eq!(failed["code"], "voice_transcription_failed");
+    assert!(!failed["message"].as_str().unwrap().contains(&root.to_string_lossy().to_string()));
+    std::fs::write(&response, "not-json").unwrap();
+    let (status, body) = call(&local, voice_post("/api/voice/transcribe", Some(CONSOLE_ORIGIN), None, vec![0u8; 3200])).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["outcome"], "voice_transcription_failed");
+
+    // Direct helper timeout (short timeout) and the one-at-a-time 429.
+    let settings = state.settings.read().await.clone();
+    let install = crate::voice::installation(&settings).expect("voice install");
+    std::fs::write(&sleep, "").unwrap();
+    let timeout_error = crate::voice::transcribe_audio(&state, &install, &vec![0u8; 3200], Duration::from_millis(100)).await.unwrap_err();
+    assert_eq!(timeout_error.status, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(timeout_error.outcome, "voice_timeout");
+    write_fake_response(&response, json!({"ok": true, "text": "slow"}));
+    let router = local.clone();
+    let first = tokio::spawn(async move {
+        call(&router, voice_post("/api/voice/transcribe", Some(CONSOLE_ORIGIN), None, vec![0u8; 3200])).await
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let (status, body) = call(&local, voice_post("/api/voice/transcribe", Some(CONSOLE_ORIGIN), None, vec![0u8; 3200])).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    let busy: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(busy["outcome"], "voice_busy");
+    assert_eq!(busy["code"], "voice_busy");
+    let (status, body) = first.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    std::fs::remove_file(&sleep).unwrap();
+    state.voice.lock().await.shutdown().await;
+    assert!(state.voice.lock().await.helper_pid().is_none());
+    if let Ok(entries) = std::fs::read_dir(&state.temp_root) {
+        assert!(!entries.filter_map(Result::ok).any(|entry| entry.file_name().to_string_lossy().starts_with("voice-helper-")), "helper temp file removed on shutdown");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn voice_helper_runs_real_node_with_the_fake_sherpa_module() {
+    let _env = EnvGuard::lock(&["GENTLE_COMPANION_VOICE_NODE", "GENTLE_PI_CONFIG_HOME", "GENTLE_SHELL_CONFIG_HOME", "GENTLE_SHELL_PREFIX"]);
+    unsafe {
+        std::env::remove_var("GENTLE_COMPANION_VOICE_NODE");
+        std::env::remove_var("GENTLE_PI_CONFIG_HOME");
+        std::env::remove_var("GENTLE_SHELL_CONFIG_HOME");
+        std::env::remove_var("GENTLE_SHELL_PREFIX");
+    }
+    let node_available = std::process::Command::new("node").arg("--version").output().is_ok();
+    assert!(node_available, "the voice helper test needs node in PATH");
+    let dir = scratch("voice-helper");
+    let root = dir.join("voice");
+    write_voice_install(&root);
+    let runtime = root.join("runtime").join("sherpa-onnx-1.13.8-node-cpal-1.0.0-linux-x64").join("node_modules").join("sherpa-onnx-node");
+    let module = r#"
+const path = require("node:path");
+class OfflineRecognizer {
+  constructor(config) { this.config = config; }
+  createStream() {
+    const stream = { sampleRate: 0, samples: null, result: { text: "" } };
+    stream.acceptWaveform = ({ sampleRate, samples }) => { stream.sampleRate = sampleRate; stream.samples = samples; };
+    return stream;
+  }
+  decode(stream) {
+    const first = stream.samples.length > 0 ? Math.round(stream.samples[0] * 32768) : 0;
+    stream.result = { text: `pcm:${stream.samples.length}:${stream.sampleRate}:${first}:${path.basename(this.config.modelConfig.transducer.encoder)}` };
+  }
+  getResult(stream) { return stream.result; }
+}
+module.exports = { OfflineRecognizer };
+"#;
+    std::fs::write(runtime.join("index.js"), module).unwrap();
+    let state = test_state();
+    let local = local_router(state.clone());
+    let (status, body) = call(&local, put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({"voiceHome": root.to_string_lossy()}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut pcm = vec![0u8; 3200];
+    pcm[0] = 0x00;
+    pcm[1] = 0x40; // 16384 -> 0.5
+    let (status, body) = call(&local, voice_post("/api/voice/transcribe", Some(CONSOLE_ORIGIN), None, pcm)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let text = serde_json::from_str::<Value>(&body).unwrap()["text"].as_str().unwrap().to_string();
+    assert_eq!(text, "pcm:1600:16000:16384:encoder.int8.onnx");
+    assert!(state.voice.lock().await.helper_pid().is_some(), "the persistent helper stays alive between calls");
+    state.voice.lock().await.shutdown().await;
+    assert!(state.voice.lock().await.helper_pid().is_none());
+    if let Ok(entries) = std::fs::read_dir(&state.temp_root) {
+        assert!(!entries.filter_map(Result::ok).any(|entry| entry.file_name().to_string_lossy().starts_with("voice-helper-")), "helper temp file removed on shutdown");
+    }
+}
+
+
+#[cfg(unix)]
+#[tokio::test]
+async fn voice_persistent_helper_reuses_the_recognizer_and_recovers_after_death() {
+    let _env = EnvGuard::lock(&["GENTLE_COMPANION_VOICE_NODE", "GENTLE_PI_CONFIG_HOME", "GENTLE_SHELL_CONFIG_HOME", "GENTLE_SHELL_PREFIX"]);
+    let dir = scratch("voice-persistent");
+    let (script, args, audio_file, response, _sleep, starts) = write_fake_voice_node(&dir);
+    unsafe {
+        std::env::set_var("GENTLE_COMPANION_VOICE_NODE", &script);
+        std::env::remove_var("GENTLE_PI_CONFIG_HOME");
+        std::env::remove_var("GENTLE_SHELL_CONFIG_HOME");
+        std::env::remove_var("GENTLE_SHELL_PREFIX");
+    }
+    let state = test_state();
+    let local = local_router(state.clone());
+    let root = dir.join("voice");
+    write_voice_install(&root);
+    let (status, body) = call(&local, put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({"voiceHome": root.to_string_lossy()}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    write_fake_response(&response, json!({"ok": true, "text": "first"}));
+    let (status, body) = call(&local, voice_post("/api/voice/transcribe", Some(CONSOLE_ORIGIN), None, vec![0u8; 3200])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["text"], "first");
+    assert_eq!(std::fs::read_to_string(&starts).unwrap().lines().count(), 1);
+    let first_pid = state.voice.lock().await.helper_pid().expect("helper pid");
+    assert_eq!(std::fs::read(&audio_file).unwrap().len(), 3200);
+
+    write_fake_response(&response, json!({"ok": true, "text": "second"}));
+    let (status, body) = call(&local, voice_post("/api/voice/transcribe", Some(CONSOLE_ORIGIN), None, vec![0u8; 3200])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["text"], "second");
+    assert_eq!(std::fs::read_to_string(&starts).unwrap().lines().count(), 1, "second transcription reuses the helper process");
+    assert_eq!(state.voice.lock().await.helper_pid(), Some(first_pid));
+    assert_eq!(std::fs::read_to_string(&args).unwrap().matches("---").count(), 1, "helper started once");
+    assert_eq!(std::fs::read(&audio_file).unwrap().len(), 6400);
+
+    // Killing the helper is recovered transparently on the next request.
+    unsafe { libc::kill(first_pid as libc::pid_t, libc::SIGKILL); }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    write_fake_response(&response, json!({"ok": true, "text": "third"}));
+    let (status, body) = call(&local, voice_post("/api/voice/transcribe", Some(CONSOLE_ORIGIN), None, vec![0u8; 3200])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["text"], "third");
+    assert_eq!(std::fs::read_to_string(&starts).unwrap().lines().count(), 2, "helper restarted after death");
+    let second_pid = state.voice.lock().await.helper_pid().expect("restarted helper pid");
+    assert_ne!(second_pid, first_pid);
+    assert_eq!(std::fs::read(&audio_file).unwrap().len(), 9600);
+
+    state.voice.lock().await.shutdown().await;
+    assert!(state.voice.lock().await.helper_pid().is_none());
+    if let Ok(entries) = std::fs::read_dir(&state.temp_root) {
+        assert!(!entries.filter_map(Result::ok).any(|entry| entry.file_name().to_string_lossy().starts_with("voice-helper-")), "helper temp file removed on shutdown");
+    }
+}
+
+#[cfg(unix)]
+fn write_voice_model_dir(dir: &FsPath) {
+    std::fs::create_dir_all(dir).unwrap();
+    for file in ["encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"] {
+        std::fs::write(dir.join(file), "").unwrap();
+    }
+}
+
+#[cfg(unix)]
+fn write_voice_runtime_dir(dir: &FsPath) {
+    std::fs::create_dir_all(dir.join("node_modules").join("sherpa-onnx-node")).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn voice_install_picks_the_newest_model_and_runtime_directories() {
+    let dir = scratch("voice-newest");
+    let root = dir.join("voice");
+    let old_model = root.join("models").join("parakeet-tdt-0.6b-v3-int8-aaaaaaaaaaaa");
+    let new_model = root.join("models").join("parakeet-tdt-0.6b-v3-int8-bbbbbbbbbbbb");
+    write_voice_model_dir(&old_model);
+    let old_runtime = root.join("runtime").join("sherpa-onnx-1.13.8-node-cpal-1.0.0-linux-x64");
+    write_voice_runtime_dir(&old_runtime);
+    std::thread::sleep(Duration::from_millis(40));
+    write_voice_model_dir(&new_model);
+    let new_runtime = root.join("runtime").join("sherpa-onnx-1.13.10-node-cpal-1.0.0-linux-x64");
+    write_voice_runtime_dir(&new_runtime);
+
+    let state = test_state();
+    let local = local_router(state.clone());
+    let (status, body) = call(&local, put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({"voiceHome": root.to_string_lossy()}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(&local, get("/api/voice/status", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!({"installed": true, "model": true, "runtime": true}));
+    let settings = state.settings.read().await.clone();
+    let install = crate::voice::installation(&settings).expect("voice install");
+    assert_eq!(install.model_dir, new_model, "newest model revision folder wins");
+    assert_eq!(install.runtime_root, new_runtime, "newest runtime folder wins");
+}
+
+
+// ------------------------------------------------------- Rooms via attribution
+
+#[cfg(unix)]
+#[tokio::test]
+async fn intercom_room_entries_via_comes_only_from_the_authenticated_device() {
+    let _env = EnvGuard::lock(&["GENTLE_INTERCOM_CLI", "GENTLE_PI_AGENT_HOME", "PI_CODING_AGENT_DIR", "GENTLE_INTERCOM_SCOPE_ID"]);
+    let dir = scratch("intercom-via");
+    let (script, args, _envs, response, _sleep) = write_intercom_fake_cli(&dir);
+    unsafe {
+        std::env::set_var("GENTLE_INTERCOM_CLI", &script);
+        std::env::remove_var("GENTLE_PI_AGENT_HOME");
+        std::env::remove_var("PI_CODING_AGENT_DIR");
+    }
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+    let (device_id, token) = pair(&state).await;
+    state.devices.write().await.get_mut(&device_id).unwrap().name = "My phone 6".to_string();
+
+    // Device request: daemon resolves the stored name and passes it as one argv.
+    write_fake_response(&response, json!({
+        "ok": true, "room": "design", "seq": 20,
+        "entry": {"seq": 20, "id": "e20", "kind": "message", "from": {"id": "companion"}, "ts": 5, "text": "from phone", "via": {"device": "My phone 6"}},
+        "entryId": "e20"
+    }));
+    let (status, body) = call(&remote, intercom_post("/api/rooms/design/entries", Some(DEVICE_ORIGIN), Some(&token),
+        json!({"kind": "message", "text": "from phone"}))).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let created: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(created["entry"]["via"]["device"], "My phone 6");
+    assert_eq!(read_fake_args(&args), vec!["room", "post", "design", "--text", "from phone", "--via-device", "My phone 6", "--name", "companion", "--json"]);
+
+    // Local console: no --via-device and no via on the entry.
+    std::fs::write(&args, "").unwrap();
+    write_fake_response(&response, json!({
+        "ok": true, "room": "design", "seq": 21,
+        "entry": {"seq": 21, "id": "e21", "kind": "message", "from": {"id": "companion"}, "ts": 6, "text": "from console"},
+        "entryId": "e21"
+    }));
+    let (status, body) = call(&local, intercom_post("/api/rooms/design/entries", Some(CONSOLE_ORIGIN), None,
+        json!({"kind": "message", "text": "from console"}))).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(serde_json::from_str::<Value>(&body).unwrap()["entry"].get("via").is_none());
+    assert_eq!(read_fake_args(&args), vec!["room", "post", "design", "--text", "from console", "--name", "companion", "--json"]);
+
+    // A caller cannot spoof via in the body (local or device).
+    std::fs::write(&args, "").unwrap();
+    for (path, origin, token) in [
+        ("/api/rooms/design/entries", Some(CONSOLE_ORIGIN), None),
+        ("/api/rooms/design/entries", Some(DEVICE_ORIGIN), Some(token.as_str())),
+    ] {
+        let (status, body) = call(if token.is_some() { &remote } else { &local }, intercom_post(path, origin, token,
+            json!({"kind": "message", "text": "spoof", "via": {"device": "fake"}}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let error: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(error["outcome"], "bad_request");
+    }
+    assert_eq!(std::fs::read_to_string(&args).unwrap_or_default(), "", "spoofed via never reaches the CLI");
+
+    // GET entries passes through the via stored by the broker.
+    write_fake_response(&response, json!({
+        "ok": true, "room": "design",
+        "entries": [{"seq": 20, "id": "e20", "kind": "message", "from": {"id": "companion"}, "ts": 5, "text": "from phone", "via": {"device": "My phone 6"}}],
+        "nextSeq": 20
+    }));
+    let (status, body) = call(&local, get("/api/rooms/design/entries", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["entries"][0]["via"]["device"], "My phone 6");
+}
+
+// ------------------------------------------------------- Intercom rooms F4 (links)
+
+#[cfg(unix)]
+#[tokio::test]
+async fn intercom_room_links_get_put_validate_and_emit_rooms_update() {
+    let _env = EnvGuard::lock(&["GENTLE_INTERCOM_CLI", "GENTLE_PI_AGENT_HOME", "PI_CODING_AGENT_DIR", "GENTLE_INTERCOM_SCOPE_ID"]);
+    let dir = scratch("intercom-links");
+    let (script, args, _envs, response, _sleep) = write_intercom_fake_cli(&dir);
+    unsafe {
+        std::env::set_var("GENTLE_INTERCOM_CLI", &script);
+        std::env::remove_var("GENTLE_PI_AGENT_HOME");
+        std::env::remove_var("PI_CODING_AGENT_DIR");
+    }
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+    let (status, body) = call(&local, put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({
+        "intercomOperators": ["companion", "alice"], "intercomOperator": "companion"
+    }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_device_id, token) = pair(&state).await;
+    let console_address = serve(local.clone()).await;
+    let device_address = serve(remote.clone()).await;
+    let mut console_ws = ws_connect(console_address, "/ws/browser", Some(CONSOLE_ORIGIN), None).await.unwrap();
+    next_matching(&mut console_ws, |v| v["type"] == "resync").await;
+    let proto = format!("pi-companion, token.{token}");
+    let mut device_ws = ws_connect(device_address, "/ws/browser", Some(DEVICE_ORIGIN), Some(&proto)).await.unwrap();
+    next_matching(&mut device_ws, |v| v["type"] == "resync").await;
+
+    let initial = json!({"room": "design", "links": [{"from": "release", "level": "propose", "filter": {"kinds": ["proposal", "decision"], "topics": ["Prueba de sala"]}}]});
+    write_fake_response(&response, json!({"ok": true, "room": "design", "links": initial["links"]}));
+    let (status, body) = call(&local, get("/api/rooms/design/links?operator=alice", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), initial);
+    assert_eq!(read_fake_args(&args), vec!["room", "links", "design", "--name", "alice", "--json"]);
+    assert_no_frame(&mut console_ws, 100, |v| v["type"] == "rooms.update").await;
+    assert_no_frame(&mut device_ws, 100, |v| v["type"] == "rooms.update").await;
+
+    // Device can read links too (no 403 for rooms; the broker decides admin).
+    let (status, body) = call(&remote, get("/api/rooms/design/links", Some(DEVICE_ORIGIN), Some(&token))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), initial);
+
+    let intercom_put = |path: &str, origin: Option<&str>, token: Option<&str>, body: Value| {
+        request("PUT", path, origin, token)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+
+    // Link with kinds/topics (flat in the request body; nested filter in the response).
+    write_fake_response(&response, json!({"ok": true, "room": "design", "links": [{"from": "release", "level": "propose", "filter": {"kinds": ["proposal"], "topics": ["Prueba de sala"]}}]}));
+    std::fs::write(&args, "").unwrap();
+    let (status, body) = call(&local, intercom_put("/api/rooms/design/links", Some(CONSOLE_ORIGIN), None,
+        json!({"action": "link", "from": "release", "level": "propose", "kinds": ["proposal"], "topics": ["Prueba de sala"]}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let linked: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(linked["room"], "design");
+    assert_eq!(linked["links"][0]["filter"]["kinds"], json!(["proposal"]));
+    assert_eq!(read_fake_args(&args), vec!["room", "link", "design", "--source-room", "release", "--level", "propose", "--kinds", "proposal", "--topics", "Prueba de sala", "--name", "companion", "--json"]);
+    next_matching(&mut console_ws, |v| v["type"] == "rooms.update").await;
+    next_matching(&mut device_ws, |v| v["type"] == "rooms.update").await;
+
+    // Link without filters; unlink from a device with a selected operator.
+    write_fake_response(&response, json!({"ok": true, "room": "design", "links": [{"from": "release", "level": "comment"}]}));
+    std::fs::write(&args, "").unwrap();
+    let (status, body) = call(&local, intercom_put("/api/rooms/design/links", Some(CONSOLE_ORIGIN), None,
+        json!({"action": "link", "from": "release", "level": "comment"}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(read_fake_args(&args), vec!["room", "link", "design", "--source-room", "release", "--level", "comment", "--name", "companion", "--json"]);
+    next_matching(&mut console_ws, |v| v["type"] == "rooms.update").await;
+    next_matching(&mut device_ws, |v| v["type"] == "rooms.update").await;
+
+    write_fake_response(&response, json!({"ok": true, "room": "design", "links": []}));
+    std::fs::write(&args, "").unwrap();
+    let (status, body) = call(&remote, intercom_put("/api/rooms/design/links?operator=alice", Some(DEVICE_ORIGIN), Some(&token),
+        json!({"action": "unlink", "from": "release"}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["links"], json!([]));
+    assert_eq!(read_fake_args(&args), vec!["room", "unlink", "design", "--source-room", "release", "--name", "alice", "--json"]);
+    next_matching(&mut console_ws, |v| v["type"] == "rooms.update").await;
+    next_matching(&mut device_ws, |v| v["type"] == "rooms.update").await;
+
+    // Broker errors verbatim, no rooms.update.
+    for (code, expected_status, expected_outcome, message) in [
+        ("E_ROOM_FORBIDDEN", StatusCode::FORBIDDEN, "room_forbidden", "Room \"design\" links need admin; companion has propose"),
+        ("E_ROOM_INVALID", StatusCode::BAD_REQUEST, "room_invalid", "a room cannot be linked to itself"),
+        ("E_ROOM_NOT_FOUND", StatusCode::NOT_FOUND, "room_not_found", "Room \"design\" does not exist"),
+    ] {
+        write_fake_response(&response, json!({"ok": false, "code": code, "error": message}));
+        let (status, body) = call(&local, intercom_put("/api/rooms/design/links", Some(CONSOLE_ORIGIN), None,
+            json!({"action": "link", "from": "design", "level": "comment"}))).await;
+        assert_eq!(status, expected_status, "{code}: {body}");
+        let error: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(error["outcome"], expected_outcome);
+        assert_eq!(error["code"], code);
+        assert_eq!(error["message"], message);
+        assert_no_frame(&mut console_ws, 100, |v| v["type"] == "rooms.update").await;
+        assert_no_frame(&mut device_ws, 100, |v| v["type"] == "rooms.update").await;
+    }
+
+    // Validation before any CLI call.
+    std::fs::write(&args, "").unwrap();
+    let invalid_bodies = [
+        json!({}),
+        json!({"action": "list", "from": "release"}),
+        json!({"action": "link", "level": "comment"}),
+        json!({"action": "link", "from": "", "level": "comment"}),
+        json!({"action": "link", "from": "  ", "level": "comment"}),
+        json!({"action": "link", "from": 7, "level": "comment"}),
+        json!({"action": "link", "from": "release"}),
+        json!({"action": "link", "from": "release", "level": "read"}),
+        json!({"action": "link", "from": "release", "level": "admin"}),
+        json!({"action": "link", "from": "release", "level": 7}),
+        json!({"action": "link", "from": "release", "level": "comment", "kinds": []}),
+        json!({"action": "link", "from": "release", "level": "comment", "kinds": "proposal"}),
+        json!({"action": "link", "from": "release", "level": "comment", "kinds": [""]}),
+        json!({"action": "link", "from": "release", "level": "comment", "topics": []}),
+        json!({"action": "link", "from": "release", "level": "comment", "topics": [1]}),
+        json!({"action": "unlink", "from": "release", "level": "comment"}),
+        json!({"action": "unlink", "from": "release", "kinds": ["proposal"]}),
+        json!({"action": "unlink", "from": "release", "topics": ["t"]}),
+        json!({"action": "unlink"}),
+    ];
+    for invalid in invalid_bodies {
+        let (status, body) = call(&local, intercom_put("/api/rooms/design/links", Some(CONSOLE_ORIGIN), None, invalid.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}: {body}");
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["outcome"], "bad_request");
+    }
+    for raw in ["[]", "not-json"] {
+        let req = request("PUT", "/api/rooms/design/links", Some(CONSOLE_ORIGIN), None)
+            .header("content-type", "application/json").body(Body::from(raw)).unwrap();
+        let (status, body) = call(&local, req).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{raw}: {body}");
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["outcome"], "bad_request");
+    }
+    let (status, body) = call(&local, intercom_put("/api/rooms/-bad/links", Some(CONSOLE_ORIGIN), None,
+        json!({"action": "unlink", "from": "release"}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, body) = call(&local, intercom_put("/api/rooms/design/links?operator=ghost", Some(CONSOLE_ORIGIN), None,
+        json!({"action": "unlink", "from": "release"}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["outcome"], "operator_not_configured");
+    let (status, body) = call(&local, get("/api/rooms/-bad/links", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(std::fs::read_to_string(&args).unwrap_or_default(), "", "validation failures never call the CLI");
+
+    // Device auth applies.
+    let (status, _) = call(&remote, get("/api/rooms/design/links", Some(DEVICE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = call(&remote, intercom_put("/api/rooms/design/links", Some(DEVICE_ORIGIN), None,
+        json!({"action": "unlink", "from": "release"}))).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = call(&remote, get("/api/rooms/design/links", Some(DEVICE_ORIGIN), Some("unknown"))).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn voice_helper_idle_shutdown_closes_and_relaunches_the_helper() {
+    let _env = EnvGuard::lock(&["GENTLE_COMPANION_VOICE_NODE", "GENTLE_PI_CONFIG_HOME", "GENTLE_SHELL_CONFIG_HOME", "GENTLE_SHELL_PREFIX"]);
+    let dir = scratch("voice-idle");
+    let (script, _args, _audio, response, _sleep, starts) = write_fake_voice_node(&dir);
+    unsafe {
+        std::env::set_var("GENTLE_COMPANION_VOICE_NODE", &script);
+        std::env::remove_var("GENTLE_PI_CONFIG_HOME");
+        std::env::remove_var("GENTLE_SHELL_CONFIG_HOME");
+        std::env::remove_var("GENTLE_SHELL_PREFIX");
+    }
+    let state = test_state();
+    let local = local_router(state.clone());
+    let root = dir.join("voice");
+    write_voice_install(&root);
+    let (status, body) = call(&local, put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({
+        "voiceHome": root.to_string_lossy(), "voiceHelperIdleSeconds": 1
+    }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let saved: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(saved["settings"]["voiceHelperIdleSeconds"], 1);
+    for invalid in [json!({"voiceHelperIdleSeconds": 86_401}), json!({"voiceHelperIdleSeconds": "1"}), json!({"voiceHelperIdleSeconds": -1})] {
+        let (status, body) = call(&local, put_json("/api/settings", Some(CONSOLE_ORIGIN), invalid.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}: {body}");
+    }
+
+    write_fake_response(&response, json!({"ok": true, "text": "first"}));
+    let (status, body) = call(&local, voice_post("/api/voice/transcribe", Some(CONSOLE_ORIGIN), None, vec![0u8; 3200])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(std::fs::read_to_string(&starts).unwrap().lines().count(), 1);
+    let first_pid = state.voice.lock().await.helper_pid().expect("helper pid");
+    let mut closed = false;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if state.voice.lock().await.helper_pid().is_none() {
+            closed = true;
+            break;
+        }
+    }
+    assert!(closed, "helper must close after the idle timeout");
+    assert_eq!(std::fs::read_to_string(&starts).unwrap().lines().count(), 1, "idle shutdown does not relaunch by itself");
+
+    write_fake_response(&response, json!({"ok": true, "text": "second"}));
+    let (status, body) = call(&local, voice_post("/api/voice/transcribe", Some(CONSOLE_ORIGIN), None, vec![0u8; 3200])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["text"], "second");
+    assert_eq!(std::fs::read_to_string(&starts).unwrap().lines().count(), 2, "next transcription relaunches the helper");
+    let second_pid = state.voice.lock().await.helper_pid().expect("new helper pid");
+    assert_ne!(second_pid, first_pid);
+
+    // 0 disables idle eviction: the helper stays alive.
+    let (status, body) = call(&local, put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({"voiceHelperIdleSeconds": 0}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert_eq!(state.voice.lock().await.helper_pid(), Some(second_pid), "0 disables idle shutdown");
+
+    // Enabling it while the helper is alive schedules the shutdown.
+    let (status, body) = call(&local, put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({"voiceHelperIdleSeconds": 1}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut closed = false;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if state.voice.lock().await.helper_pid().is_none() {
+            closed = true;
+            break;
+        }
+    }
+    assert!(closed, "enabling idle shutdown closes an already-running helper");
+    assert_eq!(std::fs::read_to_string(&starts).unwrap().lines().count(), 2);
+    state.voice.lock().await.shutdown().await;
+}
+
+
+#[cfg(unix)]
+#[tokio::test]
+async fn intercom_room_acl_passes_through_resolved_and_grant_warning() {
+    let _env = EnvGuard::lock(&["GENTLE_INTERCOM_CLI", "GENTLE_PI_AGENT_HOME", "PI_CODING_AGENT_DIR", "GENTLE_INTERCOM_SCOPE_ID"]);
+    let dir = scratch("intercom-acl-resolve");
+    let (script, args, _envs, response, _sleep) = write_intercom_fake_cli(&dir);
+    unsafe {
+        std::env::set_var("GENTLE_INTERCOM_CLI", &script);
+        std::env::remove_var("GENTLE_PI_AGENT_HOME");
+        std::env::remove_var("PI_CODING_AGENT_DIR");
+    }
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+    let (_device_id, token) = pair(&state).await;
+
+    let acl = json!([
+        {"participant": "01a20385-923a-757b-b490-a3fd686371df", "level": "admin",
+         "resolved": {"status": "connected", "sessionId": "01a20385-923a-757b-b490-a3fd686371df", "name": "alice"}},
+        {"participant": "6b2b0f7c-2d40-4e14-9a77-1e4e0e3a9b11", "level": "read", "resolved": {"status": "offline"}},
+        {"participant": "worker@fed:6f6285b6", "level": "comment", "resolved": {"status": "federated"}},
+        {"participant": "#ops", "level": "comment", "resolved": {"status": "link"}},
+        {"participant": "typo-name", "level": "read", "resolved": {"status": "unknown"}}
+    ]);
+    write_fake_response(&response, json!({"ok": true, "room": "design", "acl": acl}));
+    let (status, body) = call(&local, get("/api/rooms/design/acl?operator=companion", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!({"room": "design", "acl": acl}));
+    let (status, body) = call(&remote, get("/api/rooms/design/acl", Some(DEVICE_ORIGIN), Some(&token))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["acl"][0]["resolved"]["status"], "connected");
+
+    let warning = "participant \"typo-name\" does not match any currently connected session (saved as-is; a name-based entry stops matching if the session alias changes)";
+    std::fs::write(&args, "").unwrap();
+    write_fake_response(&response, json!({"ok": true, "room": "design", "acl": acl, "warning": warning}));
+    let intercom_put = |path: &str, origin: Option<&str>, token: Option<&str>, body: Value| {
+        request("PUT", path, origin, token)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let (status, body) = call(&local, intercom_put("/api/rooms/design/acl", Some(CONSOLE_ORIGIN), None,
+        json!({"action": "grant", "participant": "typo-name", "level": "read"}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let granted: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(granted["room"], "design");
+    assert_eq!(granted["acl"], acl);
+    assert_eq!(granted["warning"], warning);
+    assert_eq!(read_fake_args(&args), vec!["room", "grant", "design", "--participant", "typo-name", "--level", "read", "--name", "companion", "--json"]);
+
+    // Revoke has no warning; the field is omitted rather than sent as null.
+    write_fake_response(&response, json!({"ok": true, "room": "design", "acl": acl}));
+    let (status, body) = call(&local, intercom_put("/api/rooms/design/acl", Some(CONSOLE_ORIGIN), None,
+        json!({"action": "revoke", "participant": "typo-name"}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let revoked: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(revoked["acl"], acl);
+    assert!(revoked.get("warning").is_none());
+}

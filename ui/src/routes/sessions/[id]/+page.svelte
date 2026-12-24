@@ -33,6 +33,22 @@
   import { terminateAnswerState, terminateErrorState, terminatePath, type TerminateAnswer, type TerminateState } from '#lib/terminate.ts';
   import { handoffAnswerState, handoffErrorState, handoffPath, type HandoffAnswer, type HandoffState } from '#lib/handoff.ts';
   import {
+    VOICE_MAX_SECONDS,
+    VOICE_STATUS_PATH,
+    VOICE_TRANSCRIBE_PATH,
+    VOICE_TRANSCRIBE_TIMEOUT_MS,
+    formatVoiceTime,
+    insertTranscript,
+    voiceErrorState,
+    voiceInstalled as voiceStatusInstalled,
+    voiceMicFailure,
+    voiceTakeRefusal,
+    voiceTranscriptFrom,
+    type VoiceFailure,
+    type VoiceState
+  } from '#lib/voice-input.ts';
+  import { startVoiceCapture, type VoiceCapture } from '#lib/voice-capture.ts';
+  import {
     sessionAclBody, sessionAclErrorState, sessionAclRevokedMessage, sessionAclSummary, sessionAclView,
     sessionDevicesPath, type SessionAclErrorState, type SessionAclMode, type SessionAclView, type SessionDevicesAnswer
   } from '#lib/session-acl.ts';
@@ -616,6 +632,153 @@
   let feedEl = $state<HTMLDivElement | null>(null);
   let fileInput = $state<HTMLInputElement | null>(null);
   let promptEl = $state<HTMLTextAreaElement | null>(null);
+
+  // Voice input: the mic button is painted only while the daemon reports the model installed;
+  // the transcript lands in the draft at the caret and is never sent on its own.
+  let voiceReady = $state(false);
+  let voiceState = $state<VoiceState>('idle');
+  let voiceSeconds = $state(0);
+  let voiceError = $state<VoiceFailure | null>(null);
+  let voiceCapture: VoiceCapture | null = null;
+  let voiceTicker: ReturnType<typeof setInterval> | undefined;
+  let voiceStartedAt = 0;
+  const voiceAriaKey = $derived(
+    voiceState === 'recording' ? 'voice.stop'
+      : voiceState === 'requesting' ? 'voice.requesting'
+        : voiceState === 'transcribing' ? 'voice.transcribing'
+          : 'voice.action'
+  );
+
+  async function refreshVoiceStatus() {
+    try {
+      voiceReady = voiceStatusInstalled(await companion.request<unknown>(VOICE_STATUS_PATH));
+    } catch {
+      voiceReady = false;
+    }
+  }
+
+  function stopVoiceTicker() {
+    if (voiceTicker !== undefined) clearInterval(voiceTicker);
+    voiceTicker = undefined;
+  }
+
+  async function toggleVoice() {
+    if (voiceState === 'recording') {
+      stopVoice(false);
+      return;
+    }
+    if (voiceState === 'requesting' || voiceState === 'transcribing') return;
+    voiceError = null;
+    voiceState = 'requesting';
+    try {
+      voiceCapture = await startVoiceCapture();
+      voiceState = 'recording';
+      voiceStartedAt = Date.now();
+      voiceSeconds = 0;
+      stopVoiceTicker();
+      voiceTicker = setInterval(() => {
+        voiceSeconds = (Date.now() - voiceStartedAt) / 1000;
+        if (voiceSeconds >= VOICE_MAX_SECONDS) stopVoice(false);
+      }, 250);
+    } catch (error) {
+      voiceState = 'error';
+      voiceError = voiceMicFailure(error);
+    }
+  }
+
+  function stopVoice(cancel: boolean) {
+    stopVoiceTicker();
+    const capture = voiceCapture;
+    voiceCapture = null;
+    voiceSeconds = 0;
+    if (!capture) {
+      voiceState = 'idle';
+      return;
+    }
+    if (cancel) {
+      capture.cancel();
+      voiceState = 'idle';
+      return;
+    }
+    let bytes: Uint8Array<ArrayBuffer>;
+    try {
+      bytes = capture.stop();
+    } catch (error) {
+      voiceState = 'error';
+      voiceError = voiceMicFailure(error);
+      return;
+    }
+    const refusal = voiceTakeRefusal(bytes.byteLength);
+    if (refusal) {
+      voiceState = 'error';
+      voiceError = { state: 'error', messageKey: refusal, detail: '' };
+      return;
+    }
+    void transcribeVoice(bytes);
+  }
+
+  async function transcribeVoice(bytes: Uint8Array<ArrayBuffer>) {
+    voiceState = 'transcribing';
+    try {
+      const answer = await companion.request<unknown>(VOICE_TRANSCRIBE_PATH, {
+        method: 'POST',
+        headers: { 'content-type': 'audio/pcm' },
+        body: bytes
+      }, VOICE_TRANSCRIBE_TIMEOUT_MS);
+      const text = voiceTranscriptFrom(answer);
+      if (!text) {
+        voiceState = 'error';
+        voiceError = { state: 'error', messageKey: 'voice.error.empty_transcript', detail: '' };
+        return;
+      }
+      insertVoiceTranscript(text);
+      voiceState = 'idle';
+    } catch (error) {
+      voiceState = 'error';
+      voiceError = voiceErrorState(error);
+    }
+  }
+
+  function insertVoiceTranscript(text: string) {
+    const element = promptEl;
+    const next = insertTranscript(prompt, text, element?.selectionStart ?? null, element?.selectionEnd ?? null);
+    prompt = next.text;
+    void tick().then(() => {
+      if (!promptEl) return;
+      promptEl.focus();
+      promptEl.setSelectionRange(next.caret, next.caret);
+      autosize();
+    });
+  }
+
+  onDestroy(() => {
+    stopVoiceTicker();
+    voiceCapture?.cancel();
+    voiceCapture = null;
+  });
+
+  // Polled while the view is open: a model installed later in another terminal makes the
+  // button appear on the next refresh; until then the button is not painted at all.
+  $effect(() => {
+    void refreshVoiceStatus();
+    const timer = setInterval(() => { if (document.visibilityState === 'visible') void refreshVoiceStatus(); }, 30_000);
+    const onVisible = () => { if (document.visibilityState === 'visible') void refreshVoiceStatus(); };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => { clearInterval(timer); document.removeEventListener('visibilitychange', onVisible); };
+  });
+
+  // Escape cancels a take wherever the focus is (the mic button holds it while recording).
+  $effect(() => {
+    if (voiceState !== 'recording' && voiceState !== 'requesting') return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.isComposing) return;
+      event.preventDefault();
+      event.stopPropagation();
+      stopVoice(true);
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  });
 
   // Reset per-session UI state when navigating between sessions.
   let lastId = '';
@@ -1816,10 +1979,37 @@ $effect(() => { $langStore; });
                   onclick={stopTurn}
                 ><Icon name="close" size={14} />{t('session.detail.stop')}</button>
               {/if}
-              <div class="composer-actions"><button type="button" class="btn btn-ghost btn-icon attach" aria-label={t(uploading ? 'session.detail.uploading.aria' : 'session.detail.attach.aria')} title={t('session.detail.attach.aria')} disabled={uploading > 0 || uploadBlocked} onclick={() => fileInput?.click()}><Icon name="attach" size={20} /></button><button class="btn btn-primary send" aria-label={t(mode === 'plan' ? 'session.detail.send.plan' : steer && session.status === 'active' ? 'session.detail.steer.button' : 'session.detail.send.message')} disabled={companion.connection !== 'online' || uploading > 0 || invalidAttachments || (mode === 'auto' && !prompt.trim() && !attachments.some((attachment) => attachment.status === 'ready'))}>
+              <div class="composer-actions">{#if voiceReady}<button
+                type="button"
+                class="btn btn-ghost btn-icon mic"
+                class:recording={voiceState === 'recording'}
+                aria-label={t(voiceAriaKey)}
+                title={t(voiceAriaKey)}
+                aria-pressed={voiceState === 'recording'}
+                disabled={companion.connection !== 'online' || voiceState === 'requesting' || voiceState === 'transcribing'}
+                onclick={() => void toggleVoice()}>
+                <Icon name="mic" size={20} />
+                {#if voiceState === 'recording'}<span class="mic-dot" aria-hidden="true"></span>{/if}
+              </button>{/if}<button type="button" class="btn btn-ghost btn-icon attach" aria-label={t(uploading ? 'session.detail.uploading.aria' : 'session.detail.attach.aria')} title={t('session.detail.attach.aria')} disabled={uploading > 0 || uploadBlocked} onclick={() => fileInput?.click()}><Icon name="attach" size={20} /></button><button class="btn btn-primary send" aria-label={t(mode === 'plan' ? 'session.detail.send.plan' : steer && session.status === 'active' ? 'session.detail.steer.button' : 'session.detail.send.message')} disabled={companion.connection !== 'online' || uploading > 0 || invalidAttachments || (mode === 'auto' && !prompt.trim() && !attachments.some((attachment) => attachment.status === 'ready'))}>
               <Icon name="send" size={18} /><span>{t(mode === 'plan' ? !prompt.trim() && !attachments.length ? 'session.detail.plan.placeholder' : 'session.detail.send.plan' : steer && session.status === 'active' ? 'session.detail.steer.button' : 'session.detail.send.message')}</span>
             </button></div>
             </div>
+            {#if voiceState === 'recording'}
+              <p class="composer-notice voice-status" role="status">
+                <span class="mic-dot" aria-hidden="true"></span>
+                <span>{t('voice.recording', { time: formatVoiceTime(voiceSeconds) })}</span>
+                <button type="button" class="btn btn-ghost btn-sm" onclick={() => stopVoice(true)}>{t('voice.cancel')}</button>
+              </p>
+            {:else if voiceState === 'requesting'}
+              <p class="composer-notice voice-status" role="status">{t('voice.requesting')}</p>
+            {:else if voiceState === 'transcribing'}
+              <p class="composer-notice voice-status" role="status">{t('voice.transcribing')}</p>
+            {:else if voiceState === 'error' && voiceError}
+              <p class="composer-notice voice-error" role="alert">
+                <span>{t(voiceError.messageKey)}</span>
+                {#if voiceError.detail}<span class="voice-error-detail">{voiceError.detail}</span>{/if}
+              </p>
+            {/if}
             {#if uploading || invalidAttachments}<p class="composer-notice" role="status">{uploading ? 'Wait for attachments to finish uploading before sending.' : 'Fix or remove invalid attachments before sending.'}</p>{/if}
           {/if}
         </form>
@@ -2935,6 +3125,13 @@ $effect(() => { $langStore; });
   }
   .prompt-row textarea::placeholder { color: var(--term-dim); }
   .composer-bar { display: flex; align-items: center; gap: calc(8px * var(--dens)); min-width: 0; }
+  .mic.recording { color: var(--danger); }
+  .mic-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--danger); flex: none; }
+  .voice-status { display: flex; align-items: center; gap: calc(6px * var(--dens)); flex-wrap: wrap; }
+  .voice-status .mic-dot { animation: mic-pulse 1s ease-in-out infinite; }
+  .voice-error { color: var(--danger); }
+  .voice-error-detail { color: var(--text-2); }
+  @keyframes mic-pulse { 50% { opacity: 0.35; } }
   .mode-switch { padding: calc(2px * var(--dens)); border-radius: 12px; }
   .mode-switch button { display: flex; align-items: center; gap: calc(4px * var(--dens)); min-width: 44px; min-height: 44px; padding: 0 calc(10px * var(--dens)); font-size: 0.8rem; }
   .composer-actions { display: flex; align-items: center; gap: calc(8px * var(--dens)); margin-left: auto; }

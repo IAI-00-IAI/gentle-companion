@@ -1,0 +1,113 @@
+---
+type: Subsystem
+title: Salas de intercom
+description: La página /rooms de Companion y sus endpoints /api/rooms*, la identidad de operador con la que llama a la CLI de salas de gentle-intercom, las actualizaciones en vivo, la atribución y el mapa de errores.
+tags: [subsystem, rooms, intercom, rooms-v1, operator, acl, links]
+status: current
+generated: { by: agent:SOFY, at: 2026-12-24 }
+sources:
+  - id: intercom-rooms-rs
+    resource: server/src/intercom_rooms.rs
+    title: Resolución de la CLI, el mutex de salas, los handlers /api/rooms*, el mapa de errores y el poller de 8 s
+  - id: main-routes
+    resource: server/src/main.rs
+    title: Rutas /api/rooms locales y de dispositivo (alrededor de 3566 y 3717) y la señal intercom.update (5601)
+  - id: config-rs
+    resource: server/src/config.rs
+    title: Ajustes intercomOperators / intercomOperator (161-182)
+  - id: rooms-ui
+    resource: ui/src/routes/rooms/+page.svelte
+    title: "La página /rooms (F1-F4): lista de salas, registro, compositor, participantes, enlaces"
+  - id: rooms-lib
+    resource: ui/src/lib/rooms.ts
+    title: Contrato del cliente, formas y estado derivado de la página de salas
+  - id: cli-contract
+    resource: gentle-intercom/docs/rooms-cli-contract.md
+    title: El contrato de la CLI de salas de gentle-intercom que habla este daemon (formas JSON, códigos de salida, errores)
+---
+
+# Salas de intercom
+
+Companion muestra las **salas** de Gentle Intercom (`rooms-v1`) sin leer los ficheros del broker ni hablar por su socket: el daemon ejecuta la CLI de operador de gentle-intercom de una vez — `gentle-intercom room … --name <operador> --json` — y normaliza su JSON. El contrato completo de la CLI (formas, códigos de salida, códigos de error, paginación, límites de federación) vive en `docs/rooms-cli-contract.md` de gentle-intercom.
+
+## Identidad de operador
+
+- Ajustes `intercomOperators` (lista de nombres) e `intercomOperator` (el activo), por defecto `companion` (`server/src/config.rs:161-182`), validados por `validate_operators`: nombres `[A-Za-z0-9._-]{1,64}`, sin duplicados y el activo dentro de la lista.
+- Cualquier petición `/api/rooms*` acepta `?operator=<nombre>`: tiene que ser un operador configurado (`400 operator_not_configured` si no); ausente significa el activo.
+- El nombre del operador es también el id estable de sesión de la CLI, y el broker rechaza un segundo proceso vivo con el mismo nombre — por eso toda invocación de salas pasa por `AppState::intercom_lock` (un mutex para todos los operadores).
+- `/api/context` expone `intercom: { available, operators, defaultOperator }`; `available` es verdadero cuando la CLI se resuelve y, en Unix, existe el socket del broker.
+- **Ajustes → Salas** edita esos mismos dos valores desde la consola: la lista de operadores (añadir/quitar, validados `[A-Za-z0-9._-]{1,64}`, sin duplicados y nunca vacía) y el operador por defecto (un select sobre la lista). Al guardar se emite `intercom.update`, así que el selector de operador activo y la lista de participantes conocidos se refrescan. Un operador es una identidad, no una credencial: solo lee o escribe una sala si está en la ACL de esa sala.
+
+## Resolución de la CLI, entorno y timeout
+
+Orden (`resolve_cli`): `GENTLE_INTERCOM_CLI` (puesto pero irresoluble es autoritativo — sin reserva silenciosa), después la instalación en el home de agente (`<agent>/npm/node_modules/.bin/gentle-intercom`, o `<agent>/npm/node_modules/gentle-intercom/src/cli.mjs`), después `gentle-intercom` en `PATH`.
+El hijo recibe `PI_CODING_AGENT_DIR` solo si Companion lo tiene configurado explícitamente; si no, se quita para que la CLI use su propio valor por defecto (`~/.gentle-shell/agent`).
+Cada llamada tiene 8 segundos de timeout (`CLI_TIMEOUT`); pasado, la respuesta es `504 intercom_timeout`.
+
+## Endpoints
+
+Montados en los dos routers — consola local (`server/src/main.rs:3566-3582`) y dispositivos asociados (`:3717-3733`) — con handlers idénticos; el lado de dispositivo autentica primero al dispositivo.
+
+| Método | Ruta | Para qué |
+| --- | --- | --- |
+| GET | `/api/rooms` | lista las salas que el operador puede ver |
+| GET | `/api/rooms/{room}/entries?since&limit` | lee el registro a partir de un seq |
+| POST | `/api/rooms/{room}/entries` | añade una entrada: `{kind: "message"\|"proposal"\|"decision", text, topic?, replyTo?, basis?, supersedes?, noWake?}` |
+| POST | `/api/rooms/{room}/join` | unirse (el primer join crea la sala con el operador como admin) |
+| POST | `/api/rooms/{room}/leave` | salir |
+| GET/PUT | `/api/rooms/{room}/acl` | leer o cambiar la ACL (`{action: "grant"\|"revoke", …}`) |
+| GET/PUT | `/api/rooms/{room}/links` | leer o cambiar los enlaces locales (`{action: "link"\|"unlink", …}`) |
+
+Las entradas responden `201 {room, seq, entry, entryId}`. Validación del cuerpo: `topic` solo en propuesta (obligatorio) y decisión; `basis`/`supersedes` solo en decisión; `noWake` solo en mensaje.
+
+## Participantes de la ACL y resolución
+
+Una entrada de ACL es una identidad de participante: el UUID largo de la sesión, el nombre completo de la sesión o su alias (sin distinguir mayúsculas), un nombre de operador (por ejemplo `companion`), o `<id>@fed:<fp8>` para un participante federado. Un id corto de 8 hex no vale. `grant` no valida que exista — una entrada mal escrita no da acceso a nadie hasta que ese nombre o id exista (revócala si fue un error); no hay cajón comodín `human`, y renombrar una sesión invalida una entrada concedida por su nombre viejo.
+
+`GET/PUT /api/rooms/{room}/acl` responde `{room, acl: [{participant, level, resolved?}], warning?}`: el broker resuelve cada fila en `resolved` (`connected` con name/sessionId, `offline`, `federated`, `link`, `unknown`). La interfaz pinta un chip de estado (`conectado como …` / `offline` / `federado` / `enlace` / `desconocido`) y un chip de tipo (operador / sesión / federado / externo), y el selector **Participante conocido** lista los operadores configurados y las sesiones conocidas más `Otro…` para pegar un id. Conceder a un participante desconocido responde `200` con el `warning` de nivel superior (ámbar, no bloqueante, reenviado verbatim); revoke y GET no llevan aviso.
+
+## Atribución (`via`)
+
+La entrada de un dispositivo asociado la firma el daemon: el id autenticado del dispositivo se resuelve a su nombre y viaja a la CLI como `--via-device <nombre>`; la consola no manda `via`. Un cuerpo que traiga `via` se rechaza (`400 "via is set by the daemon from the authenticated device."`). El broker persiste `entry.via = { device? }` (`room-via-v1`): es atribución, no autenticación.
+
+## Actualizaciones en vivo
+
+- Cada mutación correcta emite `{type: "rooms.update"}` por el WebSocket — solo señal, sin contenido.
+- Un poller de fondo (`poll_loop`) corre cada 8 s (`POLL_INTERVAL`), solo mientras hay al menos un socket de navegador conectado; `poll_once` compara el `lastSeq` por sala de cada operador y emite `rooms.update` si algo cambió.
+- `intercom.update` se emite cuando cambian los ajustes del operador de intercom (`main.rs:5601`).
+
+## Errores
+
+Los errores de salas de la CLI se convierten en un estado HTTP y un `outcome`, y el mensaje de la CLI se reenvía **tal cual** (`{outcome, message, code?, reason?}`, donde `message` es el `error` de la CLI):
+
+| Código CLI | HTTP | outcome |
+| --- | --- | --- |
+| `E_ROOM_FORBIDDEN` | 403 | `room_forbidden` |
+| `E_ROOM_NOT_FOUND` | 404 | `room_not_found` |
+| `E_ROOM_INVALID`, `E_ROOM_REF`, `E_USAGE`, `E_INVALID` | 400 | `room_invalid` |
+| `E_ROOM_DUPLICATE` | 409 | `room_duplicate` |
+| `E_ROOM_LAST_ADMIN` | 409 | `room_last_admin` |
+| `E_ROOM_REFUSED` | 409 | `room_refused` |
+| `E_ROOM_UNSUPPORTED` | 501 | `room_unsupported` |
+| `E_CONNECTION` (o CLI que no se resuelve) | 503 | `intercom_unavailable` |
+| timeout / no se puede arrancar o leer la CLI | 504 `intercom_timeout` / 502 `intercom_failed` | |
+
+## Interfaz (`/rooms`)
+
+La página de Salas (`ui/src/routes/rooms/+page.svelte`, estado en `ui/src/lib/rooms.ts`) está en la navegación de la consola local y de los dispositivos asociados:
+
+- **Lista de salas**: se pliega desde el título con insignia de no leídas; un panel con cabecera de tres áreas y el registro.
+- **Registro**: tarjetas por tipo (mensaje / propuesta / decisión) con tema, responde a, base, sustituye a (tachado), `via` y `vía #sala`; cargar anteriores / saltar a lo reciente; aviso al registrar una decisión.
+- **Compositor**: tipo, tema, responde a, sustituye a, base; **Nueva sala**, **Salir** y **Participantes** (niveles de ACL `read | comment | propose | decide | admin`; solo un admin cambia un nivel o concede/revoca).
+- **Enlaces** (salas locales): la cabecera de la sala abre el diálogo de enlaces (`from`, nivel `comment|propose|decide`, filtros `kinds`/`topics`) con **Enlazar** / **Quitar enlace**; toda operación de enlaces, listar incluido, necesita **admin** (`E_ROOM_FORBIDDEN` si no).
+- **Selector de operador**: alimentado por `/api/context` (`operators`, `defaultOperator`).
+- **Voz**: el micrófono del compositor aparece solo si `/api/voice/status` dice `installed: true` — ver [Voz](voice_es-ES.md).
+
+**Sin salas federadas en Companion**: la CLI es local a este broker; las salas federadas viven en la herramienta `intercom` de Pi y no se listan aquí. No hay un 403 general sobre salas — el acceso lo decide por sala la ACL del broker para el operador elegido, y el daemon reenvía lo que conteste la CLI.
+
+## Relacionados
+
+- [Protocolo](protocol_es-ES.md) — `rooms.update`, `intercom.update`, `settings.update` en el WS del navegador
+- [Interfaz](ui_es-ES.md) — rutas y estado de conexión
+- [Voz](voice_es-ES.md) — el micrófono del compositor y `/api/voice/*`
+- `docs/rooms-cli-contract.md` de gentle-intercom — el contrato que habla este daemon
