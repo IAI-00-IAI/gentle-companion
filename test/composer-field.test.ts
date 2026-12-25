@@ -65,10 +65,15 @@ test('the dark field has a boundary, since its fill cannot separate it', () => {
 	// highest any darker fill can reach, because black is the floor. The contrast
 	// ratio is 1.19:1 and no background change improves it, so a fill-only fix is
 	// impossible in this theme. A border is the only thing that can delimit it.
+	// This test used to pin the fixed #7d5874 border (3.52:1 against the black field and 2.95:1
+	// against the panel). Ricardo: the prompt textarea border read pink in every theme, because
+	// that hex is a purple-pink that never followed the palette. It is now derived from the
+	// theme's own border-strong lifted toward its text, which keeps the boundary at 3:1 on the
+	// dark field and the panel in every catalogue and custom palette.
 	assert.match(
 		sessionPage,
-		/:global\(\[data-theme='dark'\]\)\s*\.prompt-row textarea\s*\{[^}]*border-color:\s*#7d5874/,
-		'the dark field needs a #7d5874 border: 3.52:1 against the black field and 2.95:1 against the panel, meeting WCAG 1.4.11 for a component boundary'
+		/:global\(\[data-theme='dark'\]\)\s*\.prompt-row textarea\s*\{[^}]*border-color:\s*color-mix\(in srgb, var\(--border-strong\) 60%, var\(--text\)\)/,
+		'the dark field border follows the theme tokens instead of a fixed pink hex'
 	);
 	// The light theme keeps no visible border; its tint already separates at dE 15.2.
 	const base = sessionPage.match(/\.prompt-row textarea \{[^}]*\}/);

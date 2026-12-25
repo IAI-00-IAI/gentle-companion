@@ -8,6 +8,8 @@
 .automation-workspace .hero-copy { display: flex; align-items: center; gap: calc(18px * var(--dens)); min-width: 0; flex: 1; }
 .automation-workspace .hero-copy > div { min-width: 0; }
 .automation-workspace .clay-icon { width: 74px; height: 74px; object-fit: contain; flex-shrink: 0; filter: drop-shadow(0 8px 8px rgb(0 0 0 / .18)); }
+.automation-workspace .clay-icon.section-art-hero { display: block; }
+.automation-workspace .clay-icon.section-art-hero svg { width: 100%; height: 100%; }
 .automation-workspace .eyebrow { display: block; color: var(--accent-text); font-size: .65rem; letter-spacing: .16em; font-weight: 750; margin-bottom: calc(8px * var(--dens)); }
 .automation-workspace h1 { font-size: clamp(1.3rem, 2.4vw, 1.9rem); overflow-wrap: anywhere; }
 .automation-workspace .hero-copy p { font-size: .82rem; margin-top: calc(8px * var(--dens)); }
@@ -162,3 +164,18 @@
   .automation-detail .detail-definition-head .automation-actions { width: 100%; }
 }
 @media(prefers-reduced-motion: reduce) { .automation-workspace * { transition: none !important; animation: none !important; } }
+
+/* The automations page fills the available height and the list card grows with it: the list
+   scrolls inside the card instead of the card stopping at a fixed max-height (Ricardo: «el panel
+   de automatizaciones tmb se ve limitado o fijo, se debería extender al espacio disponible»). */
+.automation-workspace.automations-page { display: flex; flex-direction: column; min-height: 0; }
+.automation-workspace.automations-page .collection { flex: 1 1 auto; min-height: 0; }
+.automation-workspace.automations-page .collection-scroll { flex: 1 1 auto; min-height: 0; max-height: none; }
+@media (max-width: 900px) {
+  /* On a phone the page grows with its content (the content box scrolls) and the card extends
+     to the end of the page: no inner scroll cap on the list, so the panel ends where the page
+     ends instead of stopping at 60vh or squeezing the list into the leftover viewport. */
+  .automation-workspace.automations-page { flex: 1 0 auto; }
+  .automation-workspace.automations-page .collection { flex: 1 1 auto; }
+  .automation-workspace.automations-page .collection-scroll { flex: 0 0 auto; max-height: none; overflow-y: visible; }
+}

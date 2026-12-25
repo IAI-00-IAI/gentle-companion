@@ -157,6 +157,9 @@ test('every derived token follows the colour the person set', () => {
 	// The list the palette used to leave at the Companion pink: buttons, tints, glows,
 	// selection, the sunken wells, the strong/soft borders and the diff fills.
 	assert.deepEqual(derivedCustomTokens(FULL), {
+		// Added with the hover fix: --accent-hover follows the palette accent toward the text, so
+		// a custom palette no longer turns the primary button pink on hover.
+		'--accent-hover': 'color-mix(in srgb, #E0C15A 82%, #F3F6F9)',
 		'--accent-soft': 'color-mix(in srgb, #E0C15A 12%, transparent)',
 		'--accent-line': 'color-mix(in srgb, #E0C15A 38%, transparent)',
 		'--accent-text': '#E0C15A',
@@ -182,6 +185,7 @@ test('a token the person did not set derives nothing, and the base palette keeps
 	// --surface-2 for a palette that never touched their sources would replace values the
 	// base palette is entitled to keep.
 	assert.deepEqual(derivedCustomTokens({ '--accent': '#E0C15A' }), {
+		'--accent-hover': 'color-mix(in srgb, #E0C15A 82%, #F6EFF3)',
 		'--accent-soft': 'color-mix(in srgb, #E0C15A 12%, transparent)',
 		'--accent-line': 'color-mix(in srgb, #E0C15A 38%, transparent)',
 		'--accent-text': '#E0C15A',

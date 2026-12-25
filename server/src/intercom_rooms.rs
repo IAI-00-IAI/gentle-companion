@@ -111,6 +111,10 @@ impl IntercomError {
         Self::new(StatusCode::BAD_REQUEST, "bad_request", Some("bad_request"), message)
     }
 
+    fn failed_body(message: &str) -> Value {
+        Self::new(StatusCode::BAD_GATEWAY, "intercom_failed", Some("intercom_failed"), message).body()
+    }
+
     fn operator_not_configured(name: &str) -> Self {
         Self::new(
             StatusCode::BAD_REQUEST,
@@ -795,6 +799,12 @@ fn optional_string_field(object: &Map<String, Value>, key: &str) -> Result<Optio
     }
 }
 
+const MAX_ATTACHMENTS: usize = 5;
+const MAX_ATTACHMENT_CONTENT_BYTES: usize = 65_536;
+const MAX_ATTACHMENT_TOTAL_BYTES: usize = 204_800;
+const ATTACHMENT_TYPES: [&str; 3] = ["file", "snippet", "context"];
+const ATTACHMENT_KEYS: [&str; 5] = ["type", "name", "content", "language", "sha256"];
+
 #[derive(Debug)]
 struct EntryInput {
     kind: String,
@@ -804,6 +814,76 @@ struct EntryInput {
     basis: Option<Vec<String>>,
     supersedes: Option<String>,
     no_wake: bool,
+    attachments: Option<Vec<Value>>,
+}
+
+/// Validate the optional `attachments` array with the same limits the broker and CLI
+/// enforce: max 5 inline attachments, 64 KiB each, 200 KiB total.
+fn parse_attachments(object: &Map<String, Value>) -> Result<Option<Vec<Value>>, IntercomError> {
+    let items = match object.get("attachments") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Array(items)) => items,
+        Some(_) => return Err(IntercomError::bad_request("attachments must be a list.")),
+    };
+    if items.is_empty() {
+        return Ok(None);
+    }
+    if items.len() > MAX_ATTACHMENTS {
+        return Err(IntercomError::bad_request(format!("attachments may hold at most {MAX_ATTACHMENTS} items.")));
+    }
+    let mut total = 0usize;
+    let mut normalized = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(fields) = item.as_object() else {
+            return Err(IntercomError::bad_request("each attachment must be an object."));
+        };
+        for key in fields.keys() {
+            if !ATTACHMENT_KEYS.contains(&key.as_str()) {
+                return Err(IntercomError::bad_request(format!("unknown attachment field: {key}")));
+            }
+        }
+        let kind = match fields.get("type") {
+            Some(Value::String(kind)) if ATTACHMENT_TYPES.contains(&kind.as_str()) => kind.clone(),
+            _ => return Err(IntercomError::bad_request("attachment type must be \"file\", \"snippet\" or \"context\".")),
+        };
+        let name = match fields.get("name") {
+            Some(Value::String(name)) if !name.trim().is_empty() && name.chars().count() <= 200 => name.clone(),
+            _ => return Err(IntercomError::bad_request("attachment name is required and must be 1-200 characters.")),
+        };
+        let content = match fields.get("content") {
+            Some(Value::String(content)) if content.len() <= MAX_ATTACHMENT_CONTENT_BYTES => content.clone(),
+            Some(Value::String(_)) => {
+                return Err(IntercomError::bad_request("attachment content must be at most 65536 bytes."))
+            }
+            _ => return Err(IntercomError::bad_request("attachment content must be a string.")),
+        };
+        total += content.len();
+        if total > MAX_ATTACHMENT_TOTAL_BYTES {
+            return Err(IntercomError::bad_request("attachments content total must be at most 204800 bytes."));
+        }
+        let mut clean = Map::new();
+        clean.insert("type".into(), json!(kind));
+        clean.insert("name".into(), json!(name));
+        clean.insert("content".into(), json!(content));
+        if let Some(language) = fields.get("language").filter(|value| !value.is_null()) {
+            match language {
+                Value::String(language) if language.chars().count() <= 64 => {
+                    clean.insert("language".into(), json!(language));
+                }
+                _ => return Err(IntercomError::bad_request("attachment language must be a string of at most 64 characters.")),
+            }
+        }
+        if let Some(sha) = fields.get("sha256").filter(|value| !value.is_null()) {
+            match sha {
+                Value::String(sha) if sha.len() == 64 && sha.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()) => {
+                    clean.insert("sha256".into(), json!(sha));
+                }
+                _ => return Err(IntercomError::bad_request("attachment sha256 must be 64 lowercase hex characters.")),
+            }
+        }
+        normalized.push(Value::Object(clean));
+    }
+    Ok(Some(normalized))
 }
 
 fn parse_entry_input(object: &Map<String, Value>) -> Result<EntryInput, IntercomError> {
@@ -871,7 +951,8 @@ fn parse_entry_input(object: &Map<String, Value>) -> Result<EntryInput, Intercom
     if object.get("noWake").is_some_and(|value| !value.is_null()) && kind != "message" {
         return Err(IntercomError::bad_request("noWake is only allowed on a message."));
     }
-    Ok(EntryInput { kind, text, topic, reply_to, basis, supersedes, no_wake })
+    let attachments = parse_attachments(object)?;
+    Ok(EntryInput { kind, text, topic, reply_to, basis, supersedes, no_wake, attachments })
 }
 
 fn entry_cli_args(room: &str, input: &EntryInput, via_device: Option<&str>) -> Vec<String> {
@@ -985,10 +1066,35 @@ async fn post_entry(
         }
         None => None,
     };
-    let args = entry_cli_args(&room, &input, via_device.as_deref());
+    let mut args = entry_cli_args(&room, &input, via_device.as_deref());
     let host = scope.as_ref().map(|(host, _)| host.as_str());
     let origin = scope.as_ref().map(|(_, origin)| origin.as_str());
-    match run_room_cli_scoped(&state.intercom_lock, &operator, &args, host, origin).await {
+    let mut attachment_file: Option<PathBuf> = None;
+    if let Some(attachments) = &input.attachments {
+        if scope.is_some() {
+            return crate::json_reply(
+                StatusCode::BAD_REQUEST,
+                IntercomError::bad_request("attachments are not supported in federated rooms yet").body(),
+            );
+        }
+        let path = state.temp_root.join(format!("room-attachments-{}.json", uuid::Uuid::new_v4().simple()));
+        if let Err(error) = tokio::fs::create_dir_all(&state.temp_root).await {
+            tracing::warn!(%error, "could not create attachments temp dir");
+            return crate::json_reply(StatusCode::BAD_GATEWAY, IntercomError::failed_body("Could not write attachments."));
+        }
+        if let Err(error) = tokio::fs::write(&path, serde_json::to_vec(attachments).unwrap_or_default()).await {
+            tracing::warn!(%error, "could not write attachments temp file");
+            return crate::json_reply(StatusCode::BAD_GATEWAY, IntercomError::failed_body("Could not write attachments."));
+        }
+        args.push("--attachments-file".to_string());
+        args.push(path.to_string_lossy().to_string());
+        attachment_file = Some(path);
+    }
+    let result = run_room_cli_scoped(&state.intercom_lock, &operator, &args, host, origin).await;
+    if let Some(path) = attachment_file {
+        let _ = tokio::fs::remove_file(&path).await;
+    }
+    match result {
         Ok(value) => {
             let room_name = value.get("room").and_then(Value::as_str).map(str::to_string).unwrap_or(room);
             let entry = value.get("entry").cloned().unwrap_or(Value::Null);
@@ -1325,7 +1431,14 @@ async fn get_links(state: crate::AppState, room: String, query: HashMap<String, 
     match run_room_cli_scoped(&state.intercom_lock, &operator, &args, host, origin).await {
         Ok(value) => {
             let (room_name, links) = links_response(value.clone(), &room);
-            let payload = with_scope_fields(json!({ "room": room_name, "links": links }), &value);
+            let mut payload = with_scope_fields(json!({ "room": room_name, "links": links }), &value);
+            if scope.is_none() {
+                let outgoing_args = vec!["links".to_string(), room.clone(), "--outgoing".to_string()];
+                if let Ok(outgoing_value) = run_room_cli(&state.intercom_lock, &operator, &outgoing_args).await {
+                    let outgoing = outgoing_value.get("links").cloned().unwrap_or_else(|| json!([]));
+                    payload["outgoing"] = outgoing;
+                }
+            }
             crate::json_reply(StatusCode::OK, payload)
         }
         Err(error) => crate::json_reply(error.status, error.body()),

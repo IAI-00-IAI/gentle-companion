@@ -7,7 +7,7 @@
   import AutomationFlow from '#lib/AutomationFlow.svelte';
   import { companion } from '#lib/companion.svelte.ts';
   import '#lib/automation.css';
-  import clayIcon from '../../../assets/automation-clay.svg';
+  import SectionArt from '#lib/SectionArt.svelte';
   import AutomationBadge from '#lib/AutomationBadge.svelte';
   import AutomationPagination from '#lib/AutomationPagination.svelte';
   import { automationDraft, automationTime, automationSchedule, automationNextRun, automationDuration, automationTokenHeaders, automationTriggerState, pageItems, storedAutomationToken } from '#lib/automations.ts';
@@ -155,7 +155,7 @@ $effect(() => { $langStore; });
   {:else}
     <header class="automation-hero detail-header">
       <div class="hero-copy">
-        <img class="clay-icon" src={clayIcon} alt="" width="74" height="74" />
+        <span class="clay-icon section-art-hero"><SectionArt name="automations" /></span>
         <div>
           <h1>{automation.name}</h1>
           <div class="detail-status-line"><span>{triggerText(trigger).label}</span>{#if running}<AutomationBadge status="running" />{/if}</div>

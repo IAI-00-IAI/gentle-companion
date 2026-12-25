@@ -11753,15 +11753,23 @@ async fn intercom_room_links_get_put_validate_and_emit_rooms_update() {
     write_fake_response(&response, json!({"ok": true, "room": "design", "links": initial["links"]}));
     let (status, body) = call(&local, get("/api/rooms/design/links?operator=alice", Some(CONSOLE_ORIGIN), None)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), initial);
-    assert_eq!(read_fake_args(&args), vec!["room", "links", "design", "--name", "alice", "--json"]);
+    let listed_links: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(listed_links["room"], "design");
+    assert_eq!(listed_links["links"], initial["links"]);
+    assert_eq!(listed_links["outgoing"], initial["links"]);
+    assert_eq!(read_fake_args(&args), vec![
+        "room", "links", "design", "--name", "alice", "--json",
+        "room", "links", "design", "--outgoing", "--name", "alice", "--json",
+    ]);
     assert_no_frame(&mut console_ws, 100, |v| v["type"] == "rooms.update").await;
     assert_no_frame(&mut device_ws, 100, |v| v["type"] == "rooms.update").await;
 
     // Device can read links too (no 403 for rooms; the broker decides admin).
     let (status, body) = call(&remote, get("/api/rooms/design/links", Some(DEVICE_ORIGIN), Some(&token))).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), initial);
+    let device_links: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(device_links["room"], "design");
+    assert_eq!(device_links["links"], initial["links"]);
 
     let intercom_put = |path: &str, origin: Option<&str>, token: Option<&str>, body: Value| {
         request("PUT", path, origin, token)
@@ -12314,4 +12322,180 @@ async fn a_signed_gateway_prompt_reaches_the_virtual_session_inbox() {
         signed_call(&other_fp, &other_key, "POST", "/federation/sessions/companion/prompt", prompt_body.as_bytes()),
     ).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+// ------------------------------------------------------- Room outgoing links and attachments
+
+#[cfg(unix)]
+#[tokio::test]
+async fn intercom_room_links_include_outgoing_locally_only() {
+    let _env = EnvGuard::lock(&["GENTLE_INTERCOM_CLI", "GENTLE_PI_AGENT_HOME", "PI_CODING_AGENT_DIR", "GENTLE_INTERCOM_SCOPE_ID"]);
+    let dir = scratch("intercom-outgoing");
+    write_intercom_broker_socket(&dir);
+    let script = dir.join("fake-cli.sh");
+    let args = dir.join("args.txt");
+    let content = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$@" >> '{}'
+outgoing=0; host=""; prev=""
+for a in "$@"; do
+  if [ "$a" = "--outgoing" ]; then outgoing=1; fi
+  if [ "$prev" = "--host" ]; then host="$a"; fi
+  prev="$a"
+done
+if [ "$1" = "room" ] && [ "$2" = "links" ]; then
+  if [ "$outgoing" = "1" ]; then
+    printf '{{"ok":true,"room":"design","links":[{{"room":"release","level":"propose","filter":{{"kinds":["proposal"]}}}}]}}\n'
+  elif [ -n "$host" ]; then
+    printf '{{"ok":true,"room":"design","host":"%s","federated":true,"links":[{{"from":"infra","level":"comment"}}]}}\n' "$host"
+  else
+    printf '{{"ok":true,"room":"design","links":[{{"from":"infra","level":"comment"}}]}}\n'
+  fi
+  exit 0
+fi
+printf '{{"ok":true}}\n'
+"#,
+        args.display()
+    );
+    std::fs::write(&script, content).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    unsafe {
+        std::env::set_var("GENTLE_INTERCOM_CLI", &script);
+        std::env::set_var("PI_CODING_AGENT_DIR", dir.join("agent"));
+        std::env::remove_var("GENTLE_PI_AGENT_HOME");
+    }
+    let state = test_state();
+    let local = local_router(state.clone());
+    let (status, body) = call(&local, put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({
+        "intercomOperators": ["companion"], "intercomOperator": "companion",
+        "intercomGateways": ["gw@fed:1234abcd"]
+    }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = call(&local, get("/api/rooms/design/links", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let links: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(links["links"], json!([{"from": "infra", "level": "comment"}]));
+    assert_eq!(links["outgoing"], json!([{"room": "release", "level": "propose", "filter": {"kinds": ["proposal"]}}]));
+    let logged = std::fs::read_to_string(&args).unwrap();
+    let lines: Vec<&str> = logged.lines().collect();
+    assert!(lines.windows(4).any(|w| w == ["room", "links", "design", "--outgoing"]), "{lines:?}");
+    assert!(lines.contains(&"companion") && lines.contains(&"--json"), "{lines:?}");
+
+    // Federated: incoming only, no outgoing field and no --outgoing call.
+    std::fs::write(&args, "").unwrap();
+    let (status, body) = call(&local, get("/api/rooms/design/links?host=gw@fed:1234abcd", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let federated: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(federated["host"], "gw@fed:1234abcd");
+    assert!(federated.get("outgoing").is_none(), "{federated}");
+    let logged = std::fs::read_to_string(&args).unwrap();
+    assert!(!logged.contains("--outgoing"), "federated links must not ask for outgoing: {logged}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn intercom_room_attachments_are_validated_and_passed_by_file() {
+    let _env = EnvGuard::lock(&["GENTLE_INTERCOM_CLI", "GENTLE_PI_AGENT_HOME", "PI_CODING_AGENT_DIR", "GENTLE_INTERCOM_SCOPE_ID"]);
+    let dir = scratch("intercom-attachments");
+    write_intercom_broker_socket(&dir);
+    let script = dir.join("fake-cli.sh");
+    let args = dir.join("args.txt");
+    let copied = dir.join("attachments-copied.json");
+    let content = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$@" >> '{}'
+attfile=""; prev=""
+for a in "$@"; do if [ "$prev" = "--attachments-file" ]; then attfile="$a"; fi; prev="$a"; done
+if [ -n "$attfile" ] && [ -f "$attfile" ]; then /bin/cat "$attfile" > '{}'; fi
+if [ "$1" = "room" ] && [ "$2" = "post" ]; then
+  if [ -n "$attfile" ]; then
+    printf '{{"ok":true,"room":"design","seq":7,"entryId":"e7","entry":{{"seq":7,"id":"e7","kind":"message","from":{{"id":"companion"}},"ts":1,"text":"con adjunto","attachments":[{{"type":"file","name":"notes.txt","content":"hola","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}]}}}}\n'
+  else
+    printf '{{"ok":true,"room":"design","seq":8,"entryId":"e8","entry":{{"seq":8,"id":"e8","kind":"message","from":{{"id":"companion"}},"ts":1,"text":"sin adjunto"}}}}\n'
+  fi
+  exit 0
+fi
+printf '{{"ok":true}}\n'
+"#,
+        args.display(), copied.display()
+    );
+    std::fs::write(&script, content).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    unsafe {
+        std::env::set_var("GENTLE_INTERCOM_CLI", &script);
+        std::env::set_var("PI_CODING_AGENT_DIR", dir.join("agent"));
+        std::env::remove_var("GENTLE_PI_AGENT_HOME");
+    }
+    let state = test_state();
+    let local = local_router(state.clone());
+    let (status, body) = call(&local, put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({
+        "intercomOperators": ["companion"], "intercomOperator": "companion",
+        "intercomGateways": ["gw@fed:1234abcd"]
+    }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let sha = "a".repeat(64);
+
+    // Valid attachment: 201 with entry.attachments, CLI gets --attachments-file with the JSON,
+    // and the temp file is removed afterwards.
+    let (status, body) = call(&local, intercom_post("/api/rooms/design/entries", Some(CONSOLE_ORIGIN), None,
+        json!({"kind": "message", "text": "con adjunto", "attachments": [
+            {"type": "file", "name": "notes.txt", "content": "hola", "sha256": sha}
+        ]}))).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let created: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(created["entry"]["attachments"][0]["name"], "notes.txt");
+    assert_eq!(created["entry"]["attachments"][0]["type"], "file");
+    let logged = std::fs::read_to_string(&args).unwrap();
+    let lines: Vec<&str> = logged.lines().collect();
+    let flag_index = lines.iter().position(|line| *line == "--attachments-file").expect("attachments flag");
+    let path = lines[flag_index + 1];
+    assert!(path.contains("room-attachments-") && path.ends_with(".json"), "{path}");
+    assert!(!std::path::Path::new(path).exists(), "temp attachments file must be removed");
+    let sent: Value = serde_json::from_str(&std::fs::read_to_string(&copied).unwrap()).unwrap();
+    assert_eq!(sent, json!([{"type": "file", "name": "notes.txt", "content": "hola", "sha256": sha}]));
+
+    // No attachments: no flag and plain entry.
+    std::fs::write(&args, "").unwrap();
+    let (status, body) = call(&local, intercom_post("/api/rooms/design/entries", Some(CONSOLE_ORIGIN), None,
+        json!({"kind": "message", "text": "sin adjunto"}))).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(serde_json::from_str::<Value>(&body).unwrap()["entry"].get("attachments").is_none());
+    assert!(!std::fs::read_to_string(&args).unwrap().contains("--attachments-file"));
+
+    // Validation table: 400 bad_request before any CLI call.
+    std::fs::write(&args, "").unwrap();
+    let big = "a".repeat(65_537);
+    let total_big: Vec<Value> = (0..4).map(|i| json!({"type": "file", "name": format!("f{i}.txt"), "content": "b".repeat(60_000)})).collect();
+    let invalid_cases = [
+        json!({"kind": "message", "text": "x", "attachments": "nope"}),
+        json!({"kind": "message", "text": "x", "attachments": (0..6).map(|i| json!({"type": "file", "name": format!("f{i}.txt"), "content": "a"})).collect::<Vec<_>>()}),
+        json!({"kind": "message", "text": "x", "attachments": [{"type": "file", "name": "big.txt", "content": big}]}),
+        json!({"kind": "message", "text": "x", "attachments": [{"type": "file", "name": "", "content": "a"}]}),
+        json!({"kind": "message", "text": "x", "attachments": [{"type": "file", "name": "n".repeat(201), "content": "a"}]}),
+        json!({"kind": "message", "text": "x", "attachments": [{"type": "image", "name": "a.png", "content": "a"}]}),
+        json!({"kind": "message", "text": "x", "attachments": [{"type": "file", "name": "a.txt", "content": "a", "language": "l".repeat(65)}]}),
+        json!({"kind": "message", "text": "x", "attachments": [{"type": "file", "name": "a.txt", "content": "a", "sha256": "a".repeat(63)}]}),
+        json!({"kind": "message", "text": "x", "attachments": [{"type": "file", "name": "a.txt", "content": "a", "sha256": "A".repeat(64)}]}),
+        json!({"kind": "message", "text": "x", "attachments": [{"type": "file", "name": "a.txt", "content": "a", "extra": 1}]}),
+        json!({"kind": "message", "text": "x", "attachments": [1]}),
+        json!({"kind": "message", "text": "x", "attachments": total_big}),
+    ];
+    for invalid in invalid_cases {
+        let (status, body) = call(&local, intercom_post("/api/rooms/design/entries", Some(CONSOLE_ORIGIN), None, invalid.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}: {body}");
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["outcome"], "bad_request");
+    }
+    assert_eq!(std::fs::read_to_string(&args).unwrap_or_default(), "", "validation failures never call the CLI");
+
+    // Federated: attachments refused with a clear message and no CLI call.
+    let (status, body) = call(&local, intercom_post("/api/rooms/design/entries?host=gw@fed:1234abcd", Some(CONSOLE_ORIGIN), None,
+        json!({"kind": "message", "text": "x", "attachments": [{"type": "file", "name": "a.txt", "content": "a"}]}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let error: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(error["outcome"], "bad_request");
+    assert!(error["message"].as_str().unwrap().contains("attachments are not supported in federated rooms yet"));
+    assert_eq!(std::fs::read_to_string(&args).unwrap_or_default(), "");
 }

@@ -102,6 +102,7 @@
             var derived = [
               ['--accent-soft', '--accent', function (c) { return tint(c, 12, 'transparent'); }],
               ['--accent-line', '--accent', function (c) { return tint(c, 38, 'transparent'); }],
+              ['--accent-hover', '--accent', function (c) { return tint(c, 82, inForce('--text')); }],
               ['--accent-text', '--accent', function (c) { return c; }],
               ['--dot-color', '--accent', function (c) { return c; }],
               ['--glow', '--accent', function (c) { return '0 10px 30px ' + tint(c, 30, 'transparent'); }],

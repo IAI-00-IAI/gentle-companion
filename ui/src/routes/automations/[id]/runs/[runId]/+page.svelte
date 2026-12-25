@@ -4,7 +4,7 @@
   import Icon from '#lib/Icon.svelte';
   import { companion } from '#lib/companion.svelte.ts';
   import '#lib/automation.css';
-  import clayIcon from '../../../../../assets/automation-clay.svg';
+  import SectionArt from '#lib/SectionArt.svelte';
   import AutomationBadge from '#lib/AutomationBadge.svelte';
   import AutomationDate from '#lib/AutomationDate.svelte';
   import AutomationResult from '#lib/AutomationResult.svelte';
@@ -46,7 +46,7 @@ $effect(() => { $langStore; });
 <svelte:head><title>{t('automation.rundetail.title')} · Gentle Companion</title></svelte:head>
 <div class="page automation-workspace">
   <a class="automation-back btn btn-ghost" href={'/automations/' + encodeURIComponent(id)}><Icon name="back" size={16} />{t('automation.rundetail.back')}</a>
-  <header class="automation-hero"><div class="hero-copy"><img class="clay-icon" src={clayIcon} alt="" /><div><span class="eyebrow">{t('automation.rundetail.eyebrow')}</span><h1>{t('automation.rundetail.title.page')}</h1><p class="subtle">{t('automation.rundetail.subtitle')}</p></div></div>{#if run}<AutomationBadge status={run.status} />{/if}</header>
+  <header class="automation-hero"><div class="hero-copy"><span class="clay-icon section-art-hero"><SectionArt name="automations" /></span><div><span class="eyebrow">{t('automation.rundetail.eyebrow')}</span><h1>{t('automation.rundetail.title.page')}</h1><p class="subtle">{t('automation.rundetail.subtitle')}</p></div></div>{#if run}<AutomationBadge status={run.status} />{/if}</header>
   {#if error}<p class="error" role="alert">{error}</p>{/if}
   {#if run}
     <section class="bento-card"><div class="run-metadata"><AutomationDate value={run.startedAt} /><dl class="info-pairs"><div><dt><Icon name="calendar" size={13} /> {t('automation.rundetail.started')}</dt><dd class="primary">{timeText(run.startedAt)}</dd></div><div><dt><Icon name="check" size={13} /> {t('automation.rundetail.finished')}</dt><dd class="primary">{timeText(run.finishedAt)}</dd></div><div><dt><Icon name="clock" size={13} /> {t('automation.rundetail.duration')}</dt><dd class="primary">{durationText(run.startedAt, run.finishedAt)}</dd></div></dl></div>{#if run.sessionId}<a class="btn" style="margin-top: 18px" href={'/sessions/' + encodeURIComponent(run.sessionId)}><Icon name="sessions" />{t('automation.rundetail.viewsession')}</a>{/if}</section>

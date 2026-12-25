@@ -6,7 +6,6 @@
   import { displayName, isLocalAlias, readAliases, type AliasMap } from '#lib/federation-aliases.ts';
   import PageHero from '#lib/PageHero.svelte';
   import PullToRefresh from '#lib/PullToRefresh.svelte';
-  import clayIcon from '../../assets/clay/chat-bubble.webp';
   import { companion } from '#lib/companion.svelte.ts';
   import { prettyPath, sessionTitle } from '#lib/format.ts';
   import { t , langStore} from '#lib/i18n.svelte.ts';;
@@ -228,7 +227,7 @@ $effect(() => { $langStore; });
 
 <PullToRefresh onrefresh={() => Promise.all([companion.refresh(), loadFederated()])} />
 <div class="page automation-workspace">
-  <PageHero icon={clayIcon} eyebrow={t('sessions.eyebrow')} title={t('sessions.title')} subtitle={t('sessions.subtitle')}>
+  <PageHero art="sessions" eyebrow={t('sessions.eyebrow')} title={t('sessions.title')} subtitle={t('sessions.subtitle')}>
     <button class="btn-bento primary" disabled={capabilityReason !== null} onclick={openNew}><Icon name="plus" />{t('sessions.new.action')}</button>
   </PageHero>
   {#if capabilityReason}
@@ -255,7 +254,22 @@ $effect(() => { $langStore; });
     </div>
   </div>
 
-  {#if companion.sessions.length}<p class="list-summary" role="status">{t('sessions.showing', { count: shown.length, total: companion.sessions.length, unit: companion.sessions.length === 1 ? t('sessions.plural.one') : t('sessions.plural.many') })}</p>{/if}
+  {#if companion.sessions.length || federatedSessions.length}
+    <p class="list-summary" role="status">
+      {#if federatedSessions.length}
+        {t('sessions.showing.with_federated', {
+          count: shown.length,
+          total: companion.sessions.length,
+          unit: companion.sessions.length === 1 ? t('sessions.plural.local.one') : t('sessions.plural.local.many'),
+          fcount: federatedSessions.length,
+          ftotal: federatedSessions.length,
+          funit: federatedSessions.length === 1 ? t('sessions.plural.federated.one') : t('sessions.plural.federated.many')
+        })}
+      {:else}
+        {t('sessions.showing', { count: shown.length, total: companion.sessions.length, unit: companion.sessions.length === 1 ? t('sessions.plural.one') : t('sessions.plural.many') })}
+      {/if}
+    </p>
+  {/if}
 
   {#if federatedSessions.length}
     <!-- Foreign sessions in the same screen as the own ones, each marked by origin (S6/S9).
@@ -423,7 +437,11 @@ $effect(() => { $langStore; });
   .field-label { color: var(--text-2); font-size: 0.76rem; font-weight: 650; }
   .search-field { display: block; position: relative; min-width: 0; color: var(--text-3); }
   .search-field :global(.icon) { position: absolute; left: 13px; top: 50%; translate: 0 -50%; pointer-events: none; }
-  .search .input { width: 100%; min-height: 48px; padding-left: calc(38px * var(--dens)); border-radius: 15px; box-shadow: var(--clay-pressed); }
+  .search .input { width: 100%; min-height: 48px; border-radius: 15px; box-shadow: var(--clay-pressed); }
+  /* Two classes plus the input: the generic `.automation-workspace input` padding rule would
+     otherwise win on specificity and drop the room for the magnifier icon (the placeholder sat
+     on top of it). */
+  .search .search-field input.input { padding-left: 40px; }
   .segmented { max-width: 100%; min-width: 0; border-radius: 15px; padding: calc(4px * var(--dens)); box-shadow: var(--clay-pressed); }
   .segmented button { min-height: 44px; padding: calc(9px * var(--dens)) calc(12px * var(--dens)); border-radius: 12px; }
   .session-list { display: grid; gap: calc(16px * var(--dens)); padding: 0; margin: 0; list-style: none; min-width: 0; }

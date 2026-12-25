@@ -53,6 +53,20 @@ rendering anywhere: the client is a static bundle that talks to an API.
 watch, tunnel pairing fragment consumption, `companion.boot()`, service worker
 registration gated on `window.isSecureContext`.
 
+## Section headers, logos and mobile
+
+- The six chosen section logos (Sessions, Devices, Automations, Rooms, Federation, Settings) are
+  inline SVG (`ui/src/lib/SectionArt.svelte`, names in `section-art.ts`) rendered by
+  `PageHero.svelte` with theme tokens; Automations shows it in all three of its routes and
+  Overview's panel; `automation-clay.svg` is retired.
+- Primary-button hover and the prompt textarea border follow the theme (`--accent-hover`
+  derived from the accent when the catalogue lacks it; a neutral `color-mix` border).
+- Mobile: the settings button toggles back to the previous route, the Sessions search does not
+  overlap the magnifier, the Rooms header wraps into two lines with its four actions in one
+  row, Automations grows with the page, Federation keeps its copy in its row with icon-only
+  actions, the bottom tab bar is icon-only, and the connection indicator is the dot alone in
+  the top bar (text kept for screen readers).
+
 ## LiveConnection
 
 `ui/src/lib/connection.ts:26`. States: `connecting | online | offline | disconnected |

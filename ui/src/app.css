@@ -66,6 +66,13 @@
   --ok-soft: rgb(180 231 199 / 0.14);
   --info: #a9c7ee;
   --info-soft: rgb(169 199 238 / 0.14);
+  /* Derived tones for the section logos (design/section-art): mixes of the theme tokens so the
+     inline SVG follows every theme and custom palette. Defined once, next to the tokens. */
+  --rose-hi: color-mix(in srgb, var(--accent) 58%, var(--text));
+  --rose-deep: color-mix(in srgb, var(--accent) 52%, var(--accent-ink));
+  --info-hi: color-mix(in srgb, var(--info) 65%, var(--text));
+  --ok-hi: color-mix(in srgb, var(--ok) 65%, var(--text));
+  --warn-hi: color-mix(in srgb, var(--warning) 65%, var(--text));
   --danger: #FF718F;
   --danger-soft: rgb(255 113 143 / 0.12);
   --code-bg: #171018;
@@ -911,6 +918,11 @@ button.chip:hover {
 /* ---------- Page scaffolding ---------- */
 
 .page {
+  /* The content box is a flex column (banners above, the page below), so the page takes the
+     height the banners leave: pages that fill their space (rooms, automations) have a definite
+     height to grow into; the rest keep their content at the top and overflow into the scroll. */
+  flex: 1 1 0;
+  min-height: 0;
   width: min(1180px, 100%);
   margin: 0 auto;
   padding: calc(28px * var(--dens)) calc(32px * var(--dens)) calc(48px * var(--dens));

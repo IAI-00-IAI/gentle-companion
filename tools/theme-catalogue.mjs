@@ -125,6 +125,12 @@ const DERIVED = [
   ["--code-bg", (t) => pick(t, "--code-bg", "bgSubtle", "bgPanel")],
   ["--border-strong", (t) => mix(pick(t, "--border-strong", "border"), pick(t, "--border-strong", "text"), 60)],
   ["--border-soft", (t) => alpha(pick(t, "--border-soft", "border"), 40)],
+  // Hover fill of the primary buttons (`.btn-primary:hover`, `.btn-bento.primary:hover`). A
+  // catalogue theme without its own `activePink` (Gentle) kept the Companion's pink hover over
+  // a yellow accent, so the button turned pink on hover; when the theme has no hover colour it
+  // is derived from the theme's own accent toward its text, the way a lighter active tone
+  // reads (82% accent, as the catalogues' own hover sits lighter than their accent).
+  ["--accent-hover", (t) => pick(t, "--accent-hover", "activePink") ?? mix(pick(t, "--accent", "accent"), pick(t, "--accent", "text"), 82)],
   ["--accent-text", (t) => pick(t, "--accent-text", "accent")],
   ["--accent-soft", (t) => alpha(pick(t, "--accent-soft", "accent"), 12)],
   ["--accent-line", (t) => alpha(pick(t, "--accent-line", "accent"), 38)],
@@ -250,6 +256,9 @@ function declarations(path, themeName) {
     });
   }
   for (const [token, derive] of DERIVED) {
+    // A theme that carries the var itself (TOKENS emitted it) keeps its own value; the
+    // derivation is the fallback for the theme that lacks it.
+    if (entries.some((entry) => entry.token === token)) continue;
     const value = derive(model);
     if (value === undefined) {
       skipped.push(token);
@@ -257,6 +266,11 @@ function declarations(path, themeName) {
     }
     entries.push({ token, value });
   }
+  // A token the theme omits from TOKENS but a DERIVED rule supplied is emitted, so it is no
+  // longer "kept" from the Companion block: the comment must not name a value that is in force
+  // from this block.
+  const emitted = new Set(entries.map((entry) => entry.token));
+  skipped = skipped.filter((name) => !emitted.has(name.split(" ")[0]));
   // A theme with no panel/background step gets one (see SURFACE_STEPS), and the tokens it
   // now emits are no longer "kept" from the Companion block.
   const lifted = separateSurfaces(entries);

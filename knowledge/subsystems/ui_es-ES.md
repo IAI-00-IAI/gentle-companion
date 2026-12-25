@@ -55,6 +55,21 @@ API.
 watch de conectividad, consumo del fragment de emparejamiento del túnel, `companion.boot()`,
 registro del service worker condicionado a `window.isSecureContext`.
 
+## Cabeceras de sección, logotipos y móvil
+
+- Los seis logotipos elegidos (Sesiones, Dispositivos, Automatizaciones, Salas, Federación,
+  Ajustes) son SVG inline (`ui/src/lib/SectionArt.svelte`, nombres en `section-art.ts`) que
+  `PageHero.svelte` pinta con tokens del tema; Automatizaciones lo muestra en sus tres rutas y
+  en el panel del Resumen; `automation-clay.svg` se retira.
+- El hover de los botones primarios y el borde del textarea del prompt siguen al tema
+  (`--accent-hover` derivado del acento cuando el catálogo no lo trae; borde neutro con
+  `color-mix`).
+- Móvil: el botón de ajustes conmuta y vuelve a la ruta anterior, el buscador de Sesiones no
+  solapa la lupa, la cabecera de Salas pasa a dos líneas con sus cuatro acciones en una fila,
+  Automatizaciones crece con la página, Federación conserva su copia en su fila con acciones
+  sólo icono, la barra inferior de secciones es sólo iconos y el indicador de conexión es sólo
+  el punto en la barra superior (texto oculto para lectores de pantalla).
+
 ## LiveConnection
 
 `ui/src/lib/connection.ts:26`. Estados: `connecting | online | offline | disconnected |

@@ -130,17 +130,26 @@ CLI room errors become an HTTP status and an `outcome`, and the CLI message is r
 The Rooms page (`ui/src/routes/rooms/+page.svelte`, state in `ui/src/lib/rooms.ts`) sits in the
 navigation for the local console and paired devices:
 
-- **Rooms list**: collapses from the title with an unread badge; one panel with a three-area
-  header and the log.
+- **Rooms list**: collapses from the title with an unread badge; one panel that fills the
+  available height — header in a row (Rooms, room, members, actions), the log scrolling inside
+  it with a floating **Jump to latest**, rounded bottom edges, composer pinned at the bottom.
 - **Log**: cards per kind (message / proposal / decision) with topic, reply-to, base, supersedes
   (struck through), `via` and `vía #sala`; load older / jump to recent; a toast when a decision
   is recorded.
-- **Composer**: kind, topic, reply-to, supersedes, basis; **New room**, **Leave** and
-  **Participants** (ACL levels `read | comment | propose | decide | admin`; only an admin
-  changes a level or grants/revokes).
-- **Links** (local rooms): the room header opens the links dialog (`from`, level
-  `comment|propose|decide`, `kinds`/`topics` filters) with Link / Remove link; every link
-  operation, listing included, needs **admin** (`E_ROOM_FORBIDDEN` otherwise).
+- **Composer**: kind, topic, reply-to, supersedes, basis on the Send line; **New room**,
+  **Leave** and **Participants** (ACL levels `read | comment | propose | decide | admin`; only
+  an admin changes a level or grants/revokes).
+- **Attachments** (local rooms only): text files or snippets — at most 5, `content` ≤ 64 KiB
+  (65536 UTF-8 bytes) each, ≤ 200 KiB (204800 bytes) total, `name` 1-200 chars, `language` ≤
+  64 chars, `sha256` — shown as chips and as a collapsible card in the entry; the daemon
+  validates the same caps (`parse_attachments`) and writes a temp JSON file passed as
+  `--attachments-file`; federated rooms refuse them (400).
+- **Links** (local rooms): the room header opens the links dialog with **Incoming** (`from`,
+  level `comment|propose|decide`, `kinds`/`topics` filters, Link / Remove link) and
+  **Outgoing** (the rooms this one forwards into, **Unlink** runs unlink on the destination);
+  `GET /api/rooms/{room}/links` adds `outgoing` from `room links --outgoing`
+  (`room-links-outgoing-v1`). Every link operation, listing included, needs **admin**
+  (`E_ROOM_FORBIDDEN` otherwise).
 - **Operator** selector fed by `/api/context` (`operators`, `defaultOperator`).
 - **Voice**: the composer microphone appears only when `/api/voice/status` reports
   `installed: true` — see [Voice](voice.md).

@@ -14,7 +14,7 @@
   import computerClay from '../assets/clay/computer.webp';
   import Icon, { type IconName } from '#lib/Icon.svelte';
   import '#lib/automation.css';
-  import automationArt from '../assets/automation-clay.svg';
+  import SectionArt from '#lib/SectionArt.svelte';
   import AutomationTable from '#lib/AutomationTable.svelte';
   import PullToRefresh from '#lib/PullToRefresh.svelte';
   import { errorMessage } from '#lib/toast.svelte.ts';
@@ -203,7 +203,7 @@ $effect(() => { $langStore; });
     {/if}
   </section>
   <section class="recent automation-workspace home-panel" aria-labelledby="home-automation-heading">
-    <div class="panel-topline"><div class="section-head"><h2 id="home-automation-heading"><img src={automationArt} alt="" width="38" height="38" />{t('automations.title')}</h2><p class="subtle">{t('automations.sub')}</p></div>
+    <div class="panel-topline"><div class="section-head"><h2 id="home-automation-heading"><SectionArt name="automations" size={38} />{t('automations.title')}</h2><p class="subtle">{t('automations.sub')}</p></div>
       <a class="btn view-all" href="/automations">{t('automations.viewall')}<span class="badge count quiet">{automations.length}</span><Icon name="chevron" size={16} /></a></div>
     <div class="panel-controls" role="group" aria-label={t('automations.filter.label')}>
       {#each [{ value: 'all', label: t('automations.filter.all') }, { value: 'enabled', label: t('automations.filter.enabled') }, { value: 'disabled', label: t('automations.filter.disabled') }] as option}

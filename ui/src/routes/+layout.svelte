@@ -41,6 +41,20 @@
   ]);
   const visibleNav = $derived(nav.filter((item) => !item.admin || companion.isAdmin));
   const mobileNav = $derived(visibleNav.filter((item) => item.href !== '/settings'));
+  /**
+   * The top-bar settings button toggles the settings panel on mobile: pressing it while
+   * elsewhere opens Settings, pressing it again closes it and returns to where the reader was.
+   */
+  let settingsReturn = '/';
+  $effect(() => {
+    const here = page.url.pathname + page.url.search;
+    if (here !== '/settings') settingsReturn = here;
+  });
+  function toggleSettings(event: MouseEvent) {
+    event.preventDefault();
+    if (page.url.pathname === '/settings') void goto(settingsReturn || '/');
+    else void goto('/settings');
+  }
   const path = $derived(page.url.pathname);
   const bare = $derived(companion.remote && !companion.paired);
   const waiting = $derived(Object.values(companion.asks).reduce((total, list) => total + list.length, 0));
@@ -332,9 +346,9 @@
         <div class="topbar-actions">
           <button class="status compact status-trigger" aria-haspopup="dialog" aria-label={t('shell.connection.aria', { status: connectionLabel })} onclick={() => (aboutOpen = true)} class:primary={false} title={connectionLabel}>
             <span class="dot {companion.connection}" aria-hidden="true"></span>
-            <span>{connectionLabel}</span>
+            <span class="status-text">{connectionLabel}</span>
           </button>
-          <a class="btn btn-ghost btn-icon" href="/settings" aria-label={t('shell.nav.settings')} aria-current={active('/settings') ? 'page' : undefined}><Icon name="settings" /></a>
+          <a class="btn btn-ghost btn-icon" href="/settings" onclick={toggleSettings} aria-label={t('shell.nav.settings')} aria-current={active('/settings') ? 'page' : undefined} title={t('shell.nav.settings')}><Icon name="settings" /></a>
         </div>
       </header>
 
@@ -385,12 +399,12 @@
 
       <nav class="tabbar" aria-label={t('shell.nav.aria')}>
         {#each mobileNav as item (item.href)}
-          <a href={item.href} class:active={active(item.href)} aria-current={active(item.href) ? 'page' : undefined}>
+          <a href={item.href} class:active={active(item.href)} aria-current={active(item.href) ? 'page' : undefined} aria-label={item.label} title={item.label}>
             <span class="tab-icon">
               <Icon name={item.icon} size={20} strokeWidth={2.5} />
               {#if item.href === '/sessions' && waiting}<span class="pip" aria-hidden="true"></span>{/if}
             </span>
-            <span>{item.label}</span>
+            <span class="tab-label">{item.label}</span>
           </a>
         {/each}
       </nav>
@@ -663,6 +677,8 @@
   .content {
     flex: 1;
     min-height: 0;
+    display: flex;
+    flex-direction: column;
     outline: none;
     scrollbar-gutter: stable both-edges;
   }
@@ -803,6 +819,17 @@
       font-size: 0.78rem;
     }
 
+    /* On a phone the connection indicator is the dot alone; the label stays as the
+       accessible name (aria-label and title), so it is hidden visually, not removed. */
+    .status.compact .status-text {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
+
     .tabbar {
       display: grid;
       grid-auto-flow: column;
@@ -835,6 +862,17 @@
       color: var(--accent-text);
       background: var(--clay-surface);
       box-shadow: var(--clay-pressed);
+    }
+
+    /* Icon-only on the phone: the Spanish labels (Automatizaciones, Federación…) overflowed
+       their button; the name stays as aria-label/title and in the DOM for screen readers. */
+    .tabbar .tab-label {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
     }
 
     .tab-icon {
@@ -870,7 +908,7 @@
   }
 
   @media (max-width: 380px) {
-    .status.compact span:last-child { max-width: 58px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    /* The compact status text is hidden at <=900px, so the old ellipsis cap on it is gone. */
     .topbar .brand { min-width: 0; }
     .topbar .brand strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   }
@@ -931,7 +969,7 @@
     .tabbar a.active { border-radius: 16px; color: var(--accent-text); background: var(--accent-soft); box-shadow: var(--clay-pressed); }
     .tabbar a:active { transform: scale(0.97); box-shadow: var(--clay-pressed); }
     .tab-icon, .tabbar a.active .tab-icon { background: transparent; }
-    .status-trigger.compact { width: auto; min-height: 44px; padding: 0 calc(10px * var(--dens)); border-radius: 16px; background: var(--surface-2); box-shadow: var(--clay-soft); }
+    .status-trigger.compact { width: 44px; min-height: 44px; padding: 0; justify-content: center; border-radius: 16px; background: var(--surface-2); box-shadow: var(--clay-soft); }
   }
   :global(:focus-visible) { outline: 3px solid var(--accent); outline-offset: 3px; }
   /* Collapsed sidebar: the column narrows and only text labels hide, so the life

@@ -37,7 +37,61 @@ export type RoomEntry = {
   origin?: { room: string; id: string; chain: string[] };
   /** Where the entry was written from: the device the daemon stamped (the broker persists it). */
   via?: { device?: string; label?: string };
+  /** Inline attachments (text files / snippets); local rooms only. */
+  attachments?: RoomAttachment[];
 };
+
+/** An attachment in a room entry: the broker's `Attachment`, content inline (text only). */
+export type RoomAttachmentType = 'file' | 'snippet' | 'context';
+export type RoomAttachment = { type: RoomAttachmentType; name: string; content: string; language?: string; sha256?: string };
+export const ROOM_ATTACHMENT_TYPES = ['file', 'snippet', 'context'] as const;
+export const ROOM_MAX_ATTACHMENTS = 5;
+/** Each attachment's content is text and at most 64 KB (UTF-8 bytes), like the daemon's limit. */
+export const ROOM_ATTACHMENT_MAX_BYTES = 64 * 1024;
+export const ROOM_ATTACHMENTS_TOTAL_MAX_BYTES = 200 * 1024;
+export const ROOM_ATTACHMENT_NAME_MAX = 200;
+
+export function isRoomAttachmentType(value: unknown): value is RoomAttachmentType {
+  return typeof value === 'string' && (ROOM_ATTACHMENT_TYPES as readonly string[]).includes(value);
+}
+
+/** UTF-8 byte length of a string (what the daemon's size caps count). */
+export function utf8Bytes(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
+
+/** One attachment from the wire, normalised; malformed rows dropped. */
+export function roomAttachmentFrom(raw: unknown): RoomAttachment | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const item = raw as Record<string, unknown>;
+  const name = typeof item.name === 'string' ? item.name.trim() : '';
+  if (!isRoomAttachmentType(item.type) || !name || name.length > ROOM_ATTACHMENT_NAME_MAX || typeof item.content !== 'string') return null;
+  const attachment: RoomAttachment = { type: item.type, name, content: item.content };
+  if (typeof item.language === 'string' && item.language.trim()) attachment.language = item.language.trim();
+  if (typeof item.sha256 === 'string' && item.sha256.trim()) attachment.sha256 = item.sha256.trim();
+  return attachment;
+}
+
+/** Total UTF-8 bytes of a set of attachments. */
+export function attachmentsBytes(attachments: RoomAttachment[]): number {
+  return attachments.reduce((total, attachment) => total + utf8Bytes(attachment.content), 0);
+}
+
+/** The attachment list limits checked before asking: count, name, each size, total size. */
+export function roomAttachmentsRefusal(attachments: RoomAttachment[]): string[] {
+  const errors: string[] = [];
+  if (!attachments.length) return errors;
+  if (attachments.length > ROOM_MAX_ATTACHMENTS) errors.push('rooms.composer.error.attachments_max');
+  let total = 0;
+  for (const attachment of attachments) {
+    if (!attachment.name || attachment.name.length > ROOM_ATTACHMENT_NAME_MAX) errors.push('rooms.composer.error.attachment_name');
+    const bytes = utf8Bytes(attachment.content);
+    total += bytes;
+    if (bytes > ROOM_ATTACHMENT_MAX_BYTES) errors.push('rooms.composer.error.attachment_too_large');
+  }
+  if (total > ROOM_ATTACHMENTS_TOTAL_MAX_BYTES) errors.push('rooms.composer.error.attachments_total');
+  return [...new Set(errors)];
+}
 
 /** What `/api/context` says about intercom: whether it answers and which named operators exist. */
 export type IntercomContext = {
@@ -222,6 +276,10 @@ function asEntry(raw: unknown): RoomEntry | null {
     entry.basis = [...(source.basis as string[])];
   }
   if (typeof source.supersedes === 'string' && source.supersedes) entry.supersedes = source.supersedes;
+  if (Array.isArray(source.attachments)) {
+    const attachments = source.attachments.map(roomAttachmentFrom).filter((item): item is RoomAttachment => item !== null);
+    if (attachments.length) entry.attachments = attachments;
+  }
   if (source.via && typeof source.via === 'object') {
     const via = source.via as Record<string, unknown>;
     const device = typeof via.device === 'string' ? via.device.trim() : '';
@@ -510,6 +568,7 @@ export type RoomDraft = {
   replyTo: string;
   basis: string[];
   supersedes: string;
+  attachments: RoomAttachment[];
 };
 
 /** The body the daemon validates, per its kind table (`message | proposal | decision`). */
@@ -520,6 +579,7 @@ export type RoomEntryBody = {
   replyTo?: string;
   basis?: string[];
   supersedes?: string;
+  attachments?: RoomAttachment[];
 };
 
 export type RoomDraftResult =
@@ -527,7 +587,7 @@ export type RoomDraftResult =
   | { ok: false; errors: string[] };
 
 export function emptyDraft(kind: RoomEntryKind = 'message'): RoomDraft {
-  return { kind, text: '', topic: '', replyTo: '', basis: [], supersedes: '' };
+  return { kind, text: '', topic: '', replyTo: '', basis: [], supersedes: '', attachments: [] };
 }
 
 /**
@@ -543,7 +603,7 @@ export function emptyDraft(kind: RoomEntryKind = 'message'): RoomDraft {
  */
 export function roomDraftBody(
   draft: RoomDraft,
-  known: { entryIds?: Set<string>; decisionIds?: Set<string> } = {}
+  known: { entryIds?: Set<string>; decisionIds?: Set<string>; federated?: boolean } = {}
 ): RoomDraftResult {
   const errors: string[] = [];
   const kind = draft.kind;
@@ -565,6 +625,12 @@ export function roomDraftBody(
   if (kind === 'decision' && supersedes && known.decisionIds && !known.decisionIds.has(supersedes)) {
     errors.push('rooms.composer.error.supersedes_decision');
   }
+  // Attachments: local rooms only (the daemon refuses them with a host), and the daemon's caps.
+  const attachments = Array.isArray(draft.attachments) ? draft.attachments : [];
+  if (attachments.length) {
+    if (known.federated) errors.push('rooms.composer.error.attachments_federated');
+    else errors.push(...roomAttachmentsRefusal(attachments));
+  }
   if (errors.length) return { ok: false, errors };
 
   const body: RoomEntryBody = { kind, text };
@@ -572,6 +638,7 @@ export function roomDraftBody(
   if (replyTo) body.replyTo = replyTo;
   if (kind === 'decision' && basis.length) body.basis = basis;
   if (kind === 'decision' && supersedes) body.supersedes = supersedes;
+  if (attachments.length) body.attachments = attachments;
   return { ok: true, body };
 }
 
@@ -774,8 +841,28 @@ export function roomLinksPath(room: string, operator: string, host?: string): st
   return withHost('/api/rooms/' + encodeURIComponent(room) + '/links' + operatorTail(operator), host);
 }
 
-/** The links answer: `{room, links:[{from, level, filter?}]}`, malformed rows dropped. */
-export function roomLinksFrom(answer: unknown): { room: string; links: RoomLink[] } {
+/** A link whose SOURCE is the open room: it forwards into `room` (the destination). */
+export type RoomOutgoingLink = { room: string; level: RoomLinkLevel; filter?: RoomLinkFilter };
+
+function linkFilterFrom(raw: unknown): RoomLinkFilter | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const filter = raw as Record<string, unknown>;
+  const kinds = Array.isArray(filter.kinds)
+    ? [...new Set(filter.kinds.filter((kind): kind is RoomEntryKind => kind === 'message' || kind === 'proposal' || kind === 'decision'))]
+    : [];
+  const topics = Array.isArray(filter.topics)
+    ? [...new Set(filter.topics.filter((topic): topic is string => typeof topic === 'string' && topic.trim() !== '').map((topic) => topic.trim()))]
+    : [];
+  if (!kinds.length && !topics.length) return undefined;
+  return { ...(kinds.length ? { kinds } : {}), ...(topics.length ? { topics } : {}) };
+}
+
+/**
+ * The links answer: `{room, links:[{from, level, filter?}], outgoing?:[{room, level, filter?}]}`.
+ * `links` are the incoming links into this room; `outgoing` (when the daemon sends it) are the
+ * links whose source is this room, pointing at their destination. Malformed rows are dropped.
+ */
+export function roomLinksFrom(answer: unknown): { room: string; links: RoomLink[]; outgoing: RoomOutgoingLink[] } {
   const source = answer && typeof answer === 'object' ? (answer as Record<string, unknown>) : {};
   const links: RoomLink[] = [];
   if (Array.isArray(source.links)) {
@@ -784,20 +871,25 @@ export function roomLinksFrom(answer: unknown): { room: string; links: RoomLink[
       const item = raw as Record<string, unknown>;
       if (typeof item.from !== 'string' || !item.from.trim() || !isRoomLinkLevel(item.level)) continue;
       const link: RoomLink = { from: item.from.trim(), level: item.level };
-      if (item.filter && typeof item.filter === 'object') {
-        const filter = item.filter as Record<string, unknown>;
-        const kinds = Array.isArray(filter.kinds)
-          ? [...new Set(filter.kinds.filter((kind): kind is RoomEntryKind => kind === 'message' || kind === 'proposal' || kind === 'decision'))]
-          : [];
-        const topics = Array.isArray(filter.topics)
-          ? [...new Set(filter.topics.filter((topic): topic is string => typeof topic === 'string' && topic.trim() !== '').map((topic) => topic.trim()))]
-          : [];
-        if (kinds.length || topics.length) link.filter = { ...(kinds.length ? { kinds } : {}), ...(topics.length ? { topics } : {}) };
-      }
+      const filter = linkFilterFrom(item.filter);
+      if (filter) link.filter = filter;
       links.push(link);
     }
   }
-  return { room: typeof source.room === 'string' ? source.room : '', links };
+  const outgoing: RoomOutgoingLink[] = [];
+  if (Array.isArray(source.outgoing)) {
+    for (const raw of source.outgoing) {
+      if (!raw || typeof raw !== 'object') continue;
+      const item = raw as Record<string, unknown>;
+      const target = typeof item.room === 'string' ? item.room.trim() : (typeof item.to === 'string' ? item.to.trim() : '');
+      if (!target || !isRoomLinkLevel(item.level)) continue;
+      const link: RoomOutgoingLink = { room: target, level: item.level };
+      const filter = linkFilterFrom(item.filter);
+      if (filter) link.filter = filter;
+      outgoing.push(link);
+    }
+  }
+  return { room: typeof source.room === 'string' ? source.room : '', links, outgoing };
 }
 
 export function parseLinkTopics(raw: string): string[] {

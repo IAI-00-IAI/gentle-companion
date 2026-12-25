@@ -1,7 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import PageHero from '#lib/PageHero.svelte';
-  import clayIcon from '../../assets/clay/bulb.webp';
   import Icon, { type IconName } from '#lib/Icon.svelte';
   import { companion } from '#lib/companion.svelte.ts';
   import DevicePermissions from '#lib/DevicePermissions.svelte';
@@ -450,7 +449,7 @@
 <svelte:head><title>{t('settings.hero.title')} · Gentle Companion</title></svelte:head>
 
 <div class="page automation-workspace">
-  <PageHero icon={clayIcon} eyebrow={t('settings.hero.eyebrow')} title={t('settings.hero.title')} subtitle={t('settings.hero.subtitle')} />
+  <PageHero art="settings" eyebrow={t('settings.hero.eyebrow')} title={t('settings.hero.title')} subtitle={t('settings.hero.subtitle')} />
 
   <div class="settings-tabs" role="tablist" aria-label={t('settings.tabs.label')}>
     <button id="settings-general-tab" type="button" role="tab" aria-selected={tab === 'general'} aria-controls="settings-general-panel" tabindex={tab === 'general' ? 0 : -1} onclick={() => { tab = 'general'; }} onkeydown={tabKey}>{t('settings.tab.general')}</button>

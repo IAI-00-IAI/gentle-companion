@@ -1,10 +1,25 @@
 <script lang="ts">
-  import { onMount, onDestroy } from 'svelte';
+  import { onMount, onDestroy, tick } from 'svelte';
   import PageHero from '#lib/PageHero.svelte';
   import Icon from '#lib/Icon.svelte';
-  import clayIcon from '../../assets/clay/chat-bubble.webp';
   import { companion } from '#lib/companion.svelte.ts';
   import { relativeTime } from '#lib/format.ts';
+  import {
+    VOICE_MAX_SECONDS,
+    VOICE_STATUS_PATH,
+    VOICE_TRANSCRIBE_PATH,
+    VOICE_TRANSCRIBE_TIMEOUT_MS,
+    formatVoiceTime,
+    insertTranscript,
+    voiceErrorState,
+    voiceInstalled as voiceStatusInstalled,
+    voiceMicFailure,
+    voiceTakeRefusal,
+    voiceTranscriptFrom,
+    type VoiceFailure,
+    type VoiceState
+  } from '#lib/voice-input.ts';
+  import { startVoiceCapture, type VoiceCapture } from '#lib/voice-capture.ts';
   import { toasts } from '#lib/toast.svelte.ts';
   import { t, langStore } from '#lib/i18n.svelte.ts';
   import {
@@ -45,6 +60,11 @@
     roomLinkBody,
     roomLinksFrom,
     roomLinksPath,
+    ROOM_MAX_ATTACHMENTS,
+    ROOM_ATTACHMENT_MAX_BYTES,
+    utf8Bytes,
+    type RoomAttachment,
+    type RoomOutgoingLink,
     roomsFederatedListPath,
     roomsPageFrom,
     roomPostOutcome,
@@ -129,6 +149,13 @@
 
   let entriesEl = $state<HTMLDivElement | null>(null);
   let highlightTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Following the newest entry unless the reader scrolled up; `unseen` counts what arrived
+   *  meanwhile so the floating «Jump to the latest» can say there is something new (like the
+   *  session feed). */
+  let follow = $state(true);
+  let unseen = $state(0);
+  /** The last entry id the feed has already accounted for (new id at the end = new content). */
+  let lastSeenEntryId = '';
 
   /** The rooms panel folds from its own title so it costs no room when folded; remembered. */
   let panelOpen = $state(true);
@@ -148,6 +175,25 @@
   let postQueued = $state<{ room: string; host: string; requestId: string; message: string } | null>(null);
   let posting = $state(false);
   let composerText = $state<HTMLTextAreaElement | null>(null);
+  /** Text files attached to the draft (local rooms only; content inline, ≤ 64 KB each). */
+  let roomFileInput = $state<HTMLInputElement | null>(null);
+  let attachmentErrorKey = $state('');
+
+  // Voice dictation in the room composer: same flow as the session composer (mic only while
+  // /api/voice/status says installed; transcript inserted into the draft, never sent alone).
+  let voiceReady = $state(false);
+  let voiceState = $state<VoiceState>('idle');
+  let voiceSeconds = $state(0);
+  let voiceError = $state<VoiceFailure | null>(null);
+  let voiceCapture: VoiceCapture | null = null;
+  let voiceTicker: ReturnType<typeof setInterval> | undefined;
+  let voiceStartedAt = 0;
+  const voiceAriaKey = $derived(
+    voiceState === 'recording' ? 'voice.stop'
+      : voiceState === 'requesting' ? 'voice.requesting'
+        : voiceState === 'transcribing' ? 'voice.transcribing'
+          : 'voice.action'
+  );
 
   let newRoomDialog = $state<HTMLDialogElement | null>(null);
   let newRoomInput = $state<HTMLInputElement | null>(null);
@@ -195,6 +241,8 @@
   let linksLoading = $state(false);
   let linksLoaded = $state(false);
   let linksEntries = $state<RoomLink[]>([]);
+  /** Links whose SOURCE is the open room (`outgoing` from the daemon; local rooms only). */
+  let linksOutgoing = $state<RoomOutgoingLink[]>([]);
   let linksError = $state<RoomsErrorState | null>(null);
   let linksActionError = $state<RoomsErrorState | null>(null);
   let linksSaving = $state(false);
@@ -289,11 +337,15 @@
     entriesError = null;
     hasOlder = false;
     entriesCached = false;
+    follow = true;
+    unseen = 0;
+    lastSeenEntryId = '';
     postQueued = null;
     knownIds.clear();
     // A reply, basis or supersession naming an entry of the previous room is not a draft here.
     draft = emptyDraft(draft.kind);
     draftErrors = [];
+    attachmentErrorKey = '';
     postError = null;
     leaveConfirm = false;
     leaveError = null;
@@ -464,9 +516,24 @@
     highlightTimer = setTimeout(() => (highlightSeq = 0), 1600);
   }
 
+  /** Scroll the feed to its newest entry without touching the page. */
+  function pin() {
+    const element = entriesEl;
+    if (!element) return;
+    element.scrollTop = element.scrollHeight;
+  }
+
   function jumpToLatest() {
-    const last = entries.at(-1);
-    if (last) jumpTo(last.id);
+    follow = true;
+    unseen = 0;
+    void tick().then(pin);
+  }
+
+  function onEntriesScroll() {
+    const element = entriesEl;
+    if (!element) return;
+    follow = element.scrollHeight - element.scrollTop - element.clientHeight < 48;
+    if (follow) unseen = 0;
   }
 
   function toggleBasis(id: string, checked: boolean) {
@@ -490,7 +557,7 @@
     if (posting || !selected || !activeOperator) return;
     const ids = new Set(entries.map((entry) => entry.id));
     const decisionIds = new Set(loadedDecisions(entries).map((entry) => entry.id));
-    const result = roomDraftBody(draft, { entryIds: ids, decisionIds });
+    const result = roomDraftBody(draft, { entryIds: ids, decisionIds, federated: Boolean(selectedHost) });
     if (!result.ok) {
       draftErrors = result.errors;
       return;
@@ -724,11 +791,13 @@
       const answer = roomLinksFrom(await companion.request<unknown>(roomLinksPath(room, operator, host)));
       if (room !== selected || host !== selectedHost || operator !== activeOperator) return;
       linksEntries = answer.links;
+      linksOutgoing = answer.outgoing;
       linksLoaded = true;
     } catch (error) {
       if (room !== selected || host !== selectedHost || operator !== activeOperator) return;
       linksError = roomsErrorState(error);
       linksEntries = [];
+      linksOutgoing = [];
     } finally {
       linksLoading = false;
     }
@@ -736,6 +805,7 @@
 
   function openLinks() {
     linksEntries = [];
+    linksOutgoing = [];
     linksLoaded = false;
     linksError = null;
     linksActionError = null;
@@ -773,6 +843,7 @@
       }));
       if (room !== selected || host !== selectedHost || operator !== activeOperator) return;
       linksEntries = answer.links;
+      linksOutgoing = answer.outgoing;
       linksLoaded = true;
       if (action === 'link') {
         linkFrom = '';
@@ -798,6 +869,192 @@
 
   function toggleLinkKind(kind: RoomEntryKind, checked: boolean) {
     linkKinds = checked ? [...new Set([...linkKinds, kind])] : linkKinds.filter((item) => item !== kind);
+  }
+
+  /**
+   * Remove an outgoing link: the link lives on the destination room, so the unlink is a PUT to
+   * `/api/rooms/{destination}/links` with `from` = the open room, then the list is re-read.
+   */
+  async function removeOutgoingLink(destination: string) {
+    if (linksSaving || !selected || !activeOperator) return;
+    const room = selected;
+    const operator = activeOperator;
+    linksActionError = null;
+    linksSaving = true;
+    try {
+      const built = roomLinkBody('unlink', room);
+      if (!built.ok) {
+        linksFormErrors = built.errors;
+        return;
+      }
+      const answer = roomLinksFrom(await companion.request<unknown>(roomLinksPath(destination, operator), {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(built.body)
+      }));
+      if (room !== selected || operator !== activeOperator) return;
+      // The destination's own list is the answer; the outgoing list of this room is re-read
+      // because it lives in the other room's document.
+      linksOutgoing = linksOutgoing.filter((link) => link.room !== destination);
+      linksLoaded = true;
+      void answer;
+      await loadLinks();
+      toasts.show(t('rooms.links.saved'), 'success');
+    } catch (error) {
+      if (room !== selected || operator !== activeOperator) return;
+      linksActionError = roomsErrorState(error);
+    } finally {
+      linksSaving = false;
+    }
+  }
+
+  // ---- Composer: attachments (text files, local rooms only) ----
+
+  async function sha256Hex(text: string): Promise<string> {
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+    return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+  }
+
+  async function attachRoomFiles(list: FileList | File[] | null | undefined) {
+    if (!list) return;
+    attachmentErrorKey = '';
+    for (const file of Array.from(list)) {
+      if (draft.attachments.length >= ROOM_MAX_ATTACHMENTS) {
+        attachmentErrorKey = 'rooms.composer.error.attachments_max';
+        break;
+      }
+      if (file.size > ROOM_ATTACHMENT_MAX_BYTES) {
+        attachmentErrorKey = 'rooms.composer.error.attachment_too_large';
+        continue;
+      }
+      let content: string;
+      try {
+        content = await file.text();
+      } catch {
+        attachmentErrorKey = 'rooms.composer.error.attachment_not_text';
+        continue;
+      }
+      if (content.includes('\u0000') || utf8Bytes(content) > ROOM_ATTACHMENT_MAX_BYTES) {
+        attachmentErrorKey = 'rooms.composer.error.attachment_not_text';
+        continue;
+      }
+      if (draft.attachments.reduce((total, item) => total + utf8Bytes(item.content), 0) + utf8Bytes(content) > 200 * 1024) {
+        attachmentErrorKey = 'rooms.composer.error.attachments_total';
+        break;
+      }
+      const attachment: RoomAttachment = { type: 'file', name: file.name.slice(0, 200), content };
+      try { attachment.sha256 = await sha256Hex(content); } catch { /* hash is optional */ }
+      draft.attachments = [...draft.attachments, attachment];
+    }
+    if (roomFileInput) roomFileInput.value = '';
+  }
+
+  function removeRoomAttachment(index: number) {
+    draft.attachments = draft.attachments.filter((_, position) => position !== index);
+    attachmentErrorKey = '';
+  }
+
+  // ---- Composer: voice dictation (same contract as the session composer) ----
+
+  async function refreshVoiceStatus() {
+    try {
+      voiceReady = voiceStatusInstalled(await companion.request<unknown>(VOICE_STATUS_PATH));
+    } catch {
+      voiceReady = false;
+    }
+  }
+
+  function stopVoiceTicker() {
+    if (voiceTicker !== undefined) clearInterval(voiceTicker);
+    voiceTicker = undefined;
+  }
+
+  async function toggleVoice() {
+    if (voiceState === 'recording') {
+      stopVoice(false);
+      return;
+    }
+    if (voiceState === 'requesting' || voiceState === 'transcribing') return;
+    voiceError = null;
+    voiceState = 'requesting';
+    try {
+      voiceCapture = await startVoiceCapture();
+      voiceState = 'recording';
+      voiceStartedAt = Date.now();
+      voiceSeconds = 0;
+      stopVoiceTicker();
+      voiceTicker = setInterval(() => {
+        voiceSeconds = (Date.now() - voiceStartedAt) / 1000;
+        if (voiceSeconds >= VOICE_MAX_SECONDS) stopVoice(false);
+      }, 250);
+    } catch (error) {
+      voiceState = 'error';
+      voiceError = voiceMicFailure(error);
+    }
+  }
+
+  function stopVoice(cancel: boolean) {
+    stopVoiceTicker();
+    const capture = voiceCapture;
+    voiceCapture = null;
+    voiceSeconds = 0;
+    if (!capture) {
+      voiceState = 'idle';
+      return;
+    }
+    if (cancel) {
+      capture.cancel();
+      voiceState = 'idle';
+      return;
+    }
+    let bytes: Uint8Array<ArrayBuffer>;
+    try {
+      bytes = capture.stop();
+    } catch (error) {
+      voiceState = 'error';
+      voiceError = voiceMicFailure(error);
+      return;
+    }
+    const refusal = voiceTakeRefusal(bytes.byteLength);
+    if (refusal) {
+      voiceState = 'error';
+      voiceError = { state: 'error', messageKey: refusal, detail: '' };
+      return;
+    }
+    void transcribeVoice(bytes);
+  }
+
+  async function transcribeVoice(bytes: Uint8Array<ArrayBuffer>) {
+    voiceState = 'transcribing';
+    try {
+      const answer = await companion.request<unknown>(VOICE_TRANSCRIBE_PATH, {
+        method: 'POST',
+        headers: { 'content-type': 'audio/pcm' },
+        body: bytes
+      }, VOICE_TRANSCRIBE_TIMEOUT_MS);
+      const text = voiceTranscriptFrom(answer);
+      if (!text) {
+        voiceState = 'error';
+        voiceError = { state: 'error', messageKey: 'voice.error.empty_transcript', detail: '' };
+        return;
+      }
+      insertVoiceTranscript(text);
+      voiceState = 'idle';
+    } catch (error) {
+      voiceState = 'error';
+      voiceError = voiceErrorState(error);
+    }
+  }
+
+  function insertVoiceTranscript(text: string) {
+    const element = composerText;
+    const next = insertTranscript(draft.text, text, element?.selectionStart ?? null, element?.selectionEnd ?? null);
+    draft.text = next.text;
+    void tick().then(() => {
+      if (!composerText) return;
+      composerText.focus();
+      composerText.setSelectionRange(next.caret, next.caret);
+    });
   }
 
   async function loadOutbox() {
@@ -852,6 +1109,31 @@
   onDestroy(() => {
     if (companion.onRoomsUpdate) companion.onRoomsUpdate = undefined;
     clearTimeout(highlightTimer);
+    stopVoiceTicker();
+    voiceCapture?.cancel();
+    voiceCapture = null;
+  });
+
+  // Voice status while the view is open: a model installed later makes the mic appear.
+  $effect(() => {
+    void refreshVoiceStatus();
+    const timer = setInterval(() => { if (document.visibilityState === 'visible') void refreshVoiceStatus(); }, 30_000);
+    const onVisible = () => { if (document.visibilityState === 'visible') void refreshVoiceStatus(); };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => { clearInterval(timer); document.removeEventListener('visibilitychange', onVisible); };
+  });
+
+  // Escape cancels a take wherever the focus is (capture phase, before page shortcuts).
+  $effect(() => {
+    if (voiceState !== 'recording' && voiceState !== 'requesting') return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.isComposing) return;
+      event.preventDefault();
+      event.stopPropagation();
+      stopVoice(true);
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
   });
 
   // Reload whenever the operator in force or intercom availability changes.
@@ -871,13 +1153,23 @@
     void loadRooms(operator);
   });
 
+  // New entries at the end: follow pins the feed, otherwise they wait behind the floating
+  // jump button. Prepending older pages does not move the last id, so it never counts as new.
+  $effect(() => {
+    const lastId = entries.at(-1)?.id ?? '';
+    if (lastId === lastSeenEntryId) return;
+    lastSeenEntryId = lastId;
+    if (follow) void tick().then(pin);
+    else unseen += 1;
+  });
+
   $effect(() => { $langStore; });
 </script>
 
 <svelte:head><title>{t('rooms.title')} · Gentle Companion</title></svelte:head>
 
 <div class="page automation-workspace rooms-page">
-  <PageHero icon={clayIcon} eyebrow={t('rooms.eyebrow')} title={t('rooms.title')} subtitle={t('rooms.subtitle')}>
+  <PageHero art="rooms" eyebrow={t('rooms.eyebrow')} title={t('rooms.title')} subtitle={t('rooms.subtitle')}>
     {#if companion.intercomAvailable && context.operators.length}
       <label class="operator-pick">
         <span class="field-label">{t('rooms.operator.label')}</span>
@@ -953,9 +1245,6 @@
             {:else}
               <button type="button" class="btn btn-ghost btn-sm" onclick={() => { leaveError = null; leaveConfirm = true; }}>{t('rooms.leave.action')}</button>
             {/if}
-            <button type="button" class="btn btn-ghost btn-sm" onclick={jumpToLatest} disabled={!entries.length}>
-              <Icon name="back" size={14} />{t('rooms.entries.latest')}
-            </button>
           {/if}
         </div>
       </header>
@@ -1053,7 +1342,8 @@
               {#if leaveError.detail}<span class="detail">{leaveError.detail}</span>{/if}
             </p>
           {/if}
-          <div class="entries" bind:this={entriesEl}>
+          <div class="feed-wrap">
+          <div class="entries" bind:this={entriesEl} onscroll={onEntriesScroll}>
             {#if entriesError}
               <p class="rooms-message error" role="alert">
                 <span>{t(entriesError.messageKey)}</span>
@@ -1094,6 +1384,23 @@
                       <p class="entry-topic"><span class="chip topic" aria-label={t('rooms.entry.topic.aria', { topic: entry.topic })}>{entry.topic}</span></p>
                     {/if}
                     <p class="entry-text">{entry.text}</p>
+                    {#if entry.attachments?.length}
+                      <ul class="entry-attachments">
+                        {#each entry.attachments as attachment, index (attachment.name + '|' + index)}
+                          <li>
+                            <details class="entry-attachment">
+                              <summary>
+                                <Icon name="file" size={14} />
+                                <span class="attachment-name">{attachment.name}</span>
+                                <span class="chip kind-label">{attachment.type}</span>
+                                {#if attachment.language}<span class="chip kind-label">{attachment.language}</span>{/if}
+                              </summary>
+                              <pre class="attachment-content">{attachment.content}</pre>
+                            </details>
+                          </li>
+                        {/each}
+                      </ul>
+                    {/if}
                     <footer class="entry-refs">
                       {#if entry.replyTo}
                         <button
@@ -1122,53 +1429,22 @@
               </ol>
             {/if}
           </div>
+          {#if unseen > 0 && !follow && entries.length}
+            <!-- Floating over the feed like the session's: shown when something new arrived
+                 while the reader is scrolled up. -->
+            <button type="button" class="btn btn-sm jump" onclick={jumpToLatest}>
+              {t('rooms.entries.latest')}<Icon name="chevron" size={14} />
+            </button>
+          {/if}
+          </div>
 
-          <!-- The composer: controls, not the TUI prefix. The kind decides which fields exist
+          <!-- The composer, laid out like the session one: a scrolling feed above and a fixed
+               composer at the foot with the controls on the send line. Kind decides the fields
                (proposal needs a topic, message forbids it, only a decision takes basis and
-               supersedes) and `roomDraftBody` reproduces the daemon's kind table before asking. -->
+               supersedes) and `roomDraftBody` reproduces the daemon's kind table before asking.
+               Attachments are text files read in the browser (local rooms only); the mic reuses
+               the voice contract of the session composer. -->
           <form class="composer" onsubmit={(event) => { event.preventDefault(); void submitEntry(); }}>
-            <h3 class="composer-title">{t('rooms.composer.label')}</h3>
-            <div class="composer-row">
-              <label class="composer-field">
-                <span class="field-label">{t('rooms.composer.kind')}</span>
-                <select class="input" bind:value={draft.kind} aria-label={t('rooms.composer.kind')}>
-                  <option value="message">{t('rooms.kind.message')}</option>
-                  <option value="proposal">{t('rooms.kind.proposal')}</option>
-                  <option value="decision">{t('rooms.kind.decision')}</option>
-                </select>
-              </label>
-              {#if draft.kind !== 'message'}
-                <label class="composer-field grow">
-                  <span class="field-label">
-                    {t('rooms.composer.topic.label')}
-                    {#if draft.kind === 'proposal'}<span class="req" aria-hidden="true">*</span>{/if}
-                  </span>
-                  <input class="input" type="text" bind:value={draft.topic} placeholder={t('rooms.composer.topic.placeholder')} autocomplete="off" />
-                </label>
-              {/if}
-            </div>
-            <div class="composer-row">
-              <label class="composer-field grow">
-                <span class="field-label">{t('rooms.composer.reply.label')}</span>
-                <select class="input" bind:value={draft.replyTo} aria-label={t('rooms.composer.reply.label')}>
-                  <option value="">{t('rooms.composer.reply.none')}</option>
-                  {#each [...entries].reverse() as option (option.id)}
-                    <option value={option.id}>#{option.seq} · {entryAuthor(option)} · {entrySummary(option, 48)}</option>
-                  {/each}
-                </select>
-              </label>
-              {#if draft.kind === 'decision'}
-                <label class="composer-field grow">
-                  <span class="field-label">{t('rooms.composer.supersedes.label')}</span>
-                  <select class="input" bind:value={draft.supersedes} aria-label={t('rooms.composer.supersedes.label')}>
-                    <option value="">{t('rooms.composer.supersedes.none')}</option>
-                    {#each loadedDecisions(entries) as option (option.id)}
-                      <option value={option.id}>#{option.seq} · {entrySummary(option, 48)}</option>
-                    {/each}
-                  </select>
-                </label>
-              {/if}
-            </div>
             {#if draft.kind === 'decision'}
               <fieldset class="composer-basis">
                 <legend class="field-label">{t('rooms.composer.basis.label')} <span class="subtle">{t('rooms.composer.basis.hint')}</span></legend>
@@ -1185,10 +1461,35 @@
                 </div>
               </fieldset>
             {/if}
-            <label class="composer-field">
-              <span class="field-label">{t('rooms.composer.text.label')}</span>
-              <textarea class="textarea" rows="3" bind:this={composerText} bind:value={draft.text} placeholder={t('rooms.composer.text.placeholder')}></textarea>
-            </label>
+            <label class="sr-only" for="room-entry-text">{t('rooms.composer.text.label')}</label>
+            <textarea
+              id="room-entry-text"
+              class="textarea room-textarea"
+              rows="2"
+              bind:this={composerText}
+              bind:value={draft.text}
+              placeholder={t('rooms.composer.text.placeholder')}></textarea>
+            {#if draft.attachments.length}
+              <ul class="composer-attachments" aria-label={t('rooms.composer.attachments.label')}>
+                {#each draft.attachments as attachment, index (attachment.name + '|' + index)}
+                  <li class="chip attachment-chip">
+                    <Icon name="file" size={13} />
+                    <span title={attachment.name}>{attachment.name}</span>
+                    <button
+                      type="button"
+                      class="attachment-remove"
+                      aria-label={t('rooms.composer.attachments.remove', { name: attachment.name })}
+                      title={t('rooms.composer.attachments.remove', { name: attachment.name })}
+                      onclick={() => removeRoomAttachment(index)}>
+                      <Icon name="close" size={12} />
+                    </button>
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+            {#if attachmentErrorKey}
+              <p class="rooms-message error" role="alert">{t(attachmentErrorKey)}</p>
+            {/if}
             {#if draftErrors.length}
               <p class="rooms-message error" role="alert">
                 {#each draftErrors as key (key)}<span>{t(key)}</span>{/each}
@@ -1207,10 +1508,93 @@
                 {#if postQueued.message}<span class="detail">{postQueued.message}</span>{/if}
               </p>
             {/if}
-            <div class="composer-actions">
-              <button type="submit" class="btn btn-primary" disabled={posting}>
-                <Icon name="send" size={16} /><span>{posting ? t('rooms.composer.sending') : t('rooms.composer.send.' + draft.kind)}</span>
-              </button>
+            {#if voiceState === 'recording'}
+              <p class="composer-notice voice-status" role="status">
+                <span class="mic-dot" aria-hidden="true"></span>
+                <span>{t('voice.recording', { time: formatVoiceTime(voiceSeconds) })}</span>
+                <button type="button" class="btn btn-ghost btn-sm" onclick={() => stopVoice(true)}>{t('voice.cancel')}</button>
+              </p>
+            {:else if voiceState === 'requesting'}
+              <p class="composer-notice voice-status" role="status">{t('voice.requesting')}</p>
+            {:else if voiceState === 'transcribing'}
+              <p class="composer-notice voice-status" role="status">{t('voice.transcribing')}</p>
+            {:else if voiceState === 'error' && voiceError}
+              <p class="composer-notice voice-error" role="alert">
+                <span>{t(voiceError.messageKey)}</span>
+                {#if voiceError.detail}<span class="voice-error-detail">{voiceError.detail}</span>{/if}
+              </p>
+            {/if}
+            <div class="composer-bar">
+              <div class="composer-controls">
+                <label class="inline-field">
+                  <span class="field-label">{t('rooms.composer.kind')}</span>
+                  <select class="input" bind:value={draft.kind} aria-label={t('rooms.composer.kind')}>
+                    <option value="message">{t('rooms.kind.message')}</option>
+                    <option value="proposal">{t('rooms.kind.proposal')}</option>
+                    <option value="decision">{t('rooms.kind.decision')}</option>
+                  </select>
+                </label>
+                {#if draft.kind !== 'message'}
+                  <label class="inline-field">
+                    <span class="field-label">
+                      {t('rooms.composer.topic.label')}
+                      {#if draft.kind === 'proposal'}<span class="req" aria-hidden="true">*</span>{/if}
+                    </span>
+                    <input class="input" type="text" bind:value={draft.topic} placeholder={t('rooms.composer.topic.placeholder')} autocomplete="off" />
+                  </label>
+                {/if}
+                <label class="inline-field reply-field">
+                  <span class="field-label">{t('rooms.composer.reply.label')}</span>
+                  <select class="input" bind:value={draft.replyTo} aria-label={t('rooms.composer.reply.label')}>
+                    <option value="">{t('rooms.composer.reply.none')}</option>
+                    {#each [...entries].reverse() as option (option.id)}
+                      <option value={option.id}>#{option.seq} · {entryAuthor(option)} · {entrySummary(option, 48)}</option>
+                    {/each}
+                  </select>
+                </label>
+                {#if draft.kind === 'decision'}
+                  <label class="inline-field">
+                    <span class="field-label">{t('rooms.composer.supersedes.label')}</span>
+                    <select class="input" bind:value={draft.supersedes} aria-label={t('rooms.composer.supersedes.label')}>
+                      <option value="">{t('rooms.composer.supersedes.none')}</option>
+                      {#each loadedDecisions(entries) as option (option.id)}
+                        <option value={option.id}>#{option.seq} · {entrySummary(option, 48)}</option>
+                      {/each}
+                    </select>
+                  </label>
+                {/if}
+              </div>
+              <div class="composer-actions">
+                {#if voiceReady}
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-icon mic"
+                    class:recording={voiceState === 'recording'}
+                    aria-label={t(voiceAriaKey)}
+                    title={t(voiceAriaKey)}
+                    aria-pressed={voiceState === 'recording'}
+                    disabled={companion.connection !== 'online' || voiceState === 'requesting' || voiceState === 'transcribing'}
+                    onclick={() => void toggleVoice()}>
+                    <Icon name="mic" size={20} />
+                    {#if voiceState === 'recording'}<span class="mic-dot" aria-hidden="true"></span>{/if}
+                  </button>
+                {/if}
+                {#if !selectedHost}
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-icon attach"
+                    aria-label={t('rooms.composer.attach.aria')}
+                    title={t('rooms.composer.attach.aria')}
+                    disabled={posting || draft.attachments.length >= ROOM_MAX_ATTACHMENTS}
+                    onclick={() => roomFileInput?.click()}>
+                    <Icon name="attach" size={20} />
+                  </button>
+                  <input type="file" multiple hidden bind:this={roomFileInput} onchange={(event) => void attachRoomFiles(event.currentTarget.files)} />
+                {/if}
+                <button type="submit" class="btn btn-primary send" disabled={posting}>
+                  <Icon name="send" size={16} /><span>{posting ? t('rooms.composer.sending') : t('rooms.composer.send.' + draft.kind)}</span>
+                </button>
+              </div>
             </div>
           </form>
           {/if}
@@ -1421,44 +1805,85 @@
               {#if linksActionError.detail}<span class="detail">{linksActionError.detail}</span>{/if}
             </p>
           {/if}
-          {#if !linksEntries.length}
+          {#if !linksEntries.length && !linksOutgoing.length}
             <p class="rooms-note">{t('rooms.links.empty')}</p>
           {:else}
-            <ul class="acl-list">
-              {#each linksEntries as link (link.from)}
-                <li class="acl-row link-row">
-                  <span class="link-main">
-                    <strong>{t('rooms.links.row', { from: roomTitle(link.from), room: roomTitle(selected) })}</strong>
-                    <span class="chip level-chip">{t(levelLabelKey(link.level))}</span>
-                    {#if link.filter?.kinds?.length}
-                      <span class="link-filter">
-                        <span class="ref-label">{t('rooms.links.filter.kinds')}</span>
-                        {#each link.filter.kinds as kind (kind)}
-                          <span class="chip kind-chip">{t(entryKindKey(kind))}</span>
-                        {/each}
-                      </span>
-                    {/if}
-                    {#if link.filter?.topics?.length}
-                      <span class="link-filter">
-                        <span class="ref-label">{t('rooms.links.filter.topics')}</span>
-                        {#each link.filter.topics as topic (topic)}
-                          <span class="chip topic">{topic}</span>
-                        {/each}
-                      </span>
-                    {/if}
-                    {#if !link.filter}<span class="subtle">{t('rooms.links.filter.all')}</span>{/if}
-                  </span>
-                  <button
-                    type="button"
-                    class="btn btn-ghost btn-sm"
-                    disabled={linksSaving}
-                    aria-label={t('rooms.links.remove.aria', { from: roomTitle(link.from) })}
-                    onclick={() => removeLink(link.from)}>
-                    <Icon name="trash" size={14} />{t('rooms.links.remove')}
-                  </button>
-                </li>
-              {/each}
-            </ul>
+            {#if linksEntries.length}
+              <h3 class="links-heading">{t('rooms.links.incoming.title')}</h3>
+              <ul class="acl-list">
+                {#each linksEntries as link (link.from)}
+                  <li class="acl-row link-row">
+                    <span class="link-main">
+                      <strong>{t('rooms.links.row', { from: roomTitle(link.from), room: roomTitle(selected) })}</strong>
+                      <span class="chip level-chip">{t(levelLabelKey(link.level))}</span>
+                      {#if link.filter?.kinds?.length}
+                        <span class="link-filter">
+                          <span class="ref-label">{t('rooms.links.filter.kinds')}</span>
+                          {#each link.filter.kinds as kind (kind)}
+                            <span class="chip kind-chip">{t(entryKindKey(kind))}</span>
+                          {/each}
+                        </span>
+                      {/if}
+                      {#if link.filter?.topics?.length}
+                        <span class="link-filter">
+                          <span class="ref-label">{t('rooms.links.filter.topics')}</span>
+                          {#each link.filter.topics as topic (topic)}
+                            <span class="chip topic">{topic}</span>
+                          {/each}
+                        </span>
+                      {/if}
+                      {#if !link.filter}<span class="subtle">{t('rooms.links.filter.all')}</span>{/if}
+                    </span>
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-sm"
+                      disabled={linksSaving}
+                      aria-label={t('rooms.links.remove.aria', { from: roomTitle(link.from) })}
+                      onclick={() => removeLink(link.from)}>
+                      <Icon name="trash" size={14} />{t('rooms.links.remove')}
+                    </button>
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+            {#if linksOutgoing.length}
+              <h3 class="links-heading">{t('rooms.links.outgoing.title')}</h3>
+              <ul class="acl-list">
+                {#each linksOutgoing as link (link.room)}
+                  <li class="acl-row link-row">
+                    <span class="link-main">
+                      <strong>{t('rooms.links.outgoing.row', { from: roomTitle(selected), room: roomTitle(link.room) })}</strong>
+                      <span class="chip level-chip">{t(levelLabelKey(link.level))}</span>
+                      {#if link.filter?.kinds?.length}
+                        <span class="link-filter">
+                          <span class="ref-label">{t('rooms.links.filter.kinds')}</span>
+                          {#each link.filter.kinds as kind (kind)}
+                            <span class="chip kind-chip">{t(entryKindKey(kind))}</span>
+                          {/each}
+                        </span>
+                      {/if}
+                      {#if link.filter?.topics?.length}
+                        <span class="link-filter">
+                          <span class="ref-label">{t('rooms.links.filter.topics')}</span>
+                          {#each link.filter.topics as topic (topic)}
+                            <span class="chip topic">{topic}</span>
+                          {/each}
+                        </span>
+                      {/if}
+                      {#if !link.filter}<span class="subtle">{t('rooms.links.filter.all')}</span>{/if}
+                    </span>
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-sm"
+                      disabled={linksSaving}
+                      aria-label={t('rooms.links.remove.outgoing.aria', { room: roomTitle(link.room) })}
+                      onclick={() => void removeOutgoingLink(link.room)}>
+                      <Icon name="trash" size={14} />{t('rooms.links.remove')}
+                    </button>
+                  </li>
+                {/each}
+              </ul>
+            {/if}
           {/if}
           <form class="acl-grant" onsubmit={(event) => { event.preventDefault(); submitLink(); }}>
             <h3>{t('rooms.links.add.title')}</h3>
@@ -1568,24 +1993,33 @@
   .rooms-unavailable { display: grid; gap: calc(8px * var(--dens)); }
   .rooms-unavailable h2 { font-size: 1rem; }
   .rooms-unavailable p { margin: 0; }
-  .room-panel { display: grid; align-content: start; min-width: 0; min-height: 240px; }
-  .room-head { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); grid-template-areas: 'left center right'; align-items: center; gap: calc(10px * var(--dens)); padding: calc(10px * var(--dens)) calc(14px * var(--dens)); border-bottom: 1px solid var(--border); }
-  .head-left { grid-area: left; justify-self: start; display: flex; align-items: center; gap: calc(6px * var(--dens)); min-width: 0; }
-  .head-center { grid-area: center; justify-self: center; display: grid; justify-items: center; gap: calc(2px * var(--dens)); text-align: center; min-width: 0; }
+  /* The page takes the whole height of the content box and the panel fills what the hero
+     leaves: the feed scrolls inside it and the composer stays fixed at the foot, without a
+     fixed height of its own (Ricardo: «que al panel de salas ocupe el espacio disponible»). */
+  .rooms-page { display: flex; flex-direction: column; min-height: 0; }
+  /* overflow: hidden keeps the composer's bottom corners inside the card's radius. */
+  .room-panel { flex: 1 1 auto; display: grid; grid-template-rows: auto minmax(0, 1fr); min-width: 0; min-height: 0; overflow: hidden; }
+  /* Aligned like a title bar: the switch, the active room's name and its badge on one line at
+     the left, the actions at the right (Ricardo: the name does not need to be centred). */
+  .room-head { display: flex; align-items: center; gap: calc(10px * var(--dens)); flex-wrap: wrap; padding: calc(10px * var(--dens)) calc(14px * var(--dens)); border-bottom: 1px solid var(--border); }
+  .head-left { display: flex; align-items: center; gap: calc(6px * var(--dens)); min-width: 0; }
+  .head-center { display: flex; align-items: center; gap: calc(8px * var(--dens)); flex-wrap: wrap; min-width: 0; text-align: left; }
   .head-center h2 { font-size: 1rem; overflow-wrap: anywhere; }
-  .head-right { grid-area: right; justify-self: end; display: flex; align-items: center; gap: calc(6px * var(--dens)); flex-wrap: wrap; min-width: 0; }
-  .room-body { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; }
+  .head-right { display: flex; align-items: center; gap: calc(6px * var(--dens)); flex-wrap: wrap; min-width: 0; margin-left: auto; }
+  .room-body { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; min-height: 0; overflow: hidden; }
   .room-body.with-list { grid-template-columns: minmax(190px, 240px) minmax(0, 1fr); }
-  .rooms-subpanel { display: grid; gap: calc(6px * var(--dens)); align-content: start; padding: calc(10px * var(--dens)); border-right: 1px solid var(--border); min-width: 0; }
+  .rooms-subpanel { display: grid; gap: calc(6px * var(--dens)); align-content: start; padding: calc(10px * var(--dens)); border-right: 1px solid var(--border); min-width: 0; min-height: 0; overflow-y: auto; }
   .new-room-action { justify-self: start; }
-  .room-main { display: grid; align-content: start; min-width: 0; }
+  .room-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
   .room-items { display: grid; gap: calc(4px * var(--dens)); margin: 0; padding: 0; list-style: none; }
   .room-item { display: grid; gap: calc(4px * var(--dens)); width: 100%; padding: calc(10px * var(--dens)) calc(10px * var(--dens)); border: 1px solid transparent; border-radius: 14px; background: transparent; color: var(--text); text-align: left; cursor: pointer; }
   .room-item:hover { background: var(--surface-2); }
   .room-item.picked { border-color: var(--border); background: var(--surface-2); box-shadow: var(--clay-soft); }
   .room-name { font-weight: 650; font-size: 0.88rem; overflow-wrap: anywhere; }
   .room-meta { display: flex; align-items: center; gap: calc(8px * var(--dens)); color: var(--text-2); font-size: 0.74rem; }
-  .entries { display: grid; gap: calc(8px * var(--dens)); padding: calc(14px * var(--dens)); min-width: 0; }
+  .feed-wrap { position: relative; flex: 1 1 auto; display: flex; min-width: 0; min-height: 0; }
+  .entries { flex: 1 1 auto; display: grid; gap: calc(8px * var(--dens)); align-content: start; padding: calc(14px * var(--dens)); min-width: 0; min-height: 0; overflow-y: auto; }
+  .jump { position: absolute; left: 50%; bottom: 12px; translate: -50% 0; box-shadow: var(--shadow); z-index: 2; }
   .load-older { justify-self: start; }
   .entry-list { display: grid; gap: calc(10px * var(--dens)); margin: 0; padding: 0; list-style: none; }
   .entry { display: grid; gap: calc(6px * var(--dens)); padding: calc(12px * var(--dens)) calc(14px * var(--dens)); border: 1px solid var(--border); border-left: 3px solid var(--border-strong, var(--border)); border-radius: 14px; background: var(--surface-2); min-width: 0; }
@@ -1606,6 +2040,13 @@
   .chip.topic { color: var(--text); background: var(--accent-soft, var(--surface-3)); border-color: transparent; }
   .entry-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.88rem; line-height: 1.45; }
   .entry-refs { display: flex; align-items: center; gap: calc(6px * var(--dens)); flex-wrap: wrap; }
+  .entry-attachments { display: grid; gap: calc(4px * var(--dens)); margin: 0; padding: 0; list-style: none; }
+  .entry-attachment { border: 1px solid var(--border); border-radius: 10px; background: var(--surface); padding: calc(4px * var(--dens)) calc(8px * var(--dens)); font-size: 0.78rem; }
+  .entry-attachment summary { display: flex; align-items: center; gap: calc(6px * var(--dens)); cursor: pointer; list-style: none; min-width: 0; }
+  .entry-attachment summary::-webkit-details-marker { display: none; }
+  .attachment-name { font-weight: 600; overflow-wrap: anywhere; }
+  .attachment-content { margin: calc(6px * var(--dens)) 0 0; padding: calc(8px * var(--dens)); max-height: 240px; overflow: auto; border-radius: 8px; background: var(--code-bg); color: var(--text); font: 0.74rem/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .links-heading { margin: calc(4px * var(--dens)) 0 0; font-size: 0.76rem; color: var(--text-2); font-weight: 650; text-transform: uppercase; letter-spacing: 0.06em; }
   .ref-label { color: var(--text-2); font-size: 0.74rem; }
   .chip.ref { cursor: pointer; font-size: 0.74rem; }
   .chip.ref:hover { color: var(--text); }
@@ -1620,9 +2061,27 @@
   .rooms-toggle :global(.panel-caret) { flex: none; color: var(--text-3); transition: rotate 150ms var(--ease); }
   .rooms-toggle[aria-expanded='true'] :global(.panel-caret) { rotate: 90deg; }
   .leave-confirm { color: var(--text); font-size: 0.8rem; }
-  .composer { display: grid; gap: calc(10px * var(--dens)); padding: calc(14px * var(--dens)) calc(16px * var(--dens)) calc(16px * var(--dens)); border-top: 1px solid var(--border); }
-  .composer-title { font-size: 0.86rem; color: var(--text-2); font-weight: 650; }
-  .composer-row { display: flex; gap: calc(10px * var(--dens)); flex-wrap: wrap; align-items: end; }
+  .composer { flex: none; display: grid; gap: calc(8px * var(--dens)); padding: calc(10px * var(--dens)) calc(12px * var(--dens)) calc(12px * var(--dens)); border-top: 1px solid var(--border); background: var(--surface); }
+  .room-textarea { min-height: 46px; max-height: 160px; resize: none; line-height: 1.45; }
+  .composer-bar { display: flex; align-items: flex-end; gap: calc(8px * var(--dens)); flex-wrap: wrap; min-width: 0; }
+  .composer-controls { display: flex; align-items: flex-end; gap: calc(6px * var(--dens)); flex-wrap: wrap; flex: 1 1 auto; min-width: 0; }
+  .inline-field { display: grid; gap: calc(3px * var(--dens)); min-width: 0; }
+  .inline-field .field-label { font-size: 0.68rem; color: var(--text-2); }
+  .inline-field .input { min-height: 40px; padding: calc(6px * var(--dens)) calc(9px * var(--dens)); font-size: 0.8rem; }
+  .inline-field.reply-field { flex: 1 1 180px; }
+  .composer-attachments { display: flex; flex-wrap: wrap; gap: calc(6px * var(--dens)); margin: 0; padding: 0; list-style: none; }
+  .attachment-chip { gap: calc(4px * var(--dens)); max-width: 100%; }
+  .attachment-chip > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 28ch; }
+  .attachment-remove { display: inline-grid; place-items: center; width: 18px; height: 18px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--text-2); cursor: pointer; }
+  .attachment-remove:hover { color: var(--text); background: var(--surface-3); }
+  .composer-notice { margin: 0; font-size: 0.76rem; color: var(--text-2); }
+  .voice-status { display: flex; align-items: center; gap: calc(6px * var(--dens)); flex-wrap: wrap; }
+  .mic.recording { color: var(--danger); }
+  .mic-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--danger); flex: none; }
+  .voice-status .mic-dot { animation: mic-pulse 1s ease-in-out infinite; }
+  .voice-error { color: var(--danger); }
+  .voice-error-detail { color: var(--text-2); }
+  @keyframes mic-pulse { 50% { opacity: 0.35; } }
   .composer-field { display: grid; gap: calc(5px * var(--dens)); min-width: 0; }
   .composer-field.grow { flex: 1 1 200px; }
   .composer-field .input, .composer-field .textarea { min-height: 44px; }
@@ -1677,12 +2136,21 @@
   .new-room-form h2 { font-size: 1rem; }
   .new-room-form p { margin: 0; }
   @media (max-width: 900px) {
+    /* On a phone the page grows with its content and the content area scrolls, so the panel
+       keeps a usable height instead of squeezing the feed to a few pixels. */
+    .rooms-page { flex: 1 0 auto; }
+    .room-panel { flex: none; }
+    .room-body { overflow: visible; }
     .room-body.with-list { grid-template-columns: minmax(0, 1fr); }
     .rooms-subpanel { max-height: 34vh; overflow: auto; border-right: 0; border-bottom: 1px solid var(--border); }
+    .entries { max-height: 58dvh; }
   }
   @media (max-width: 700px) {
-    /* The header keeps the switch and the actions on one line and centres the room title under them. */
-    .room-head { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: 'left right' 'center center'; row-gap: calc(4px * var(--dens)); }
-    .head-center { justify-self: center; }
+    /* Two lines: the «Salas» switch with the room title on the first, the actions on the second
+       (compact enough that the four fit one line). */
+    .room-head { row-gap: calc(4px * var(--dens)); }
+    .head-center { flex: 1 1 auto; }
+    .head-right { flex-basis: 100%; margin-left: 0; gap: calc(2px * var(--dens)); }
+    .head-right .btn { padding-inline: calc(5px * var(--dens)); gap: calc(4px * var(--dens)); font-size: 0.72rem; }
   }
 </style>

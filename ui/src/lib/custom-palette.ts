@@ -177,6 +177,11 @@ export const CUSTOM_PALETTE_DERIVED: readonly DerivedToken[] = [
   // The accent itself, as in every catalogue palette. A formula cannot know whether the
   // person wants an accent that reads as text; shifting it silently would not be the colour
   // they picked, so this stays honest and the contrast it lands on is their choice.
+  // The hover fill of the primary buttons (`.btn-primary:hover`, `.btn-bento.primary:hover`).
+  // Without it the hover kept the Companion pink whatever accent the palette set, so a yellow
+  // or green palette turned pink on hover; derived from the accent toward the text, the way a
+  // lighter active tone reads (82% accent, like the catalogue palettes).
+  { token: '--accent-hover', source: '--accent', formula: (accent, palette) => tint(accent, 82, inForce(palette, '--text')) },
   { token: '--accent-text', source: '--accent', formula: (accent) => accent },
   { token: '--dot-color', source: '--accent', formula: (accent) => accent },
   { token: '--glow', source: '--accent', formula: (accent) => `0 10px 30px ${tint(accent, 30, 'transparent')}` },

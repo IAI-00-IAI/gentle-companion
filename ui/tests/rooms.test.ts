@@ -426,7 +426,8 @@ test('the 201 and join answers are read defensively', () => {
 test('the page posts the entry, joins/creates a room, leaves it and shows the daemon sentence', () => {
   assert.match(page, /roomEntryPostPath\(room, operator, host\)/, 'posts through the entry route, with the gateway host when federated');
   assert.match(page, /body: JSON\.stringify\(result\.body\)/, 'the validated body is what travels');
-  assert.match(page, /roomDraftBody\(draft, \{ entryIds: ids, decisionIds \}\)/, 'the daemon kind table is checked first');
+  // The body now also receives whether the open room is federated: attachments are refused there.
+  assert.match(page, /roomDraftBody\(draft, \{ entryIds: ids, decisionIds, federated: Boolean\(selectedHost\) \}\)/, 'the daemon kind table is checked first');
   assert.match(page, /rooms\.composer\.send\.' \+ draft\.kind/, 'the submit label follows the kind');
   assert.match(page, /rooms\.composer\.error\.|draftErrors/, 'the validation keys are drawn');
   assert.match(page, /postError = roomsErrorState\(error\)/, 'a refusal keeps the daemon sentence');
@@ -504,10 +505,10 @@ test('the F2 keys and the new outcome keys exist in both catalogues and the Span
 
 test('the rooms panel folds from its title and shows how many rooms there are', () => {
   // This test used to assert the layout of two cards side by side (`.rooms-layout.collapsed`
-  // with its own grid, the subpanel as a sibling card). Ricardo moved the rooms switch/subpanel
-  // inside the room's own panel at the left and asked for the active room's title centred, so
-  // the assertions now pin that single panel: header areas left/center/right, the title in
-  // `.head-center`, and the subpanel inside `.room-body`.
+  // with its own grid, the subpanel as a sibling card), and later a centred title in a
+  // three-area header grid. Ricardo asked for the header aligned instead (the room name does
+  // not need to be centred), so it is now one flex row: switch, title, actions pushed right,
+  // and the subpanel still lives inside `.room-body`.
   assert.equal(ROOMS_PANEL_KEY, 'gentle-companion-rooms-panel');
   assert.equal(parsePanelOpen('closed'), false, 'only an explicit closed folds the panel');
   assert.equal(parsePanelOpen('open'), true);
@@ -525,8 +526,10 @@ test('the rooms panel folds from its title and shows how many rooms there are', 
   // One panel: the switch sits at the left of the room header and the subpanel inside the body.
   assert.match(page, /class="room-panel card"/);
   assert.match(page, /class="room-head"/);
-  assert.match(page, /grid-template-areas: 'left center right'/);
-  assert.match(page, /\.head-center \{[^}]*justify-self: center[^}]*text-align: center/);
+  assert.match(page, /\.room-head \{ display: flex; align-items: center;[^}]*flex-wrap: wrap;/);
+  assert.ok(!page.includes("grid-template-areas: 'left center right'"), 'the centred grid header is gone');
+  assert.match(page, /\.head-center \{ display: flex; align-items: center;[^}]*text-align: left;/);
+  assert.match(page, /\.head-right \{[^}]*margin-left: auto;/);
   assert.match(page, /<div class="head-center">[\s\S]{0,300}?<h2>\{roomTitle\(selected\)\}<\/h2>/);
   assert.match(page, /class:with-list=\{panelOpen\}/);
   assert.match(page, /\{#if panelOpen\}\s*<aside id="rooms-list-items" class="rooms-subpanel"/);

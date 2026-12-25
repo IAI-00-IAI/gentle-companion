@@ -96,10 +96,11 @@ Los errores de salas de la CLI se convierten en un estado HTTP y un `outcome`, y
 
 La página de Salas (`ui/src/routes/rooms/+page.svelte`, estado en `ui/src/lib/rooms.ts`) está en la navegación de la consola local y de los dispositivos asociados:
 
-- **Lista de salas**: se pliega desde el título con insignia de no leídas; un panel con cabecera de tres áreas y el registro.
+- **Lista de salas**: se pliega desde el título con insignia de no leídas; un panel que llena la altura disponible — cabecera en una fila (Salas, sala, miembros, acciones), el registro desplazándose dentro con un **Saltar a lo más reciente** flotante, bordes redondeados abajo, compositor fijo al pie.
 - **Registro**: tarjetas por tipo (mensaje / propuesta / decisión) con tema, responde a, base, sustituye a (tachado), `via` y `vía #sala`; cargar anteriores / saltar a lo reciente; aviso al registrar una decisión.
-- **Compositor**: tipo, tema, responde a, sustituye a, base; **Nueva sala**, **Salir** y **Participantes** (niveles de ACL `read | comment | propose | decide | admin`; solo un admin cambia un nivel o concede/revoca).
-- **Enlaces** (salas locales): la cabecera de la sala abre el diálogo de enlaces (`from`, nivel `comment|propose|decide`, filtros `kinds`/`topics`) con **Enlazar** / **Quitar enlace**; toda operación de enlaces, listar incluido, necesita **admin** (`E_ROOM_FORBIDDEN` si no).
+- **Compositor**: tipo, tema, responde a, sustituye a y base en la línea de Enviar; **Nueva sala**, **Salir** y **Participantes** (niveles de ACL `read | comment | propose | decide | admin`; solo un admin cambia un nivel o concede/revoca).
+- **Adjuntos** (solo salas locales): archivos o fragmentos de texto — máximo 5, `content` ≤ 64 KiB (65536 bytes UTF-8) cada uno, ≤ 200 KiB (204800 bytes) en total, `name` 1-200 caracteres, `language` ≤ 64, `sha256` — mostrados como chips y como tarjeta plegable en la entrada; el daemon valida los mismos topes (`parse_attachments`) y escribe un JSON temporal que pasa como `--attachments-file`; las salas federadas los rechazan (400).
+- **Enlaces** (salas locales): la cabecera de la sala abre el diálogo de enlaces con **Entrantes** (`from`, nivel `comment|propose|decide`, filtros `kinds`/`topics`, Enlazar / Quitar enlace) y **Salientes** (las salas a las que esta reenvía, **Quitar** hace unlink en la sala destino); `GET /api/rooms/{room}/links` añade `outgoing` desde `room links --outgoing` (`room-links-outgoing-v1`). Toda operación de enlaces, listar incluido, necesita **admin** (`E_ROOM_FORBIDDEN` si no).
 - **Selector de operador**: alimentado por `/api/context` (`operators`, `defaultOperator`).
 - **Voz**: el micrófono del compositor aparece solo si `/api/voice/status` dice `installed: true` — ver [Voz](voice_es-ES.md).
 

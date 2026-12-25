@@ -3121,7 +3121,11 @@ $effect(() => { $langStore; });
   }
 
   :global([data-theme='dark']) .prompt-row textarea {
-    border-color: #7d5874;
+    /* Was a fixed #7d5874: a purple-pink that read as rose in every dark theme, whatever its
+       accent. Derived from the theme's own strong border lifted toward its text so it still
+       clears the 3:1 component boundary on the dark field and the panel, in every catalogue and
+       custom palette. */
+    border-color: color-mix(in srgb, var(--border-strong) 60%, var(--text));
   }
   .prompt-row textarea::placeholder { color: var(--term-dim); }
   .composer-bar { display: flex; align-items: center; gap: calc(8px * var(--dens)); min-width: 0; }

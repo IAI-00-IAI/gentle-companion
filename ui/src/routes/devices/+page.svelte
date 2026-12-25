@@ -1,6 +1,5 @@
 <script lang="ts">
   import PageHero from '#lib/PageHero.svelte';
-  import clayIcon from '../../assets/clay/computer.webp';
   import { onDestroy } from 'svelte';
   import Icon from '#lib/Icon.svelte';
   import { companion } from '#lib/companion.svelte.ts';
@@ -144,7 +143,7 @@ $effect(() => { $langStore; });
 <svelte:head><title>{t('devices.title')} · Gentle Companion</title></svelte:head>
 
 <div class="page automation-workspace">
-  <PageHero icon={clayIcon} eyebrow={t('devices.eyebrow')} title={t('devices.title')} subtitle={t('devices.subtitle')}>
+  <PageHero art="devices" eyebrow={t('devices.eyebrow')} title={t('devices.title')} subtitle={t('devices.subtitle')}>
     {#if !pairing}
       <div class="pair-actions">
         <!-- The capability is chosen before the invitation is minted, because the daemon stores it

@@ -8,7 +8,6 @@
   import FederationAuthorize from '#lib/FederationAuthorize.svelte';
   import { classifyRegistryFailure, type RegistryOutcome } from '#lib/federation-invite.ts';
   import FederatedSessions from '#lib/FederatedSessions.svelte';
-  import clayIcon from '../../assets/clay/chat-bubble.webp';
   import { ApiError, companion } from '#lib/companion.svelte.ts';
   import { relativeTime } from '#lib/format.ts';
   import { errorMessage } from '#lib/toast.svelte.ts';
@@ -492,21 +491,25 @@
 
 <svelte:head><title>{t('federation.title')} · Gentle Companion</title></svelte:head>
 
-<div class="page">
-  <PageHero icon={clayIcon} eyebrow={t('federation.eyebrow')} title={t('federation.title')} subtitle={t('federation.subtitle')}>
+<div class="page automation-workspace">
+  <PageHero art="federation" eyebrow={t('federation.eyebrow')} title={t('federation.title')} subtitle={t('federation.subtitle')}>
     <div class="hero-actions">
       <button
         class="btn-bento peer-add"
         type="button"
         aria-haspopup="dialog"
+        aria-label={t('federation.peer.add')}
+        title={t('federation.peer.add')}
         onclick={() => (formOpen = true)}
-      ><Icon name="plus" />{t('federation.peer.add')}</button>
+      ><Icon name="plus" /><span class="action-label">{t('federation.peer.add')}</span></button>
       <button
         class="btn-bento invite-peer"
         type="button"
         aria-haspopup="dialog"
+        aria-label={t('federation.invite.action')}
+        title={t('federation.invite.action')}
         onclick={() => (inviteOpen = true)}
-      ><Icon name="link" />{t('federation.invite.action')}</button>
+      ><Icon name="link" /><span class="action-label">{t('federation.invite.action')}</span></button>
       <!-- Offered only where the code is ISSUED. On a paired device the daemon does not register
            `/api/federation/authorize` at all, so the button would open a dialog whose only answer
            is a 404 -- and it would read as "issue the code here" on the machine that cannot. -->
@@ -515,15 +518,19 @@
           class="btn-bento authorize-code"
           type="button"
           aria-haspopup="dialog"
+          aria-label={t('federation.authorize.action')}
+          title={t('federation.authorize.action')}
           onclick={() => (authorizeOpen = true)}
-        ><Icon name="check" />{t('federation.authorize.action')}</button>
+        ><Icon name="check" /><span class="action-label">{t('federation.authorize.action')}</span></button>
       {/if}
       <button
         class="btn-bento settings-trigger"
         type="button"
         aria-haspopup="dialog"
+        aria-label={t('federation.panel.open')}
+        title={t('federation.panel.open')}
         onclick={() => (panelOpen = true)}
-      ><Icon name="settings" />{t('federation.panel.open')}</button>
+      ><Icon name="settings" /><span class="action-label">{t('federation.panel.open')}</span></button>
     </div>
   </PageHero>
 
@@ -1535,6 +1542,21 @@
   }
 
   @media (max-width: 760px) {
+    /* Narrow screens: the copy takes its own row so the title never squeezes into a column of
+       single letters, and the four actions share one line as icons only (their names stay as
+       aria-label/title). */
+    :global(.automation-hero > .hero-copy) { flex-basis: 100%; }
+    .hero-actions { width: 100%; flex-wrap: nowrap; gap: calc(6px * var(--dens)); }
+    .hero-actions .btn-bento { flex: 1 1 0; min-width: 44px; justify-content: center; padding-inline: calc(8px * var(--dens)); }
+    .hero-actions .action-label {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
+
     .summary {
       padding: calc(16px * var(--dens));
     }

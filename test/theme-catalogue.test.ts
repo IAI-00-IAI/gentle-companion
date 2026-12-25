@@ -166,17 +166,21 @@ test('a source override whose var the theme no longer defines fails loudly', () 
   assert.throws(() => renderCatalogue(dir), /--text-2 source override names "brightBlack"/);
 });
 
-test('a var the theme omits is skipped and named, so the Companion value stays explicable', () => {
-  // The catalogue's Gentle lacks activePink and deepPink, and the real file's --danger now
-  // comes from `red` (its colors.error). This fixture removes `error` and carries no `red`,
-  // so --danger is the case that has no source at all. Assertion unchanged from before the
-  // derivation existed: a skipped token must still be named in the block.
+test('a var the theme omits is skipped and named; --accent-hover is derived from its accent instead', () => {
+  // This test used to assert that a Gentle without activePink skipped --accent-hover and kept
+  // the Companion's pink value. Ricardo: the primary button hover came out pink in every
+  // theme; the fix derives --accent-hover from the theme's own accent toward its text when the
+  // catalogue has no activePink. A token with no source and no derivation (--deep-pink, and
+  // --danger in this fixture that removes `error` and carries no `red`) is still skipped and
+  // named.
   const { activePink, deepPink, error, ...gentleVars } = FULL_VARS;
   const dir = catalogue({ ...ALL, Gentle: theme('Gentle', gentleVars) });
   const css = renderCatalogue(dir);
-  assert.match(css, /not in this theme, Companion value kept:.*--accent-hover.*--deep-pink.*--danger/);
+  assert.match(css, /not in this theme, Companion value kept:.*--deep-pink.*--danger/);
+  assert.ok(!/Companion value kept:[^\n]*--accent-hover/.test(css), 'the derived token is not reported as kept');
   const gentleBlock = css.slice(css.indexOf("[data-catalogue='gentle']"));
-  assert.ok(!gentleBlock.slice(0, gentleBlock.indexOf('}')).includes('--accent-hover: '), 'skipped token is not emitted');
+  const body = gentleBlock.slice(0, gentleBlock.indexOf('}'));
+  assert.match(body, /--accent-hover: color-mix\(in srgb, #F095C8 82%, #F6EFF3\);/, 'derived from the theme accent toward its text');
 });
 
 test('a theme whose name does not match its file fails loudly instead of emitting the wrong palette', () => {

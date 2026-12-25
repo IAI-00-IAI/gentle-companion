@@ -39,7 +39,7 @@
 }
 
 [data-theme='dark'][data-catalogue='gentle'] {
-  /* not in this theme, Companion value kept: --accent-hover (activePink), --deep-pink (deepPink) */
+  /* not in this theme, Companion value kept: --deep-pink (deepPink) */
   --bg: #06080f;
   /* raised off the page: this theme sets bg and bgElement to the same #06080f, so a panel painted with the panel token had no step. #06080f at 94% toward the theme's own text -- the step the custom palette derives. */
   --surface: color-mix(in srgb, #06080f 94%, #F3F6F9);
@@ -60,6 +60,7 @@
   --code-bg: #0d0f14;
   --border-strong: color-mix(in srgb, #313342 60%, #F3F6F9);
   --border-soft: color-mix(in srgb, #313342 40%, transparent);
+  --accent-hover: color-mix(in srgb, #E0C15A 82%, #F3F6F9);
   --accent-text: #E0C15A;
   --accent-soft: color-mix(in srgb, #E0C15A 12%, transparent);
   --accent-line: color-mix(in srgb, #E0C15A 38%, transparent);
