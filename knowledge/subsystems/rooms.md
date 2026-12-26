@@ -179,8 +179,7 @@ the CLI answers.
 
 ## Gateway in the daemon (F5)
 
-The host of a federated room can be the companion daemon itself instead of a Pi session
-(plan: `odd/plans/salas-federadas-f5-gateway-daemon.md`).
+The host of a federated room can be the companion daemon itself instead of a Pi session.
 
 - **Settings** (`GET/PUT /api/settings`; also in `/api/context intercom`):
   `intercomGatewaySession` (default `companion-gateway`, safe session id, must differ from

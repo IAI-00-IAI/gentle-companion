@@ -115,8 +115,7 @@ La página de Salas (`ui/src/routes/rooms/+page.svelte`, estado en `ui/src/lib/r
 
 ## Pasarela en el daemon (F5)
 
-El host de una sala federada puede ser el propio daemon de companion en vez de una sesión Pi
-(plan: `odd/plans/salas-federadas-f5-gateway-daemon.md`).
+El host de una sala federada puede ser el propio daemon de companion en vez de una sesión Pi.
 
 - **Ajustes** (`GET/PUT /api/settings`; también en `/api/context intercom`):
   `intercomGatewaySession` (defecto `companion-gateway`, id seguro, distinto de
