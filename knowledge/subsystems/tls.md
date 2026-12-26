@@ -173,5 +173,5 @@ which is the property the dedicated port exists to guarantee.
 
 - [Tailcat](../subsystems/tailcat.md) — the constraint that forces the extra port
 - [State](../architecture/state.md) — `tlsSelfSigned` and `pairingHttps` persistence
-- [Deployment](../operations/deployment.md) — how to configure it
+- [Deployment](../../README.md) — how to configure it
 - [UI](../subsystems/ui.md) — what the secure context unlocks

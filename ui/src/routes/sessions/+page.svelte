@@ -299,7 +299,12 @@ $effect(() => { $langStore; });
   {/if}
 
   {#if shown.length}
-    <ul class="session-list" aria-label={t('sessions.title')}>
+    {#if federatedSessions.length}
+      <!-- A visible heading for the own list: once the federated block is above it, an unlabelled
+           list right after it reads as part of the same group. -->
+      <h2 id="sessions-local-title" class="federated-heading local-heading">{t('sessions.local.title')}</h2>
+    {/if}
+    <ul class="session-list" aria-label={federatedSessions.length ? t('sessions.local.title') : t('sessions.title')}>
       {#each shown as session (session.id)}<li><SessionCard {session} /></li>{/each}
     </ul>
   {:else if companion.sessions.length}
@@ -424,6 +429,10 @@ $effect(() => { $langStore; });
 
   .federated-heading {
     font-size: 1rem;
+  }
+
+  .local-heading {
+    margin-top: calc(18px * var(--dens));
   }
 
   .federated-intro {

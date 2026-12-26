@@ -102,6 +102,15 @@ existe; la UI reporta "el workspace no respondió a tiempo", que se lee exactame
 fallo de red. La clave persistente es sobre lo que realmente descansa el poder ser
 alcanzable fuera de casa — ver [Fallback de túnel](../flows/tunnel-fallback_es-ES.md).
 
+## Binarios incluidos
+
+Los cinco binarios `tailcat` incluidos son upstream **v0.7.0**; su origen, checksums de los
+archivos y SHA-256 están en [server/vendor/tailcat/README_es-ES.md](../../server/vendor/tailcat/README_es-ES.md),
+y el cliente WASM de navegador en [bridge/vendor/README_es-ES.md](../../bridge/vendor/README_es-ES.md).
+Los ocho ficheros están fijados en `vendor-manifest.sha256` y los comprueba
+`npm run check:vendors` (offline por defecto; `--online` además baja el `checksums.txt` upstream
+de v0.7.0).
+
 ## Deuda conocida
 
 Los hijos de `tailcat serve` pueden quedar huérfanos cuando el daemon muere sin ejecutar su

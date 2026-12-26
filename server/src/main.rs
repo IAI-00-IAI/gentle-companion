@@ -395,6 +395,8 @@ struct AppState {
     /// Bounded inboxes for the virtual federated room session, keyed by session id.
     federation_inbox: Arc<Mutex<HashMap<String, std::collections::VecDeque<intercom_federation::InboxMessage>>>>,
     federation_inbox_notify: Arc<tokio::sync::Notify>,
+    /// Undelivered gateway responses (result/replicate) retried by the gateway loop (F5d).
+    gateway_pending: Arc<Mutex<Vec<intercom_federation::PendingResponse>>>,
     /// Persistent local voice helper plus the one-at-a-time transcription lock.
     voice: Arc<Mutex<voice::VoiceRuntime>>,
     /// Open paired-device sockets per device id.
@@ -506,6 +508,7 @@ impl AppState {
             intercom_lock: Arc::new(Mutex::new(())),
             federation_inbox: Arc::new(Mutex::new(HashMap::new())),
             federation_inbox_notify: Arc::new(tokio::sync::Notify::new()),
+            gateway_pending: Arc::new(Mutex::new(Vec::new())),
             voice: Arc::new(Mutex::new(voice::VoiceRuntime::new())),
             device_connections: Arc::new(RwLock::new(HashMap::new())),
             settings: Arc::new(RwLock::new(settings)),
@@ -849,6 +852,31 @@ async fn main() {
     tokio::spawn(async move { auto_resume_managed(&resume_state).await; });
     let rooms_state = state.clone();
     tokio::spawn(async move { intercom_rooms::poll_loop(rooms_state).await; });
+    let gateway_state = state.clone();
+    tokio::spawn(async move { intercom_federation::gateway_loop(gateway_state).await; });
+
+    // A stop request (systemd stop, Ctrl+C) takes the same graceful path as /api/shutdown:
+    // the servers stop and the cleanup below kills the tunnel children (tailcat, portal,
+    // ssh, the voice helper) instead of leaving them for a cgroup kill. Without a handler
+    // the daemon died on SIGTERM before reaching that cleanup.
+    let signal_state = state.clone();
+    tokio::spawn(async move {
+        let mut handled = false;
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+                tokio::select! {
+                    _ = terminate.recv() => { handled = true; }
+                    _ = tokio::signal::ctrl_c() => { handled = true; }
+                }
+            }
+        }
+        if !handled {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        let _ = signal_state.shutdown_tx.send(());
+    });
 
     // Small, latency-sensitive frames (questions, answers, deltas): disable Nagle.
     let (local_result, remote_result) = tokio::join!(
@@ -1973,7 +2001,19 @@ async fn federation_sessions(
             }
         }
     };
-    if let Some(access) = &virtual_grant {
+    let gateway_session_name = settings.intercom_gateway_session.trim().to_string();
+    let gateway_grant = if held.contains_key(&gateway_session_name) {
+        None
+    } else {
+        match crate::intercom_federation::gateway_access(&settings, &registry, &record) {
+            Ok(access) => access,
+            Err(error) => {
+                tracing::warn!(%error, "intercom gateway virtual session skipped");
+                None
+            }
+        }
+    };
+    for access in [&virtual_grant, &gateway_grant].into_iter().flatten() {
         if access.level == "write" {
             writable.insert(access.session.clone());
         }
@@ -1984,7 +2024,7 @@ async fn federation_sessions(
         .into_iter()
         .map(|(id, level)| (id, level.to_string()))
         .collect();
-    if let Some(access) = &virtual_grant {
+    for access in [&virtual_grant, &gateway_grant].into_iter().flatten() {
         if !visible.iter().any(|(id, _)| id == &access.session) {
             visible.push((access.session.clone(), access.level.clone()));
         }
@@ -2260,11 +2300,16 @@ async fn federation_session_prompt(
     let sessions = state.sessions.read().await;
     let settings = state.settings.read().await.clone();
     let virtual_session = settings.intercom_federated_session.trim().to_string();
-    if name == virtual_session && !sessions.contains_key(&name) && crate::intercom_federation::valid_session_id(&virtual_session) {
-        let allowed = matches!(
-            crate::intercom_federation::virtual_access(&settings, &registry, &record),
-            Ok(Some(access)) if access.level == "write"
-        );
+    let gateway_session = settings.intercom_gateway_session.trim().to_string();
+    let virtual_target = if name == virtual_session && !sessions.contains_key(&name) && crate::intercom_federation::valid_session_id(&virtual_session) {
+        Some((virtual_session.clone(), crate::intercom_federation::virtual_access(&settings, &registry, &record)))
+    } else if name == gateway_session && !sessions.contains_key(&name) && crate::intercom_federation::valid_session_id(&gateway_session) {
+        Some((gateway_session.clone(), crate::intercom_federation::gateway_access(&settings, &registry, &record)))
+    } else {
+        None
+    };
+    if let Some((target_session, access)) = virtual_target {
+        let allowed = matches!(access, Ok(Some(access)) if access.level == "write");
         if !allowed {
             return federation_session_refused();
         }
@@ -2289,7 +2334,7 @@ async fn federation_session_prompt(
         };
         crate::intercom_federation::enqueue_virtual_prompt(
             &state,
-            &virtual_session,
+            &target_session,
             prompt.text,
             from_session.map(str::to_string),
             &record,
@@ -3632,6 +3677,7 @@ fn local_router(state: AppState) -> Router {
         .route("/cert.pem", get(serve_tls_certificate))
         .merge(automation::router(false))
         .route("/api/context", get(local_context))
+        .route("/api/health", get(health))
         .route("/api/sessions", get(list_sessions).post(create_session_local))
         .route("/api/sessions/{session_id}", delete(delete_session_local))
         .route("/api/sessions/{session_id}/activity", get(session_activity))
@@ -3740,6 +3786,7 @@ fn remote_router(state: AppState) -> Router {
         .route("/cert.pem", get(serve_tls_certificate))
         .merge(automation::router(true).layer(middleware::from_fn_with_state(state.clone(), automation::authenticate)))
         .route("/api/context", get(remote_context))
+        .route("/api/health", get(health))
         // The federation, read-only, for a paired appliance: what Ricardo asked a remote
         // client to be able to see. `route_layer` and not `.layer`, so the guards cover these
         // two routes and nothing else, and they are applied **before** the asset fallback
@@ -3843,7 +3890,39 @@ fn remote_router(state: AppState) -> Router {
         .merge(bridge::router(true))
         .merge(guarded)
         .layer(TraceLayer::new_for_http())
+        // CORS for consoles served from an allowed origin: only exact origins from
+        // `device_origins` (loopback, public URL, `allowedOrigins`/env) get the headers,
+        // never a wildcard. Bearer auth stays in the Authorization header, so no
+        // Allow-Credentials is needed.
+        .layer(middleware::from_fn_with_state(state.clone(), device_cors))
         .with_state(state)
+}
+
+/// Adds CORS headers for the exact device-surface origins in the allow-list and answers
+/// preflight OPTIONS before the origin guard, without a token (the browser does not send
+/// one on preflight). Any other origin gets no CORS headers and is still refused by
+/// `require_device_origin` when it reaches the route.
+async fn device_cors(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    use axum::response::IntoResponse;
+    let origin = match request_origin(&request) {
+        Some(Some(origin)) if device_origins(&state).await.contains(&origin) => Some(origin),
+        _ => None,
+    };
+    let Some(origin) = origin else { return next.run(request).await };
+    let cors = |mut response: Response| -> Response {
+        let headers = response.headers_mut();
+        if let Ok(value) = header::HeaderValue::from_str(&origin) {
+            headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+        }
+        headers.insert(header::VARY, header::HeaderValue::from_static("Origin"));
+        headers.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, header::HeaderValue::from_static("authorization, content-type"));
+        headers.insert(header::ACCESS_CONTROL_ALLOW_METHODS, header::HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE, OPTIONS"));
+        response
+    };
+    if request.method() == Method::OPTIONS {
+        return cors(StatusCode::NO_CONTENT.into_response());
+    }
+    cors(next.run(request).await)
 }
 
 /// Normalized `scheme://host[:port]` of an http(s) URL; default ports dropped.
@@ -5279,15 +5358,115 @@ async fn bridge_enabled(state: &AppState) -> bool {
     state.settings.read().await.bridge_enabled
 }
 
+/// Public URL of the SSH reverse tunnel, composed from the settings: behind a reverse
+/// proxy on the remote host the bind is loopback and the public URL is https://<host>;
+/// a public bind keeps its port. The scheme follows whether the HTTPS listener is on.
+fn ssh_public_url(settings: &Settings, https_on: bool) -> String {
+    let host = settings.ssh_host.trim();
+    if host.is_empty() {
+        return String::new();
+    }
+    let scheme = if https_on { "https" } else { "http" };
+    let bind = settings.ssh_remote_bind.trim();
+    let (bind_host, bind_port) = match bind.rsplit_once(':') {
+        Some((host, port)) => (host.trim_matches(['[', ']']), port.parse::<u16>().ok()),
+        None => (bind, None),
+    };
+    let behind_proxy = bind_host.is_empty()
+        || matches!(bind_host, "127.0.0.1" | "localhost" | "::1");
+    if behind_proxy {
+        format!("{scheme}://{host}")
+    } else {
+        match bind_port {
+            Some(port) if port != 443 && port != 80 && port != 0 => format!("{scheme}://{host}:{port}"),
+            _ => format!("{scheme}://{host}"),
+        }
+    }
+}
+
+/// The tunnel routes the client can try, in the shape the preferred-route selector reads:
+/// `[{kind, url?/addr+port, available, error?}]`. Configured but stopped tunnels are listed
+/// with `available: false` so a saved preference does not disappear; disabled ones are not.
+async fn routes_json(state: &AppState) -> Value {
+    let settings = state.settings.read().await.clone();
+    let tls_port_now = state.tls_port.load(std::sync::atomic::Ordering::Relaxed);
+    let tls_error = state.tls_error.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+    let https_on = tls_port_now != 0;
+    let public = public_url(state).await;
+    let mut routes = Vec::new();
+    if https_on || settings.tls_self_signed {
+        let url = https_twin(&public, if https_on { tls_port_now } else { tls_port(state).await }).unwrap_or_default();
+        let mut route = serde_json::json!({
+            "kind": "tls", "url": url, "available": https_on,
+            "selfSigned": settings.tls_self_signed,
+        });
+        if settings.tls_self_signed && !url.is_empty() {
+            route["certificateUrl"] = serde_json::json!(format!("{url}/cert.pem"));
+        }
+        if !https_on && !tls_error.is_empty() {
+            route["error"] = serde_json::json!(tls_error);
+        }
+        routes.push(route);
+    }
+    if settings.tailcat_enabled {
+        let status = state.tailcat.read().await.status(true);
+        let available = status.running && !status.address.is_empty();
+        let mut route = serde_json::json!({
+            "kind": "tailcat", "addr": status.address, "port": status.port, "available": available
+        });
+        if !available && !status.error.is_empty() {
+            route["error"] = serde_json::json!(status.error);
+        }
+        routes.push(route);
+    }
+    if settings.portal_enabled {
+        let status = state.portal.read().await.status(true, &settings.relay_url, &settings.portal_name);
+        let available = status.running && !status.url.is_empty();
+        let mut route = serde_json::json!({ "kind": "portal", "url": status.url, "available": available });
+        if !available && !status.error.is_empty() {
+            route["error"] = serde_json::json!(status.error);
+        }
+        routes.push(route);
+    }
+    if settings.ssh_enabled {
+        let status = state.ssh.read().await.status(true);
+        let url = ssh_public_url(&settings, https_on);
+        let available = status.running && !url.is_empty();
+        let mut route = serde_json::json!({ "kind": "ssh", "url": url, "available": available });
+        if !available && !status.error.is_empty() {
+            route["error"] = serde_json::json!(status.error);
+        }
+        routes.push(route);
+    }
+    Value::Array(routes)
+}
+
+async fn health(State(state): State<AppState>) -> Json<Value> {
+    let _ = state;
+    Json(serde_json::json!({ "ok": true, "version": VERSION, "build": build_line() }))
+}
+
 async fn local_context(State(state): State<AppState>) -> Json<Value> {
     let settings = state.settings.read().await.clone();
     let allow_headless = settings.allow_headless_sessions;
-    let intercom = intercom_rooms::context_json(&settings);
+    let mut intercom = intercom_rooms::context_json(&settings);
+    let session_collides = state.sessions.read().await.contains_key(settings.intercom_gateway_session.trim());
+    if let Some(object) = intercom.as_object_mut() {
+        if let Some(status) = intercom_federation::gateway_status(&settings, session_collides).as_object().cloned() {
+            for (key, value) in status { object.insert(key, value); }
+        }
+    }
+    let routes = routes_json(&state).await;
+    let ssh_status = state.ssh.read().await.status(settings.ssh_enabled);
+    let tls_port_now = state.tls_port.load(std::sync::atomic::Ordering::Relaxed);
+    let ssh_url = ssh_public_url(&settings, tls_port_now != 0);
     Json(serde_json::json!({
         "remote": false, "version": VERSION, "build": build_line(), "pid": std::process::id(),
         "uploadPolicy": upload_policy(&state).await, "bridgeEnabled": bridge_enabled(&state).await,
         "sessionsCreate": true, "allowHeadlessSessions": allow_headless,
-        "intercom": intercom
+        "intercom": intercom,
+        "routes": routes,
+        "sshStatus": { "enabled": ssh_status.enabled, "running": ssh_status.running, "host": ssh_status.host, "url": ssh_url, "error": ssh_status.error }
     }))
 }
 
@@ -5299,7 +5478,13 @@ async fn remote_context(State(state): State<AppState>, headers: HeaderMap) -> Js
     let https_port = state.tls_port.load(std::sync::atomic::Ordering::Relaxed);
     let settings = state.settings.read().await.clone();
     let allow_headless = settings.allow_headless_sessions;
-    let intercom = intercom_rooms::context_json(&settings);
+    let mut intercom = intercom_rooms::context_json(&settings);
+    let session_collides = state.sessions.read().await.contains_key(settings.intercom_gateway_session.trim());
+    if let Some(object) = intercom.as_object_mut() {
+        if let Some(status) = intercom_federation::gateway_status(&settings, session_collides).as_object().cloned() {
+            for (key, value) in status { object.insert(key, value); }
+        }
+    }
     // The caller's own session capability, so the UI can disable "Reactivar"/"Nueva sesión"
     // with the reason instead of offering a button that answers 403.
     let sessions_create = match bearer_token(&headers) {
@@ -5309,13 +5494,34 @@ async fn remote_context(State(state): State<AppState>, headers: HeaderMap) -> Js
         },
         Err(_) => false,
     };
+    let authenticated = match bearer_token(&headers) {
+        Ok(token) => authorize_device(&state, token).await.is_ok(),
+        Err(_) => false,
+    };
+    let routes = if authenticated { routes_json(&state).await } else { serde_json::json!([]) };
     let mut context = serde_json::json!({
         "remote": true, "version": VERSION, "build": build_line(),
         "uploadPolicy": upload_policy(&state).await, "bridgeEnabled": bridge_enabled(&state).await,
         "sessionsCreate": sessions_create, "allowHeadlessSessions": allow_headless,
         "intercom": intercom,
+        "routes": routes,
         "tailcatStatus": { "enabled": status.enabled, "running": status.running, "address": "", "port": status.port, "error": status.error }
     });
+    if authenticated {
+        let tls_port_now = state.tls_port.load(std::sync::atomic::Ordering::Relaxed);
+        let ssh_status = state.ssh.read().await.status(settings.ssh_enabled);
+        let ssh_url = ssh_public_url(&settings, tls_port_now != 0);
+        let portal_status = state.portal.read().await.status(settings.portal_enabled, &settings.relay_url, &settings.portal_name);
+        context["sshStatus"] = serde_json::json!({
+            "enabled": ssh_status.enabled, "running": ssh_status.running, "host": ssh_status.host,
+            "url": ssh_url, "error": ssh_status.error
+        });
+        context["portalStatus"] = serde_json::json!({
+            "enabled": portal_status.enabled, "running": portal_status.running,
+            "url": if portal_status.running { portal_status.url.clone() } else { String::new() },
+            "relayUrl": portal_status.relay_url, "name": portal_status.name, "error": portal_status.error
+        });
+    }
     if https_port != 0 {
         context["httpsPort"] = serde_json::json!(https_port);
     }
@@ -5451,6 +5657,7 @@ async fn get_settings(State(state): State<AppState>) -> Json<Value> {
             "host": ssh_status.host,
             "error": ssh_status.error,
         },
+        "intercomGateway": intercom_federation::gateway_status(&settings, state.sessions.read().await.contains_key(settings.intercom_gateway_session.trim())),
         "about": {
             "version": VERSION,
             "adminUrl": format!("http://{}", local_addr()),
@@ -5537,6 +5744,16 @@ fn merge_settings(mut current: Settings, patch: &Value) -> Result<Settings, Stri
             "intercomGateways" => {
                 let list = value.as_array().ok_or_else(|| format!("{key} must be a list."))?;
                 current.intercom_gateways = list
+                    .iter()
+                    .map(|entry| entry.as_str().map(str::to_string).ok_or_else(|| format!("{key} must contain strings.")))
+                    .collect::<Result<Vec<_>, _>>()?;
+            }
+            "intercomGatewaySession" => current.intercom_gateway_session = string_field(key, value)?,
+            "intercomGatewayMode" => current.intercom_gateway_mode = string_field(key, value)?,
+            "intercomGatewayOperator" => current.intercom_gateway_operator = string_field(key, value)?,
+            "intercomGatewayPeers" => {
+                let list = value.as_array().ok_or_else(|| format!("{key} must be a list."))?;
+                current.intercom_gateway_peers = list
                     .iter()
                     .map(|entry| entry.as_str().map(str::to_string).ok_or_else(|| format!("{key} must contain strings.")))
                     .collect::<Result<Vec<_>, _>>()?;

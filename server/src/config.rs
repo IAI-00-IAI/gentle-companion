@@ -177,6 +177,19 @@ pub struct Settings {
     /// Configured room gateways as `<gatewaySessionId>@fed:<fp8>`.
     #[serde(default)]
     pub intercom_gateways: Vec<String>,
+    /// Virtual session id this daemon announces as a federated room gateway (F5).
+    #[serde(default = "intercom_gateway_session_default")]
+    pub intercom_gateway_session: String,
+    /// Gateway mode: `auto` (Pi gateway wins when alive, else the daemon), `pi` (daemon
+    /// never acts as gateway), `daemon` (daemon acts as gateway).
+    #[serde(default = "intercom_gateway_mode_default")]
+    pub intercom_gateway_mode: String,
+    /// Operator name the daemon uses to apply gateway envelopes against the local broker.
+    #[serde(default = "intercom_gateway_operator_default")]
+    pub intercom_gateway_operator: String,
+    /// Peer fingerprints (8 hex prefix) allowed to send room envelopes to the gateway session.
+    #[serde(default)]
+    pub intercom_gateway_peers: Vec<String>,
 }
 
 fn intercom_operators_default() -> Vec<String> {
@@ -191,12 +204,24 @@ fn intercom_federated_session_default() -> String {
     "companion".to_string()
 }
 
+fn intercom_gateway_session_default() -> String {
+    "companion-gateway".to_string()
+}
+
+fn intercom_gateway_mode_default() -> String {
+    "auto".to_string()
+}
+
+fn intercom_gateway_operator_default() -> String {
+    "companion".to_string()
+}
+
 fn default_dialog_timeout_seconds() -> u64 { 600 }
 fn default_max_managed_sessions() -> usize { 4 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { public_url: String::new(), pairing_ttl_minutes: 5, max_upload_mb: 25, allowed_upload_types: Vec::new(), bridge_enabled: true, tailcat_enabled: false, tailcat_address: String::new(), tailcat_port: 0, portal_enabled: false, relay_url: String::new(), portal_name: String::new(), portal_url: String::new(), allowed_origins: Vec::new(), ssh_enabled: false, ssh_host: String::new(), ssh_user: String::new(), ssh_port: 0, ssh_key_path: String::new(), ssh_remote_bind: String::new(), device_bind: String::new(), pairing_https: false, tls_self_signed: false, federation_enabled: federation_enabled_default(), federation_default_level: federation_default_level_default(), allow_headless_sessions: false, dialog_timeout_seconds: default_dialog_timeout_seconds(), max_managed_sessions: default_max_managed_sessions(), session_roots: Vec::new(), intercom_operators: intercom_operators_default(), intercom_operator: intercom_operator_default(), voice_home: String::new(), voice_helper_idle_seconds: 0, intercom_federated_session: intercom_federated_session_default(), intercom_gateways: Vec::new() }
+        Self { public_url: String::new(), pairing_ttl_minutes: 5, max_upload_mb: 25, allowed_upload_types: Vec::new(), bridge_enabled: true, tailcat_enabled: false, tailcat_address: String::new(), tailcat_port: 0, portal_enabled: false, relay_url: String::new(), portal_name: String::new(), portal_url: String::new(), allowed_origins: Vec::new(), ssh_enabled: false, ssh_host: String::new(), ssh_user: String::new(), ssh_port: 0, ssh_key_path: String::new(), ssh_remote_bind: String::new(), device_bind: String::new(), pairing_https: false, tls_self_signed: false, federation_enabled: federation_enabled_default(), federation_default_level: federation_default_level_default(), allow_headless_sessions: false, dialog_timeout_seconds: default_dialog_timeout_seconds(), max_managed_sessions: default_max_managed_sessions(), session_roots: Vec::new(), intercom_operators: intercom_operators_default(), intercom_operator: intercom_operator_default(), voice_home: String::new(), voice_helper_idle_seconds: 0, intercom_federated_session: intercom_federated_session_default(), intercom_gateways: Vec::new(), intercom_gateway_session: intercom_gateway_session_default(), intercom_gateway_mode: intercom_gateway_mode_default(), intercom_gateway_operator: intercom_gateway_operator_default(), intercom_gateway_peers: Vec::new() }
     }
 }
 
@@ -306,7 +331,23 @@ impl Settings {
             return Err("intercomFederatedSession must be 1-64 characters of letters, digits, '-' or '_'.".into());
         }
         let intercom_gateways = crate::intercom_federation::normalize_gateways(&self.intercom_gateways)?;
-        Ok(Settings { public_url, allowed_upload_types, device_bind, relay_url, portal_name, allowed_origins, ssh_host, ssh_user, ssh_remote_bind, ssh_key_path, intercom_operators, intercom_operator, voice_home, intercom_federated_session, intercom_gateways, ..self.clone() })
+        let intercom_gateway_session = self.intercom_gateway_session.trim().to_string();
+        if !crate::intercom_federation::valid_session_id(&intercom_gateway_session) {
+            return Err("intercomGatewaySession must be 1-64 characters of letters, digits, '-' or '_'.".into());
+        }
+        if intercom_gateway_session == intercom_federated_session {
+            return Err("intercomGatewaySession must differ from intercomFederatedSession.".into());
+        }
+        let intercom_gateway_mode = self.intercom_gateway_mode.trim().to_string();
+        if !["auto", "pi", "daemon"].contains(&intercom_gateway_mode.as_str()) {
+            return Err("intercomGatewayMode must be \"auto\", \"pi\" or \"daemon\".".into());
+        }
+        let intercom_gateway_operator = self.intercom_gateway_operator.trim().to_string();
+        if !crate::intercom_rooms::valid_operator_name(&intercom_gateway_operator) {
+            return Err("intercomGatewayOperator must be 1-64 characters of letters, digits, '.', '_' or '-'.".into());
+        }
+        let intercom_gateway_peers = crate::intercom_federation::normalize_peer_prefixes(&self.intercom_gateway_peers)?;
+        Ok(Settings { public_url, allowed_upload_types, device_bind, relay_url, portal_name, allowed_origins, ssh_host, ssh_user, ssh_remote_bind, ssh_key_path, intercom_operators, intercom_operator, voice_home, intercom_federated_session, intercom_gateways, intercom_gateway_session, intercom_gateway_mode, intercom_gateway_operator, intercom_gateway_peers, ..self.clone() })
     }
 
     /// The inverse SSH tunnel's own rules, kept in a helper so `validate()` stays readable.

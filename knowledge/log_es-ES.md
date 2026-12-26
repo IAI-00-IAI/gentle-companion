@@ -34,7 +34,7 @@ limpio.
 - **Actualizado: [Automatizaciones](subsystems/automation_es-ES.md).** El tipo de acción es
   `gentle-shell` (el alias `pi` sigue aceptándose); el programa spawnneado es
   `gentle-shell` para que la sesión sea visible para la UI de Companion.
-- **Actualizado: [Despliegue](operations/deployment_es-ES.md).** La ruta de host estático
+- **Actualizado: [Despliegue](../README_es-ES.md).** La ruta de host estático
   — `tools/publish-client.mjs`, `.nojekyll`, `BASE_PATH`, y el requerimiento de
   `GENTLE_COMPANION_ALLOWED_ORIGINS`.
 - **Registrado, no resuelto:** un dispositivo revocado no re-renderiza su página sin un

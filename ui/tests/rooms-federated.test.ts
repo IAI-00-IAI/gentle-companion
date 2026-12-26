@@ -174,7 +174,9 @@ test('the rooms page renders federated groups, the host, cached reads, queued wr
 test('Ajustes → Salas edits the federation session and the gateway list', () => {
   assert.match(types, /intercomFederatedSession: string;/);
   assert.match(types, /intercomGateways: string\[\];/);
-  assert.match(settings, /intercomFederatedSession: 'companion', intercomGateways: \[\] \}\);/);
+  // Was /intercomFederatedSession: 'companion', intercomGateways: \[\] \}\);/ — the draft literal now
+  // carries the F5 gateway fields after the gateway list (intercomGatewayMode etc.).
+  assert.match(settings, /intercomFederatedSession: 'companion', intercomGateways: \[\], intercomGatewayMode: 'auto'/);
   assert.match(settings, /intercomFederatedSession: response\.settings\?\.intercomFederatedSession \?\? 'companion'/);
   assert.match(settings, /intercomGateways: normalizeGatewaysFrom\(response\.settings\?\.intercomGateways \?\? \[\]\)/);
   assert.match(settings, /draft\.intercomFederatedSession\.trim\(\) !== \(data!\.settings\.intercomFederatedSession \?\? ''\)/);

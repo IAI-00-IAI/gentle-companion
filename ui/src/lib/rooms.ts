@@ -98,6 +98,10 @@ export type IntercomContext = {
   available: boolean;
   operators: string[];
   defaultOperator: string;
+  /** Optional gateway status (F5); null / empty when the daemon does not report it yet. */
+  gatewayActive: boolean | null;
+  gatewayError: string;
+  gatewayAppliedBy: string;
 };
 
 /** The operator name is also its CLI session id: one token, `[A-Za-z0-9._-]`, 1..64. */
@@ -144,7 +148,7 @@ export function pickDefaultOperator(operators: string[], active: string): string
   return operators.includes(clean) ? clean : (operators[0] ?? '');
 }
 
-const NO_INTERCOM: IntercomContext = { available: false, operators: [], defaultOperator: '' };
+const NO_INTERCOM: IntercomContext = { available: false, operators: [], defaultOperator: '', gatewayActive: null, gatewayError: '', gatewayAppliedBy: '' };
 
 /**
  * Normalise `context.intercom`. An older daemon has no field at all and must read as "intercom
@@ -152,7 +156,10 @@ const NO_INTERCOM: IntercomContext = { available: false, operators: [], defaultO
  */
 export function intercomContext(raw: unknown): IntercomContext {
   if (!raw || typeof raw !== 'object') return NO_INTERCOM;
-  const source = raw as { available?: unknown; operators?: unknown; defaultOperator?: unknown };
+  const source = raw as {
+    available?: unknown; operators?: unknown; defaultOperator?: unknown;
+    gatewayActive?: unknown; gatewayError?: unknown; gatewayAppliedBy?: unknown;
+  };
   const operators = Array.isArray(source.operators)
     ? [...new Set(source.operators.filter(isValidOperator))]
     : [];
@@ -160,7 +167,14 @@ export function intercomContext(raw: unknown): IntercomContext {
   const chosen = isValidOperator(source.defaultOperator) && operators.includes(source.defaultOperator)
     ? source.defaultOperator
     : fallback;
-  return { available: source.available === true && operators.length > 0, operators, defaultOperator: chosen };
+  return {
+    available: source.available === true && operators.length > 0,
+    operators,
+    defaultOperator: chosen,
+    gatewayActive: typeof source.gatewayActive === 'boolean' ? source.gatewayActive : null,
+    gatewayError: typeof source.gatewayError === 'string' ? source.gatewayError : '',
+    gatewayAppliedBy: typeof source.gatewayAppliedBy === 'string' ? source.gatewayAppliedBy : ''
+  };
 }
 
 /**
@@ -1076,6 +1090,85 @@ export function removeGateway(gateways: string[], gateway: string): GatewayListR
 /** The virtual federation session id: 1-64 letters, digits, '-' or '_'. */
 export function isValidFederatedSession(value: unknown): value is string {
   return typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(value.trim());
+}
+
+export type GatewayMode = 'auto' | 'pi' | 'daemon';
+export const GATEWAY_MODES: GatewayMode[] = ['auto', 'pi', 'daemon'];
+
+export function isGatewayMode(value: unknown): value is GatewayMode {
+  return typeof value === 'string' && (GATEWAY_MODES as string[]).includes(value);
+}
+
+/** The gateway mode, defaulting to `auto` (yields to a live Pi gateway) when absent or unknown. */
+export function normalizeGatewayMode(raw: unknown): GatewayMode {
+  return isGatewayMode(raw) ? raw : 'auto';
+}
+
+/** The gateway session id has the same shape as the federated one (1-64 letters, digits, '-' or '_'). */
+export function isValidGatewaySession(value: unknown): value is string {
+  return isValidFederatedSession(value);
+}
+
+/** True when the gateway session would collide with the federated one; the daemon refuses it with 400. */
+export function gatewaySessionCollides(session: string, federatedSession: string): boolean {
+  const a = typeof session === 'string' ? session.trim() : '';
+  const b = typeof federatedSession === 'string' ? federatedSession.trim() : '';
+  return a !== '' && a === b;
+}
+
+/** A gateway peer prefix is 8 hex characters; the daemon lowercases before comparing. */
+export function normalizePeerPrefix(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const value = raw.trim().toLowerCase();
+  return /^[0-9a-f]{8}$/.test(value) ? value : '';
+}
+
+export function normalizePeerPrefixes(raw: unknown): string[] {
+  const source = Array.isArray(raw) ? raw : [];
+  const seen = new Set<string>();
+  const peers: string[] = [];
+  for (const item of source) {
+    const peer = normalizePeerPrefix(item);
+    if (!peer || seen.has(peer)) continue;
+    seen.add(peer);
+    peers.push(peer);
+  }
+  return peers;
+}
+
+export type PeerListResult = { ok: true; peers: string[] } | { ok: false; error: string };
+
+export function addPeerPrefix(peers: string[], raw: string): PeerListResult {
+  const peer = normalizePeerPrefix(raw);
+  if (!peer) return { ok: false, error: 'settings.rooms.gateway.peers.invalid' };
+  if (peers.includes(peer)) return { ok: false, error: 'settings.rooms.gateway.peers.duplicate' };
+  return { ok: true, peers: [...peers, peer] };
+}
+
+export function removePeerPrefix(peers: string[], peer: string): PeerListResult {
+  return { ok: true, peers: peers.filter((item) => item !== peer) };
+}
+
+export type GatewayState = 'applying' | 'paused' | 'unconfigured' | 'error' | 'unknown';
+
+/**
+ * The gateway light from the daemon's optional status fields: `appliedBy === 'pi'` means the
+ * daemon is in Pi mode (paused on purpose, so the reason text the daemon sends there is not an
+ * error), then `error` wins, then `active`. When the daemon reports none of them the state is
+ * `unknown` and the page shows only the configured mode.
+ *
+ * An empty peer list is the default configuration, not a failure: the daemon reports it as an
+ * error string ("intercomGatewayPeers is empty; no peer may send room envelopes.") and the page
+ * shows it neutral, as "not configured yet", instead of painting the fresh install red.
+ */
+export function gatewayState(active: boolean | null, error: string, appliedBy: string): GatewayState {
+  if (appliedBy === 'pi') return 'paused';
+  if (error) {
+    if (/^intercomGatewayPeers is empty/i.test(error.trim())) return 'unconfigured';
+    return 'error';
+  }
+  if (active === true) return 'applying';
+  return 'unknown';
 }
 
 /** `GET /api/rooms/outbox?operator=` — the writes queued for an offline gateway. */

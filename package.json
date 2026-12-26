@@ -1,6 +1,6 @@
 {
   "name": "gentle-companion",
-  "version": "0.9.24",
+  "version": "0.9.25",
   "description": "Local-first remote control for Gentle Shell sessions: live activity feed, steering, git diff, file drop and phone pairing from a single Rust daemon.",
   "keywords": [
     "pi-package",
@@ -76,7 +76,8 @@
     "test:smoke": "npm run ui:build && cargo build --manifest-path server/Cargo.toml --locked && node tools/smoke-automations.mjs",
     "test:previews": "npm run ui:build && cargo build --manifest-path server/Cargo.toml --locked && node tools/smoke-previews.mjs",
     "knowledge:check": "python3 tools/check-knowledge.py",
-    "check:readme": "node tools/check-readme-version.mjs"
+    "check:readme": "node tools/check-readme-version.mjs",
+    "check:vendors": "node tools/check-vendors.mjs"
   },
   "pi": {
     "extensions": [

@@ -16,18 +16,23 @@ use crate::tests::{call, post_json, test_state};
 pub(crate) struct IsolatedPath {
     previous: Option<std::ffi::OsString>,
     dir: std::path::PathBuf,
+    /// Serialises the empty-PATH window with the tests that hold `EnvGuard` (voice node
+    /// probe, intercom CLI, resume programs), so none of them spawns a PATH-resolved
+    /// command while PATH is empty. Declared last so it drops after PATH is restored.
+    _env: std::sync::MutexGuard<'static, ()>,
 }
 
 impl IsolatedPath {
     fn empty() -> Self {
+        let env = crate::tests::lock_env();
         let dir = scratch("tailcat-path");
         std::fs::create_dir_all(&dir).expect("path dir");
         let previous = std::env::var_os("PATH");
-        // SAFETY: the two tests that use this guard run in the same process and are the
-        // only writers of PATH; the guard restores it on drop. Rust 2024 marks env writes
+        // SAFETY: the env lock serialises this empty-PATH window with every EnvGuard user
+        // in the process, and the guard restores PATH on drop. Rust 2024 marks env writes
         // unsafe because a concurrent reader could observe a torn value.
         unsafe { std::env::set_var("PATH", &dir) };
-        Self { previous, dir }
+        Self { previous, dir, _env: env }
     }
 }
 
@@ -59,7 +64,9 @@ fn serialise_fake_binary() -> std::sync::MutexGuard<'static, ()> {
 /// returned tuple drops `IsolatedPath` -- which restores the previous `PATH` -- *before*
 /// the guard releases the lock. Creating `IsolatedPath` first instead would restore the
 /// real `PATH` after the lock was already free, and the next test would then find the
-/// machine's `/usr/bin/tailcat` instead of its fake one.
+/// machine's `/usr/bin/tailcat` instead of its fake one. `IsolatedPath` also holds the
+/// shared env lock for the whole empty-PATH window, so tests that hold `EnvGuard` (and
+/// spawn `node` or read env) cannot run concurrently with an emptied PATH.
 pub(crate) fn isolated_fake_binary() -> (std::sync::MutexGuard<'static, ()>, IsolatedPath) {
     let serial = serialise_fake_binary();
     let path = IsolatedPath::empty();

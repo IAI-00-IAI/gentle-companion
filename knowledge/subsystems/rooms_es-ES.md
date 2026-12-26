@@ -104,7 +104,7 @@ La página de Salas (`ui/src/routes/rooms/+page.svelte`, estado en `ui/src/lib/r
 - **Selector de operador**: alimentado por `/api/context` (`operators`, `defaultOperator`).
 - **Voz**: el micrófono del compositor aparece solo si `/api/voice/status` dice `installed: true` — ver [Voz](voice_es-ES.md).
 
-**Salas federadas**: configuradas en **Ajustes → Salas** (`intercomFederatedSession` e `intercomGateways`), la página lista las salas federadas agrupadas por pasarela con `GET /api/rooms?include=federated` (chip **federada**). Una pasarela desconectada conserva su error tal cual sin ocultar las salas locales; las salas vistas por última vez a través de esa pasarela se recuerdan por operador y se listan bajo el error con chip **sin conexión**, incluso cuando la pasarela responde `ok: false, rooms: []`. Una sala federada abierta guarda su `host` (chip en el título, todas las llamadas; las respuestas en caché se etiquetan **Copia sin conexión (caché)**), el compositor escribe hacia el host (autor `<operador>@fed:<fp8>`), la ACL y los enlaces los edita el operador federado, y un `queued` 202 muestra **En cola para `<host>`…** sin entrar en el registro; **Cola** / **Reenviar ahora** gobiernan el buzón de salida (`flush` → `{sent, kept, refused}`). Errores: `gateway_not_configured` 400, `federated_session_conflict` 409, `room_host_offline` 503, `room_timeout` 504. F1-F4 requieren una sesión Pi pasarela viva que sea admin de la sala en el host; el daemon no necesita Pi (una pasarela daemon sin Pi, F5, no está disponible). No hay un 403 general sobre salas — el acceso lo decide por sala la ACL del broker para el operador elegido, y el daemon reenvía lo que conteste la CLI.
+**Salas federadas**: configuradas en **Ajustes → Salas** (`intercomFederatedSession` e `intercomGateways`), la página lista las salas federadas agrupadas por pasarela con `GET /api/rooms?include=federated` (chip **federada**). Una pasarela desconectada conserva su error tal cual sin ocultar las salas locales; las salas vistas por última vez a través de esa pasarela se recuerdan por operador y se listan bajo el error con chip **sin conexión**, incluso cuando la pasarela responde `ok: false, rooms: []`. Una sala federada abierta guarda su `host` (chip en el título, todas las llamadas; las respuestas en caché se etiquetan **Copia sin conexión (caché)**), el compositor escribe hacia el host (autor `<operador>@fed:<fp8>`), la ACL y los enlaces los edita el operador federado, y un `queued` 202 muestra **En cola para `<host>`…** sin entrar en el registro; **Cola** / **Reenviar ahora** gobiernan el buzón de salida (`flush` → `{sent, kept, refused}`). Errores: `gateway_not_configured` 400, `federated_session_conflict` 409, `room_host_offline` 503, `room_timeout` 504. F1-F4 requieren una sesión Pi pasarela viva que sea admin de la sala en el host; F5 añade la pasarela en el propio daemon del host (siguiente sección), así que tampoco ahí hace falta Pi. No hay un 403 general sobre salas — el acceso lo decide por sala la ACL del broker para el operador elegido, y el daemon reenvía lo que conteste la CLI.
 
 ## Relacionados
 
@@ -112,3 +112,41 @@ La página de Salas (`ui/src/routes/rooms/+page.svelte`, estado en `ui/src/lib/r
 - [Interfaz](ui_es-ES.md) — rutas y estado de conexión
 - [Voz](voice_es-ES.md) — el micrófono del compositor y `/api/voice/*`
 - `docs/rooms-cli-contract.md` de gentle-intercom — el contrato que habla este daemon
+
+## Pasarela en el daemon (F5)
+
+El host de una sala federada puede ser el propio daemon de companion en vez de una sesión Pi
+(plan: `odd/plans/salas-federadas-f5-gateway-daemon.md`).
+
+- **Ajustes** (`GET/PUT /api/settings`; también en `/api/context intercom`):
+  `intercomGatewaySession` (defecto `companion-gateway`, id seguro, distinto de
+  `intercomFederatedSession`), `intercomGatewayMode` (`auto` por defecto | `pi` | `daemon`),
+  `intercomGatewayOperator` (defecto `companion`, operador del broker que debe ser `admin` de
+  la sala en la ACL del host), `intercomGatewayPeers` (prefijos fp8 únicos de peers autorizados
+  a enviar sobres de sala; vacío = la pasarela no corre).
+- **Sesión virtual de pasarela**: `/federation/sessions` anuncia la sesión de pasarela como
+  `write` a los peers de `intercomGatewayPeers` (match único; un grant explícito de sesión
+  manda; el modo `pi` la oculta). Los prompts dirigidos a ella entran en su buzón;
+  `POST /api/federation/inbox` drena las dos sesiones virtuales (requester y pasarela).
+- **Worker**: `intercom_federation::gateway_loop` corre cada segundo. Drena el buzón de la
+  pasarela, acepta sólo mensajes de peers permitidos con sobre `gentleIntercomRoom` de tipo
+  `request` y `fromSession`, escribe el sobre en un temporal y ejecuta
+  `gentle-intercom room gateway-apply --remote-participant <from>@fed:<fp8> --envelope-file
+  <ruta> --name <intercomGatewayOperator>`. El helper (gentle-intercom) parsea el sobre, aplica
+  `list|join|read|post|propose|decide|acl|grant|revoke|links|link|unlink` contra el broker
+  local con `onBehalfOf` y devuelve el sobre de resultado y las réplicas. El daemon envía el
+  resultado al solicitante y cada réplica a su participante como prompts federados firmados con
+  `fromSession = sesión de pasarela`.
+- **Modos**: `daemon` aplica siempre; `pi` nunca anuncia ni aplica; `auto` consulta la ACL de
+  la sala y cede si hay un admin conectado distinto del operador y de la sesión virtual (un
+  gateway Pi es dueño de la sala). Mientras hay un gateway Pi vivo, los remotos se dirigen a la
+  sesión Pi (`<piSessionId>@fed:<fp8>`), no a la sesión virtual del daemon; al cerrarse la
+  sesión Pi el daemon toma el relevo y la sesión virtual de pasarela vuelve a responder.
+- **Respuestas no entregadas**: los `result`/`replicate` que fallan al enviar van a una cola en
+  memoria (100 máx, TTL 10 min, 10 intentos) reintentada por el bucle; no se usa
+  `rooms-outbox`.
+- **Estado** en `/api/context intercom` y `GET /api/settings intercomGateway`:
+  `gatewayActive` (bool), `gatewayError` (motivo verbatim si no está activa), `gatewayAppliedBy`
+  (`daemon` | `pi` | `none`).
+- **Tests**: ajustes/contexto, listado y enrutado de la sesión virtual, entrega de resultado
+  entre dos daemons aislados con helper falso, réplicas + cola y reintento, cesión en modo auto.

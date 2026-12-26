@@ -165,8 +165,8 @@ answers labelled **Offline copy (cache)**), the composer posts toward the host (
 202 shows **Queued for `<host>`…** without entering the log; **Queue** / **Resend now** drive
 the outbox (`flush` → `{sent, kept, refused}`). Errors: `gateway_not_configured` 400,
 `federated_session_conflict` 409, `room_host_offline` 503, `room_timeout` 504. F1-F4 need a
-live Pi gateway session that is an admin of the room on the host; the daemon itself needs no Pi
-(a gateway daemon without Pi, F5, is not available). There is no blanket 403 on rooms — access
+live Pi gateway session that is an admin of the room on the host; F5 adds the gateway in the
+host daemon itself (next section), so no Pi session is needed there either. There is no blanket 403 on rooms — access
 is decided per room by the broker's ACL for the chosen operator, and the daemon relays whatever
 the CLI answers.
 
@@ -176,3 +176,42 @@ the CLI answers.
 - [UI](ui.md) — routes and connection state
 - [Voice](voice.md) — the composer microphone and `/api/voice/*`
 - gentle-intercom `docs/rooms-cli-contract.md` — the contract this daemon speaks
+
+## Gateway in the daemon (F5)
+
+The host of a federated room can be the companion daemon itself instead of a Pi session
+(plan: `odd/plans/salas-federadas-f5-gateway-daemon.md`).
+
+- **Settings** (`GET/PUT /api/settings`; also in `/api/context intercom`):
+  `intercomGatewaySession` (default `companion-gateway`, safe session id, must differ from
+  `intercomFederatedSession`), `intercomGatewayMode` (`auto` default | `pi` | `daemon`),
+  `intercomGatewayOperator` (default `companion`, the broker operator that must be `admin` of
+  the room in the host's ACL), `intercomGatewayPeers` (unique 8-hex peer fingerprint prefixes
+  allowed to send room envelopes; empty means the gateway never runs).
+- **Virtual gateway session**: `/federation/sessions` announces the gateway session as `write`
+  to peers in `intercomGatewayPeers` (unique match; explicit session grant overrides; mode `pi`
+  hides it). Prompts addressed to it land in the gateway inbox; `POST /api/federation/inbox`
+  drains both virtual sessions (requester and gateway).
+- **Worker**: `intercom_federation::gateway_loop` runs every second. It drains the gateway
+  inbox, accepts only messages from allowed peers carrying a `gentleIntercomRoom` request with
+  `fromSession`, writes the envelope to a temp file and runs
+  `gentle-intercom room gateway-apply --remote-participant <from>@fed:<fp8> --envelope-file
+  <path> --name <intercomGatewayOperator>`. The helper (gentle-intercom) parses the envelope,
+  applies `list|join|read|post|propose|decide|acl|grant|revoke|links|link|unlink` against the
+  local broker with `onBehalfOf` and returns the result envelope plus replicates. The daemon
+  sends the result to the requester and each replicate to its participant as signed federation
+  prompts with `fromSession = gateway session`.
+- **Modes**: `daemon` applies always; `pi` never announces nor applies; `auto` checks the room
+  ACL first and steps aside when a live connected admin other than the operator or virtual
+  gateway session exists (a Pi gateway owns the room). While a Pi gateway is alive, remote
+  members address the Pi session (`<piSessionId>@fed:<fp8>`), not the daemon's virtual gateway
+  session; once the Pi session closes the daemon takes over and the virtual gateway session
+  answers again.
+- **Undelivered responses**: result/replicate messages that fail to send go to an in-memory
+  queue (100 max, TTL 10 min, 10 attempts) retried by the loop; `rooms-outbox` is not used.
+- **Status** in `/api/context intercom` and `GET /api/settings intercomGateway`:
+  `gatewayActive` (bool), `gatewayError` (verbatim reason when not active), `gatewayAppliedBy`
+  (`daemon` | `pi` | `none`).
+- **Tests**: settings/context, virtual session listing and prompt routing, end-to-end result
+  delivery between two isolated daemons with a fake helper, replicates + queue-and-retry, auto
+  mode step-aside.

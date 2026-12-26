@@ -31,7 +31,7 @@ cargo test 171 passing, `npm run test:extension` 428 passing, `npm run ui:check`
 - **Updated: [Automation](subsystems/automation.md).** The action type is `gentle-shell`
   (aliases `pi` still accepted); the spawned program is `gentle-shell` so the session is
   visible to the Companion UI.
-- **Updated: [Deployment](operations/deployment.md).** The static-host route —
+- **Updated: [Deployment](../README.md).** The static-host route —
   `tools/publish-client.mjs`, `.nojekyll`, `BASE_PATH`, and the
   `GENTLE_COMPANION_ALLOWED_ORIGINS` requirement.
 - **Recorded, not solved:** a revoked device does not re-render its page without a reload

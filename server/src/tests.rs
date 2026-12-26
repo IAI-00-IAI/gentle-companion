@@ -59,6 +59,13 @@ type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 /// that happened to be noticed.
 static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Serialises a test that temporarily mutates process-global environment state (including
+/// PATH) with every test that reads environment-dependent state, so no test can spawn a
+/// PATH-resolved command while another test has emptied PATH.
+pub(crate) fn lock_env() -> std::sync::MutexGuard<'static, ()> {
+    ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 pub(crate) struct EnvGuard {
     _lock: std::sync::MutexGuard<'static, ()>,
     previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
@@ -12498,4 +12505,515 @@ printf '{{"ok":true}}\n'
     assert_eq!(error["outcome"], "bad_request");
     assert!(error["message"].as_str().unwrap().contains("attachments are not supported in federated rooms yet"));
     assert_eq!(std::fs::read_to_string(&args).unwrap_or_default(), "");
+}
+
+// ------------------------------------------------------- Preferred route: routes, health, CORS
+
+#[tokio::test]
+async fn health_and_preferred_routes_are_gated_by_device_bearer() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let remote = remote_router(state.clone());
+    let (_device_id, token) = pair(&state).await;
+
+    // /api/health is light and unauthenticated on both surfaces.
+    let (status, body) = call(&local, get("/api/health", Some(CONSOLE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["ok"], true);
+    let (status, body) = call(&remote, get("/api/health", Some(DEVICE_ORIGIN), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["ok"], true);
+
+    // Configure tunnels: tailcat running (test setter), ssh enabled behind a proxy.
+    {
+        let mut settings = state.settings.write().await;
+        settings.tailcat_enabled = true;
+        settings.tailcat_port = 43900;
+        settings.ssh_enabled = true;
+        settings.ssh_host = "host.example".into();
+        settings.ssh_user = "ricardo".into();
+        settings.ssh_remote_bind = "127.0.0.1:43723".into();
+    }
+    state.tailcat.write().await.set_running_for_test("tc-route", 43900);
+
+    // TLS route advertises whether its certificate needs to be trusted.
+    {
+        let mut settings = state.settings.write().await;
+        settings.tls_self_signed = true;
+    }
+    state.tls_port.store(43723, std::sync::atomic::Ordering::Relaxed);
+    let (_, body) = call(&local, get("/api/context", Some(CONSOLE_ORIGIN), None)).await;
+    let context: Value = serde_json::from_str(&body).unwrap();
+    let tls = context["routes"].as_array().unwrap().iter().find(|route| route["kind"] == "tls").cloned().expect("tls route");
+    assert_eq!(tls["available"], true);
+    assert_eq!(tls["selfSigned"], true);
+    assert!(tls["certificateUrl"].as_str().unwrap().ends_with("/cert.pem"), "{tls}");
+    state.tls_port.store(0, std::sync::atomic::Ordering::Relaxed);
+
+    // Local context always carries routes and sshStatus.url.
+    let (_, body) = call(&local, get("/api/context", Some(CONSOLE_ORIGIN), None)).await;
+    let context: Value = serde_json::from_str(&body).unwrap();
+    let routes = context["routes"].as_array().unwrap();
+    let tailcat = routes.iter().find(|route| route["kind"] == "tailcat").expect("tailcat route");
+    assert_eq!(tailcat["addr"], "tc-route");
+    assert_eq!(tailcat["port"], 43900);
+    assert_eq!(tailcat["available"], true);
+    let ssh = routes.iter().find(|route| route["kind"] == "ssh").expect("ssh route");
+    assert_eq!(ssh["url"], "http://host.example", "TLS is off, so the ssh URL is plain http");
+    assert_eq!(ssh["available"], false, "ssh is configured but not running");
+    assert_eq!(context["sshStatus"]["url"], "http://host.example");
+
+    // Remote without a token: empty routes and no ssh/portal status.
+    let (_, body) = call(&remote, get("/api/context", Some(DEVICE_ORIGIN), None)).await;
+    let context: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(context["routes"], json!([]));
+    assert!(context.get("sshStatus").is_none());
+    assert!(context.get("portalStatus").is_none());
+
+    // Remote with a valid device token: routes and ssh/portal status.
+    let (_, body) = call(&remote, get("/api/context", Some(DEVICE_ORIGIN), Some(&token))).await;
+    let context: Value = serde_json::from_str(&body).unwrap();
+    let routes = context["routes"].as_array().unwrap();
+    assert!(routes.iter().any(|route| route["kind"] == "tailcat" && route["available"] == true), "{routes:?}");
+    assert!(routes.iter().any(|route| route["kind"] == "ssh" && route["url"] == "http://host.example"), "{routes:?}");
+    assert_eq!(context["sshStatus"]["url"], "http://host.example");
+    assert_eq!(context["portalStatus"]["enabled"], false);
+}
+
+#[test]
+fn ssh_public_url_keeps_the_port_only_for_a_public_bind() {
+    let mut settings = Settings::default();
+    settings.ssh_host = "vps.example".into();
+    settings.ssh_remote_bind = "127.0.0.1:43723".into();
+    assert_eq!(ssh_public_url(&settings, true), "https://vps.example");
+    assert_eq!(ssh_public_url(&settings, false), "http://vps.example");
+    settings.ssh_remote_bind = "0.0.0.0:8443".into();
+    assert_eq!(ssh_public_url(&settings, true), "https://vps.example:8443");
+    settings.ssh_remote_bind = "0.0.0.0:443".into();
+    assert_eq!(ssh_public_url(&settings, true), "https://vps.example");
+    settings.ssh_host = String::new();
+    assert_eq!(ssh_public_url(&settings, true), "");
+}
+
+#[tokio::test]
+async fn device_cors_answers_preflight_and_only_for_allowed_origins() {
+    let state = test_state();
+    let (status, body) = call(&local_router(state.clone()), put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({
+        "allowedOrigins": ["https://console.example"]
+    }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let remote = remote_router(state.clone());
+    let preflight = |origin: &str| {
+        request("OPTIONS", "/api/context", Some(origin), None)
+            .header("access-control-request-method", "GET")
+            .header("access-control-request-headers", "authorization")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let response = remote.clone().oneshot(preflight("https://console.example")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(response.headers().get("access-control-allow-origin").unwrap(), "https://console.example");
+    assert!(response.headers().get("access-control-allow-headers").unwrap().to_str().unwrap().contains("authorization"));
+    assert!(response.headers().get("vary").unwrap().to_str().unwrap().contains("Origin"));
+
+    let (status, _) = call(&remote, preflight("https://evil.example")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let response = remote.clone().oneshot(get("/api/health", Some("https://console.example"), None)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers().get("access-control-allow-origin").unwrap(), "https://console.example");
+
+    let response = remote.clone().oneshot(get("/api/health", Some("https://evil.example"), None)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(response.headers().get("access-control-allow-origin").is_none());
+}
+
+// ------------------------------------------------------- F5a: gateway in the daemon
+
+#[cfg(unix)]
+fn write_gateway_fake_cli(dir: &FsPath) -> (PathBuf, PathBuf) {
+    std::fs::create_dir_all(dir).unwrap();
+    let script = dir.join("fake-gateway-cli.sh");
+    let args = dir.join("gateway-args.txt");
+    let content = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$@" >> '{}'
+if [ "$1" = "room" ] && [ "$2" = "gateway-apply" ]; then
+  cat >/dev/null
+  printf '%s\n' '{{"ok":true,"result":{{"gentleIntercomRoom":1,"kind":"result","room":"fed-live","requestId":"req-1","ok":true,"entries":[],"nextSeq":0}},"replicates":[]}}'
+  exit 0
+fi
+printf '%s\n' '{{"ok":true,"acl":[]}}'
+"#,
+        args.display()
+    );
+    std::fs::write(&script, content).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (script, args)
+}
+
+#[tokio::test]
+async fn gateway_settings_and_virtual_session_are_validated_and_listed() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    for invalid in [
+        json!({"intercomGatewayMode": "bogus"}),
+        json!({"intercomGatewaySession": "bad id"}),
+        json!({"intercomGatewaySession": "companion"}),
+        json!({"intercomGatewayOperator": "bad name"}),
+        json!({"intercomGatewayPeers": ["zzzzzzzz"]}),
+        json!({"intercomGatewayPeers": ["1234abcd", "1234abcd"]}),
+    ] {
+        let (status, body) = call(&local, put_json("/api/settings", Some(CONSOLE_ORIGIN), invalid.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}: {body}");
+    }
+    let (status, body) = call(&local, put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({
+        "intercomGatewaySession": "companion-gateway",
+        "intercomGatewayMode": "auto",
+        "intercomGatewayOperator": "companion",
+        "intercomGatewayPeers": ["1234ABCD"]
+    }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, body) = call(&local, get("/api/context", Some(CONSOLE_ORIGIN), None)).await;
+    let context: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(context["intercom"]["gatewaySession"], "companion-gateway");
+    assert_eq!(context["intercom"]["gatewayMode"], "auto");
+    assert_eq!(context["intercom"]["gatewayOperator"], "companion");
+    assert_eq!(context["intercom"]["gatewayPeers"], json!(["1234abcd"]));
+
+    let mut settings = Settings::default();
+    settings.intercom_gateway_peers = vec!["1234abcd".into()];
+    let host = crate::intercom_federation::tests::tests_peer("1234abcdffffffff", "write");
+    let other = crate::intercom_federation::tests::tests_peer("99999999ffffffff", "write");
+    let registry = vec![host.clone(), other.clone()];
+    let access = crate::intercom_federation::gateway_access(&settings, &registry, &host).unwrap().expect("gateway access");
+    assert_eq!(access.session, "companion-gateway");
+    assert_eq!(access.level, "write");
+    assert!(crate::intercom_federation::gateway_access(&settings, &registry, &other).unwrap().is_none());
+    settings.intercom_gateway_mode = "pi".into();
+    assert!(crate::intercom_federation::gateway_access(&settings, &registry, &host).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn gateway_prompt_route_enqueues_into_the_gateway_session_inbox() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    let (gateway_fp, gateway_key) = federation_peer_at_level(&state, "write");
+    let fp8 = gateway_fp[..8].to_string();
+    let (status, body) = call(&local, put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({
+        "intercomGatewaySession": "companion-gateway",
+        "intercomGatewayMode": "daemon",
+        "intercomGatewayPeers": [fp8]
+    }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let federation = federation_router(state.clone());
+    let (status, body) = call(&federation, signed_call(&gateway_fp, &gateway_key, "GET", "/federation/sessions", b"")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let listed: Value = serde_json::from_str(&body).unwrap();
+    let row = listed["sessions"].as_array().unwrap().iter().find(|row| row["id"] == "companion-gateway").cloned().expect("gateway session listed");
+    assert_eq!(row["level"], "write");
+
+    let envelope = r#"{"gentleIntercomRoom":1,"kind":"request","room":"fed-live","requestId":"req-1","op":"read","since":0}"#;
+    let prompt_body = json!({"text": envelope, "fromSession": "companion"}).to_string();
+    let (status, body) = call(
+        &federation,
+        signed_call(&gateway_fp, &gateway_key, "POST", "/federation/sessions/companion-gateway/prompt", prompt_body.as_bytes()),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(&local, intercom_post("/api/federation/inbox", Some(CONSOLE_ORIGIN), None, json!({"session": "companion-gateway"}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let inbox: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(inbox["messages"][0]["text"], envelope);
+    assert_eq!(inbox["messages"][0]["fromSession"], "companion");
+
+    let (status, body) = call(&local, put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({"intercomGatewayMode": "pi"}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(&federation, signed_call(&gateway_fp, &gateway_key, "GET", "/federation/sessions", b"")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let listed: Value = serde_json::from_str(&body).unwrap();
+    assert!(listed["sessions"].as_array().unwrap().iter().all(|row| row["id"] != "companion-gateway"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn gateway_worker_applies_the_envelope_and_sends_the_result_to_the_peer() {
+    let _env = EnvGuard::lock(&["GENTLE_INTERCOM_CLI", "GENTLE_PI_AGENT_HOME", "PI_CODING_AGENT_DIR", "GENTLE_INTERCOM_SCOPE_ID"]);
+    let dir = scratch("gateway-worker");
+    let (script, args) = write_gateway_fake_cli(&dir);
+    unsafe {
+        std::env::set_var("GENTLE_INTERCOM_CLI", &script);
+        std::env::remove_var("GENTLE_PI_AGENT_HOME");
+        std::env::remove_var("PI_CODING_AGENT_DIR");
+    }
+    let host = test_state();
+    let requester = test_state();
+    let host_local = local_router(host.clone());
+    let host_identity = host.identity.as_ref().unwrap();
+    let requester_identity = requester.identity.as_ref().unwrap();
+    let host_fp8 = host_identity.fingerprint()[..8].to_string();
+    let requester_fp8 = requester_identity.fingerprint()[..8].to_string();
+
+    let requester_address = serve(federation_router(requester.clone())).await;
+    let requester_endpoint = format!("http://{requester_address}");
+    write_peer_record(&host, &requester_identity.fingerprint(), &requester_identity.public_hex(), &requester_endpoint, "write", None);
+    write_peer_record(&requester, &host_identity.fingerprint(), &host_identity.public_hex(), "http://127.0.0.1:1", "write", None);
+    let requester_local = local_router(requester.clone());
+    let (status, body) = call(&requester_local, put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({
+        "intercomFederatedSession": "companion",
+        "intercomGateways": [format!("companion-gateway@fed:{host_fp8}")]
+    }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = call(&host_local, put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({
+        "intercomGatewaySession": "companion-gateway",
+        "intercomGatewayMode": "daemon",
+        "intercomGatewayOperator": "companion",
+        "intercomGatewayPeers": [requester_fp8.clone()]
+    }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let envelope = r#"{"gentleIntercomRoom":1,"kind":"request","room":"fed-live","requestId":"req-1","op":"read","since":0}"#;
+    crate::intercom_federation::enqueue_inbox(&host, "companion-gateway", crate::intercom_federation::InboxMessage {
+        text: envelope.into(),
+        received_at: crate::intercom_federation::now_ms(),
+        from_session: Some("companion".into()),
+        peer: requester_identity.fingerprint().to_string(),
+        label: Some("B".into()),
+    }).await;
+
+    let loop_state = host.clone();
+    let task = tokio::spawn(async move { crate::intercom_federation::gateway_loop(loop_state).await; });
+    let mut result_text = None;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let (_, body) = call(&requester_local, intercom_post("/api/federation/inbox", Some(CONSOLE_ORIGIN), None, json!({"session": "companion"}))).await;
+        let inbox: Value = serde_json::from_str(&body).unwrap();
+        if let Some(message) = inbox["messages"].as_array().and_then(|messages| messages.first()) {
+            result_text = Some(message["text"].as_str().unwrap().to_string());
+            break;
+        }
+    }
+    let _ = host.shutdown_tx.send(());
+    let _ = task.await;
+    let text = result_text.expect("requester received the gateway result");
+    let parsed: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(parsed["kind"], "result");
+    assert_eq!(parsed["requestId"], "req-1");
+    assert_eq!(parsed["ok"], true);
+    let logged = std::fs::read_to_string(&args).unwrap();
+    let lines: Vec<&str> = logged.lines().collect();
+    assert!(lines.windows(2).any(|w| w == ["gateway-apply", "--remote-participant"]), "{lines:?}");
+    let expected_participant = format!("companion@fed:{requester_fp8}");
+    assert!(lines.iter().any(|line| *line == expected_participant), "{lines:?}");
+    assert!(lines.contains(&"--envelope-file") && lines.contains(&"companion"), "{lines:?}");
+    let outbox = host.data_dir.join("rooms-outbox");
+    assert!(!outbox.exists());
+}
+
+#[cfg(unix)]
+fn write_peer_record(state: &AppState, fingerprint: &str, public_hex: &str, endpoint: &str, level: &str, sessions: Option<Value>) {
+    let dir = state.data_dir.join("peers").join(fingerprint);
+    std::fs::create_dir_all(&dir).expect("peer dir");
+    std::fs::write(dir.join(federation_auth::SIGNING_KEY_FILE), public_hex).expect("signing key");
+    let transport_name = format!("transport{}", ".key");
+    std::fs::write(dir.join(transport_name), format!("nodekey:{}", "a".repeat(64))).expect("transport key");
+    let mut meta = json!({
+        "label": "peer", "added_at": "2026-12-25", "level": level, "endpoint": endpoint,
+    });
+    if let Some(sessions) = sessions {
+        meta["sessions"] = sessions;
+    }
+    std::fs::write(dir.join("meta.json"), meta.to_string()).expect("meta");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn gateway_worker_sends_replicates_and_retries_undelivered_responses() {
+    let _env = EnvGuard::lock(&["GENTLE_INTERCOM_CLI", "GENTLE_PI_AGENT_HOME", "PI_CODING_AGENT_DIR", "GENTLE_INTERCOM_SCOPE_ID"]);
+    let dir = scratch("gateway-replicate");
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("fake-gateway-cli.sh");
+    let content = r#"#!/bin/sh
+if [ "$1" = "room" ] && [ "$2" = "gateway-apply" ]; then
+  cat >/dev/null
+  printf '%s\n' "{\"ok\":true,\"result\":{\"gentleIntercomRoom\":1,\"kind\":\"result\",\"room\":\"fed-live\",\"requestId\":\"req-1\",\"ok\":true},\"replicates\":[{\"participant\":\"companion@fed:$GATEWAY_TEST_FP8\",\"envelope\":{\"gentleIntercomRoom\":1,\"kind\":\"replicate\",\"room\":\"fed-live\",\"entryResult\":{\"seq\":1}}}]}"
+  exit 0
+fi
+printf '%s\n' '{"ok":true,"acl":[]}'
+"#;
+    std::fs::write(&script, content).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    unsafe {
+        std::env::set_var("GENTLE_INTERCOM_CLI", &script);
+        std::env::remove_var("GENTLE_PI_AGENT_HOME");
+        std::env::remove_var("PI_CODING_AGENT_DIR");
+    }
+    let host = test_state();
+    let requester = test_state();
+    let host_local = local_router(host.clone());
+    let host_identity = host.identity.as_ref().unwrap().clone();
+    let requester_identity = requester.identity.as_ref().unwrap().clone();
+    let host_fp8 = host_identity.fingerprint()[..8].to_string();
+    let requester_fp8 = requester_identity.fingerprint()[..8].to_string();
+    unsafe { std::env::set_var("GATEWAY_TEST_FP8", &requester_fp8); }
+    let requester_address = serve(federation_router(requester.clone())).await;
+    let requester_endpoint = format!("http://{requester_address}");
+    // First: unreachable endpoint so the result and replicate are queued for retry.
+    write_peer_record(&host, &requester_identity.fingerprint(), &requester_identity.public_hex(), "http://127.0.0.1:1", "write", None);
+    write_peer_record(&requester, &host_identity.fingerprint(), &host_identity.public_hex(), "http://127.0.0.1:1", "write", None);
+    let requester_local = local_router(requester.clone());
+    let (status, body) = call(&requester_local, put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({
+        "intercomFederatedSession": "companion",
+        "intercomGateways": [format!("companion-gateway@fed:{host_fp8}")]
+    }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(&host_local, put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({
+        "intercomGatewaySession": "companion-gateway",
+        "intercomGatewayMode": "daemon",
+        "intercomGatewayOperator": "companion",
+        "intercomGatewayPeers": [requester_fp8.clone()]
+    }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let envelope = r#"{"gentleIntercomRoom":1,"kind":"request","room":"fed-live","requestId":"req-1","op":"post","entry":{"entryId":"e1","kind":"message","text":"hi"}}"#;
+    crate::intercom_federation::enqueue_inbox(&host, "companion-gateway", crate::intercom_federation::InboxMessage {
+        text: envelope.into(),
+        received_at: crate::intercom_federation::now_ms(),
+        from_session: Some("companion".into()),
+        peer: requester_identity.fingerprint().to_string(),
+        label: Some("B".into()),
+    }).await;
+    let loop_state = host.clone();
+    let task = tokio::spawn(async move { crate::intercom_federation::gateway_loop(loop_state).await; });
+    let mut queued = 0;
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        queued = host.gateway_pending.lock().await.len();
+        if queued >= 2 { break; }
+    }
+    assert_eq!(queued, 2, "result and replicate are queued when the peer is unreachable");
+    let _ = host.shutdown_tx.send(());
+    let _ = task.await;
+    unsafe { std::env::remove_var("GATEWAY_TEST_FP8"); }
+
+    // Now the peer is reachable: retrying drains the queue into its inbox (result + replicate).
+    write_peer_record(&host, &requester_identity.fingerprint(), &requester_identity.public_hex(), &requester_endpoint, "write", None);
+    let left = crate::intercom_federation::retry_pending_responses(&host, "companion-gateway").await;
+    assert_eq!(left, 0, "all pending responses delivered");
+    let (status, body) = call(&requester_local, intercom_post("/api/federation/inbox", Some(CONSOLE_ORIGIN), None, json!({"session": "companion"}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let inbox: Value = serde_json::from_str(&body).unwrap();
+    let kinds: Vec<String> = inbox["messages"].as_array().unwrap().iter()
+        .map(|message| serde_json::from_str::<Value>(message["text"].as_str().unwrap()).unwrap()["kind"].as_str().unwrap().to_string())
+        .collect();
+    assert!(kinds.contains(&"result".to_string()), "{kinds:?}");
+    assert!(kinds.contains(&"replicate".to_string()), "{kinds:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn gateway_auto_mode_steps_aside_when_a_live_pi_admin_owns_the_room() {
+    let _env = EnvGuard::lock(&["GENTLE_INTERCOM_CLI", "GENTLE_PI_AGENT_HOME", "PI_CODING_AGENT_DIR", "GENTLE_INTERCOM_SCOPE_ID"]);
+    let dir = scratch("gateway-auto-pi");
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("fake-gateway-cli.sh");
+    let args = dir.join("auto-args.txt");
+    let content = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$@" >> '{}'
+if [ "$1" = "room" ] && [ "$2" = "acl" ]; then
+  printf '%s\n' '{{"ok":true,"room":"fed-live","acl":[{{"participant":"companion","level":"admin","resolved":{{"status":"connected"}}}},{{"participant":"pi-gateway-uuid","level":"admin","resolved":{{"status":"connected"}}}}]}}'
+  exit 0
+fi
+if [ "$1" = "room" ] && [ "$2" = "gateway-apply" ]; then
+  cat >/dev/null
+  printf '%s\n' '{{"ok":true,"result":{{"gentleIntercomRoom":1,"kind":"result","room":"fed-live","requestId":"req-1","ok":true}},"replicates":[]}}'
+  exit 0
+fi
+printf '%s\n' '{{"ok":true,"acl":[]}}'
+"#,
+        args.display()
+    );
+    std::fs::write(&script, content).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    unsafe {
+        std::env::set_var("GENTLE_INTERCOM_CLI", &script);
+        std::env::remove_var("GENTLE_PI_AGENT_HOME");
+        std::env::remove_var("PI_CODING_AGENT_DIR");
+    }
+    let host = test_state();
+    let requester = test_state();
+    let host_local = local_router(host.clone());
+    let requester_identity = requester.identity.as_ref().unwrap().clone();
+    let requester_fp8 = requester_identity.fingerprint()[..8].to_string();
+    let (status, body) = call(&host_local, put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({
+        "intercomGatewaySession": "companion-gateway",
+        "intercomGatewayMode": "auto",
+        "intercomGatewayOperator": "companion",
+        "intercomGatewayPeers": [requester_fp8.clone()]
+    }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let envelope = r#"{"gentleIntercomRoom":1,"kind":"request","room":"fed-live","requestId":"req-1","op":"read","since":0}"#;
+    crate::intercom_federation::enqueue_inbox(&host, "companion-gateway", crate::intercom_federation::InboxMessage {
+        text: envelope.into(),
+        received_at: crate::intercom_federation::now_ms(),
+        from_session: Some("companion".into()),
+        peer: requester_identity.fingerprint().to_string(),
+        label: Some("B".into()),
+    }).await;
+    let loop_state = host.clone();
+    let task = tokio::spawn(async move { crate::intercom_federation::gateway_loop(loop_state).await; });
+    tokio::time::sleep(Duration::from_millis(1800)).await;
+    let _ = host.shutdown_tx.send(());
+    let _ = task.await;
+    let logged = std::fs::read_to_string(&args).unwrap_or_default();
+    assert!(logged.contains("acl"), "the loop checked the room ACL: {logged}");
+    assert!(!logged.contains("gateway-apply"), "auto mode must not apply the envelope while a live Pi admin exists: {logged}");
+}
+
+#[tokio::test]
+async fn gateway_status_is_reported_in_context_and_settings() {
+    let state = test_state();
+    let local = local_router(state.clone());
+    // Default: auto mode with no peers -> not active, clear error.
+    let (_, body) = call(&local, get("/api/context", Some(CONSOLE_ORIGIN), None)).await;
+    let context: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(context["intercom"]["gatewayActive"], false);
+    assert_eq!(context["intercom"]["gatewayAppliedBy"], "none");
+    assert!(context["intercom"]["gatewayError"].as_str().unwrap().contains("intercomGatewayPeers is empty"));
+    let (_, body) = call(&local, get("/api/settings", Some(CONSOLE_ORIGIN), None)).await;
+    let settings: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(settings["intercomGateway"]["gatewayActive"], false);
+
+    // Peers configured, mode daemon -> active, applied by daemon, no error.
+    let (status, body) = call(&local, put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({
+        "intercomGatewayMode": "daemon", "intercomGatewayPeers": ["1234abcd"]
+    }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, body) = call(&local, get("/api/context", Some(CONSOLE_ORIGIN), None)).await;
+    let context: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(context["intercom"]["gatewayActive"], true);
+    assert_eq!(context["intercom"]["gatewayAppliedBy"], "daemon");
+    assert_eq!(context["intercom"]["gatewayError"], "");
+
+    // Mode pi -> never active, applied by pi.
+    let (status, body) = call(&local, put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({"intercomGatewayMode": "pi"}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, body) = call(&local, get("/api/context", Some(CONSOLE_ORIGIN), None)).await;
+    let context: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(context["intercom"]["gatewayActive"], false);
+    assert_eq!(context["intercom"]["gatewayAppliedBy"], "pi");
+    assert_eq!(context["intercom"]["gatewayError"], "");
+
+    // Session collision with a live session -> not active with collision error.
+    let (status, body) = call(&local, put_json("/api/settings", Some(CONSOLE_ORIGIN), json!({"intercomGatewayMode": "auto"}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    insert_test_session(&state, "companion-gateway", &scratch("gw-collide"), "idle", dead_process_pid(), true).await;
+    let (_, body) = call(&local, get("/api/context", Some(CONSOLE_ORIGIN), None)).await;
+    let context: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(context["intercom"]["gatewayActive"], false);
+    assert_eq!(context["intercom"]["gatewayAppliedBy"], "none");
+    assert!(context["intercom"]["gatewayError"].as_str().unwrap().contains("collides with a live session"));
 }

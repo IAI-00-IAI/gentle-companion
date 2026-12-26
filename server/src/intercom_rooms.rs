@@ -275,6 +275,10 @@ pub fn context_json(settings: &Settings) -> Value {
         "defaultOperator": settings.intercom_operator,
         "federatedSession": settings.intercom_federated_session,
         "gateways": settings.intercom_gateways,
+        "gatewaySession": settings.intercom_gateway_session,
+        "gatewayMode": settings.intercom_gateway_mode,
+        "gatewayOperator": settings.intercom_gateway_operator,
+        "gatewayPeers": settings.intercom_gateway_peers,
     })
 }
 
@@ -469,6 +473,86 @@ async fn ensure_broker(program: &CliProgram) -> Result<(), IntercomError> {
                 Some("E_CONNECTION"),
                 message,
             ))
+        }
+    }
+}
+
+/// Runs the gateway helper (`room gateway-apply`) once: the CLI prints one JSON object on
+/// stdout and exits 0 on success, 1 with `{ok:false, code, error}` on failure. No `--json`
+/// is passed; the helper always answers JSON.
+pub async fn run_gateway_apply(
+    lock: &Mutex<()>,
+    operator: &str,
+    remote_participant: &str,
+    envelope_file: &std::path::Path,
+) -> Result<Value, IntercomError> {
+    let _guard = lock.lock().await;
+    let program = resolve_cli().ok_or_else(missing_cli)?;
+    let mut command = cli_command(&program);
+    command
+        .arg("room")
+        .arg("gateway-apply")
+        .arg("--remote-participant")
+        .arg(remote_participant)
+        .arg("--envelope-file")
+        .arg(envelope_file)
+        .arg("--name")
+        .arg(operator);
+    apply_child_env(&mut command);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let child = command.spawn().map_err(|error| {
+        IntercomError::new(
+            StatusCode::BAD_GATEWAY,
+            "intercom_failed",
+            Some("E_CONNECTION"),
+            format!("Could not start gentle-intercom gateway-apply: {error}"),
+        )
+    })?;
+    let output = match tokio::time::timeout(CLI_TIMEOUT, child.wait_with_output()).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => {
+            return Err(IntercomError::new(
+                StatusCode::BAD_GATEWAY,
+                "intercom_failed",
+                Some("E_CONNECTION"),
+                format!("gentle-intercom gateway-apply could not be read: {error}"),
+            ));
+        }
+        Err(_) => {
+            return Err(IntercomError::new(
+                StatusCode::GATEWAY_TIMEOUT,
+                "intercom_timeout",
+                Some("E_TIMEOUT"),
+                "gentle-intercom gateway-apply did not answer in time.",
+            ));
+        }
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    match serde_json::from_str::<Value>(stdout.trim()).ok() {
+        Some(Value::Object(object)) if object.get("ok").and_then(Value::as_bool) == Some(true) => Ok(Value::Object(object)),
+        Some(Value::Object(object)) if object.get("ok").and_then(Value::as_bool) == Some(false) => {
+            let code = object.get("code").and_then(Value::as_str).unwrap_or("E_ROOM_INVALID").to_string();
+            let message = object
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| "gateway-apply failed".to_string());
+            Err(IntercomError::new(StatusCode::BAD_GATEWAY, "gateway_apply_failed", Some(&code), message))
+        }
+        _ => {
+            let message = if !stderr.trim().is_empty() {
+                stderr.trim().to_string()
+            } else if !stdout.trim().is_empty() {
+                stdout.trim().to_string()
+            } else {
+                "gentle-intercom gateway-apply returned no JSON.".to_string()
+            };
+            Err(IntercomError::new(StatusCode::BAD_GATEWAY, "gateway_apply_failed", Some("E_ROOM_INVALID"), message))
         }
     }
 }

@@ -153,4 +153,4 @@ copy was in flight would let the copy finish.
 
 - [Auth](../architecture/auth.md) — the credential that gates the surface
 - [HTTP surfaces](../architecture/http-surfaces.md) — why these routes bypass the origin guard
-- [Security](../operations/deployment.md) — operator-facing consequences
+- [Security](../../README.md) — operator-facing consequences

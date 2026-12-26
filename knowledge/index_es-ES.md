@@ -55,8 +55,8 @@ teléfono como una app web real, alcanzable por la LAN o a través de un túnel 
 
 | Concepto | Qué responde |
 | --- | --- |
-| [Scripts del daemon](operations/daemon-scripts_es-ES.md) | start, stop, service, logs |
-| [Despliegue](operations/deployment_es-ES.md) | TLS, hosting estático, orígenes permitidos |
+| [Scripts del daemon](../README_es-ES.md) | start, stop, service, logs |
+| [Despliegue](../README_es-ES.md) | TLS, hosting estático, orígenes permitidos |
 
 ## Convenciones
 

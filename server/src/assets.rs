@@ -54,8 +54,14 @@ const IMMUTABLE_PREFIX: &str = "_app/immutable/";
 /// host, so any origin is already reachable over WebSocket. Refusing `*.ipn.dev` for `fetch` while
 /// those are open is not caution, it is inconsistency -- and `.ipn.dev` is the infrastructure the
 /// tunnel already sends all of its traffic through.
+/// `https:` and `http:` join `connect-src` because the preferred-route selector (F2) fetches
+/// `/api/health` and then the whole client from the tunnel origins the daemon publishes
+/// (`tls`, `portal`, `ssh` URLs): a CSP that only named `'self'` plus the Tailcat hosts
+/// blocked every cross-origin route in a real browser (measured 2026-12-25). `ws:`/`wss:`
+/// already carried no host, so this does not widen the policy beyond what it already allowed
+/// for sockets.
 const CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; \
-img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' https://tailcat.dev https://*.ipn.dev ws: wss:; font-src 'self'; object-src 'none'; \
+img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' https: http: https://tailcat.dev https://*.ipn.dev ws: wss:; font-src 'self'; object-src 'none'; \
 base-uri 'self'; form-action 'self'; frame-src 'self' https:; frame-ancestors 'none'";
 
 fn looks_like_file(path: &str) -> bool {
@@ -302,7 +308,7 @@ mod tests {
             policy.contains("https://*.ipn.dev"),
             "the relays the map names must be reachable, or the map is a document nobody can use"
         );
-        assert!(policy.contains("connect-src 'self' https://tailcat.dev https://*.ipn.dev ws: wss:"));
+        assert!(policy.contains("connect-src 'self' https: http: https://tailcat.dev https://*.ipn.dev ws: wss:"));
         // The map's origin is not the relays' origin: asserting one would pass while the other is
         // missing, which is exactly the three weeks this took to find.
         // The tailcat WASM runtime compiles in the browser: wasm-unsafe-eval, not

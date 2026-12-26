@@ -102,7 +102,7 @@ dials.
 | Reload the page | **No** | Served over plain HTTP; needs HTTPS + a service worker |
 
 The last row is why the [TLS surface](../subsystems/tls.md) and
-[static hosting](../operations/deployment.md) exist: publishing the client to an HTTPS origin
+[static hosting](../../README.md) exist: publishing the client to an HTTPS origin
 is the only way to get a service worker, and a service worker is the only way to reload the
 app when the daemon is unreachable.
 
@@ -110,4 +110,4 @@ app when the daemon is unreachable.
 
 - [UI](../subsystems/ui.md) — the policy in context
 - [Tunnel shims](../subsystems/tunnel-shims.md) — the clients doing the work
-- [Deployment](../operations/deployment.md) — the HTTPS routes that fix the last row
+- [Deployment](../../README.md) — the HTTPS routes that fix the last row

@@ -248,16 +248,23 @@ test('the copy says the OAuth quotas are off unless asked for, in both languages
 });
 
 test('the help page says the background service is installed only when asked, and how to remove it', () => {
+  // The guide moved its copy out of i18n into help.en.html / help.es.html: the note is asserted
+  // in those files now (the previous assertion read the removed key help.local.service.note).
   for (const locale of ['en', 'es'] as const) {
-    const note = message(locale, 'help.local.service.note');
+    const note = read(`../src/lib/help/help.${locale}.html`);
     assert.match(note, /GENTLE_COMPANION_SERVICE=1/, `${locale} must name the opt-in variable`);
     assert.match(note, /only when asked|solo cuando se pide/i, `${locale} must say the service is not the default`);
     assert.match(note, /\/companion uninstall \[--purge\]/, `${locale} must say how to remove it`);
   }
-  assert.match(helpPage, /t\('help\.local\.service\.note'\)/, 'the note is rendered where the install command is shown');
-  assert.match(
-    helpPage,
-    /install-command[\s\S]{0,600}help\.local\.service\.note/,
-    'the note belongs beside the install command, not in a distant section'
-  );
+  assert.match(helpPage, /import helpEs from '#lib\/help\/help\.es\.html\?raw';/);
+  assert.match(helpPage, /import helpEn from '#lib\/help\/help\.en\.html\?raw';/);
+  assert.match(helpPage, /\{@html content\}/, 'the page renders the HTML content file');
+  for (const locale of ['en', 'es'] as const) {
+    const html = read(`../src/lib/help/help.${locale}.html`);
+    assert.match(
+      html,
+      /install-command[\s\S]{0,1400}GENTLE_COMPANION_SERVICE=1/,
+      `${locale}: the note belongs beside the install command, not in a distant section`
+    );
+  }
 });

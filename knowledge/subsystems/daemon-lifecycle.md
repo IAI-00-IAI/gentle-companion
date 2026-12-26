@@ -127,5 +127,5 @@ limit.
 ## Related
 
 - [Process model](../architecture/process-model.md) — what the daemon does once spawned
-- [Daemon scripts](../operations/daemon-scripts.md) — the manual path
-- [Deployment](../operations/deployment.md) — service environment and origins
+- [Daemon scripts](../../README.md) — the manual path
+- [Deployment](../../README.md) — service environment and origins

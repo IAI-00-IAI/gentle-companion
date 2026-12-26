@@ -1,0 +1,33 @@
+/* Help & guide content styles. The guide's markup lives in help.es.html / help.en.html, so these
+ * rules are global (scoped to .help-content) instead of Svelte-scoped: editing the HTML must not
+ * require touching this file. */
+.help-content .bento { grid-template-columns: minmax(0, 1fr); }
+.help-content .tile { display: grid; align-content: start; gap: calc(12px * var(--dens)); }
+.help-content .topic-icon { display: grid; place-items: center; width: 42px; height: 42px; border-radius: 14px; background: var(--accent-soft); color: var(--accent-text); }
+.help-content .stepper { padding: calc(22px * var(--dens)); }
+.help-content .stepper ol { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; }
+.help-content .stepper li { position: relative; display: grid; grid-template-columns: 36px minmax(0, 1fr); gap: calc(14px * var(--dens)); padding-bottom: calc(24px * var(--dens)); }
+.help-content .stepper li:last-child { padding-bottom: 0; }
+.help-content .stepper li:not(:last-child)::after { content: ''; position: absolute; left: 16px; top: 34px; bottom: 0; width: 2px; background: var(--border); }
+.help-content .step-number { z-index: 1; display: grid; place-items: center; width: 34px; height: 34px; border-radius: 50%; background: var(--accent-soft); color: var(--accent-text); font: 700 0.85rem/1 var(--mono); }
+.help-content .step-content { display: grid; align-content: start; gap: calc(8px * var(--dens)); min-width: 0; padding-top: calc(4px * var(--dens)); }
+.help-content .step-content h2 { font-size: 1.05rem; }
+.help-content .step-content p, .help-content dl { color: var(--text-2); }
+.help-content .install-command { display: flex; align-items: center; justify-content: space-between; gap: calc(8px * var(--dens)); max-width: 620px; min-width: 0; padding: calc(4px * var(--dens)) calc(4px * var(--dens)) calc(4px * var(--dens)) calc(12px * var(--dens)); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-sunken); }
+.help-content .install-command code { overflow-wrap: anywhere; font-size: 0.82rem; }
+.help-content .install-command button, .help-content .step-link { flex: none; }
+.help-content .install-command button { display: inline-flex; align-items: center; gap: calc(4px * var(--dens)); }
+.help-content .install-command button svg { flex: none; }
+.help-content dl { margin: 0; display: grid; gap: calc(8px * var(--dens)); }
+.help-content dt { color: var(--text); font-weight: 650; }
+.help-content dd { margin: calc(-6px * var(--dens)) 0 calc(8px * var(--dens)); }
+.help-content .table-wrap { overflow-x: auto; }
+.help-content table { width: 100%; border-collapse: collapse; text-align: left; }
+.help-content th, .help-content td { padding: calc(10px * var(--dens)); border-bottom: 1px solid var(--border); vertical-align: top; }
+.help-content th { font-weight: 650; }
+.help-content .help-footer { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: calc(10px * var(--dens)); padding: calc(12px * var(--dens)); color: var(--text-3); }
+.help-content .help-footer a { color: inherit; }
+@media (max-width: 520px) {
+  .help-content .stepper { padding: calc(16px * var(--dens)); }
+  .help-content .stepper li { gap: calc(10px * var(--dens)); }
+}

@@ -1,0 +1,166 @@
+<header class="page-head">
+  <div>
+    <span class="eyebrow">Primeros pasos</span>
+    <h1>Ayuda y guía</h1>
+    <p>Una referencia rápida para conectar tus dispositivos y usar Gentle Companion.</p>
+  </div>
+</header>
+
+<section class="tile stepper" aria-label="Guía de configuración">
+  <ol>
+    <li>
+      <span class="step-number" aria-hidden="true">1</span>
+      <div class="step-content">
+        <h2>Instalar el demonio</h2>
+        <p>Ejecuta el comando de instalación en el ordenador que ejecutará Gentle Shell, el binario del demonio viene dentro, así que no hace falta Rust.</p>
+        <p>Desde npm:</p>
+        <div class="install-command">
+          <code>gentle-shell install npm:gentle-companion</code>
+          <button class="btn btn-ghost" type="button" data-copy="gentle-shell install npm:gentle-companion"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>Copiar comando</button>
+        </div>
+        <p>o desde el repositorio de GitHub:</p>
+        <div class="install-command">
+          <code>gentle-shell install git:github.com/IAI-00-IAI/gentle-companion</code>
+          <button class="btn btn-ghost" type="button" data-copy="gentle-shell install git:github.com/IAI-00-IAI/gentle-companion"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>Copiar comando</button>
+        </div>
+        <p class="subtle">(puedes añadir la etiqueta de versión para instalar una versión determinada)</p>
+        <p class="subtle">El servicio de fondo por usuario se instala solo cuando se pide, con GENTLE_COMPANION_SERVICE=1. Sin él, el demonio corre despegado. /companion uninstall [--purge] quita el servicio, y --purge también borra el hogar del companion.</p>
+      </div>
+    </li>
+
+    <li>
+      <span class="step-number" aria-hidden="true">2</span>
+      <div class="step-content">
+        <h2>Instalar gentle-intercom (opcional)</h2>
+        <p>El canal entre agentes, las Salas y la federación viven en gentle-intercom. Instálalo en las máquinas y sesiones donde los uses:</p>
+        <div class="install-command">
+          <code>gentle-shell install npm:gentle-intercom</code>
+          <button class="btn btn-ghost" type="button" data-copy="gentle-shell install npm:gentle-intercom"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>Copiar comando</button>
+        </div>
+        <p class="subtle">Sin gentle-intercom, Companion funciona igual (sesiones, dispositivos, automatizaciones), pero el canal intercom, las Salas y la federación no están disponibles. Las Salas necesitan además operadores en Ajustes → Salas y una ACL por sala.</p>
+      </div>
+    </li>
+
+    <li>
+      <span class="step-number" aria-hidden="true">3</span>
+      <div class="step-content">
+        <h2>Abrir la app</h2>
+        <p>El demonio se arranca automáticamente con Gentle Shell. En el ordenador, abre la URL local que muestra la instalación; en un dispositivo emparejado, abre la dirección del demonio. El indicador de conexión está en la barra superior y el panel Acerca de muestra la versión.</p>
+      </div>
+    </li>
+
+    <li>
+      <span class="step-number" aria-hidden="true">4</span>
+      <div class="step-content">
+        <h2>Emparejar un dispositivo</h2>
+        <p>Usa la página de emparejamiento para conectar tu teléfono o tablet:</p>
+        <a class="btn btn-ghost step-link" href="/devices">Ver dispositivos</a>
+      </div>
+    </li>
+
+    <li>
+      <span class="step-number" aria-hidden="true">5</span>
+      <div class="step-content">
+        <h2>Compartir una sesión</h2>
+        <p>Ejecuta /remote-control en Gentle Shell para compartir la sesión actual con dispositivos emparejados (/remote-control on y /remote-control off son explícitos; /companion sigue funcionando como alias):</p>
+      </div>
+    </li>
+
+    <li>
+      <span class="step-number" aria-hidden="true">6</span>
+      <div class="step-content">
+        <h2>Controlar desde tu teléfono</h2>
+        <p>Una vez emparejado, puedes enviar mensajes, responder preguntas y revisar sesiones desde cualquier dispositivo:</p>
+      </div>
+    </li>
+  </ol>
+</section>
+
+<section class="bento" aria-label="Temas de ayuda">
+  <article class="tile">
+    <span class="topic-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m4 17 6-6-6-6"/><path d="M12 19h8"/></svg></span>
+    <h2>Comandos</h2>
+    <p class="muted">Los comandos que usarás más:</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Comando</th><th>Qué hace</th></tr></thead>
+        <tbody>
+          <tr><th><code>/remote-control</code></th><td>Activa o desactiva compartir la sesión actual con dispositivos emparejados; /remote-control on y /remote-control off son explícitos. No hace falta otro comando antes, y puedes volver a ejecutarlo tras un reinicio del demonio.</td></tr>
+          <tr><th><code>/companion</code></th><td>Alias de compatibilidad de /remote-control: activa compartir e imprime la dirección del panel; /companion off deja de compartir.</td></tr>
+          <tr><th><code>/companion uninstall [--purge]</code></th><td>Quita el servicio de fondo por usuario. Con --purge también borra el hogar del companion (ajustes, emparejamientos, datos).</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </article>
+
+  <article class="tile">
+    <span class="topic-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg></span>
+    <h2>Notificaciones</h2>
+    <p>Gentle Companion puede enviar notificaciones push cuando una sesión necesita tu atención.</p>
+    <p>Para activarlas:</p>
+    <dl>
+      <dt>Abre los ajustes del navegador para este sitio.</dt><dd>Encuentra Notificaciones y ponlo en Permitir.</dd>
+      <dt>Recarga la página y vuelve a emparejar tu dispositivo.</dt><dd>Ahora recibirás notificaciones push para nuevas preguntas y cambios de estado.</dd>
+    </dl>
+  </article>
+
+  <article class="tile">
+    <span class="topic-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></span>
+    <h2>Responder preguntas</h2>
+    <p>Cuando Gentle Shell hace una pregunta, aparece en la actividad de la sesión en tu teléfono:</p>
+    <p class="muted">Puedes responder desde el teléfono o desde la app de escritorio. La respuesta se envía a Gentle Shell en tiempo real.</p>
+  </article>
+
+  <article class="tile">
+    <span class="topic-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="20" x="5" y="2" rx="2" ry="2"/><path d="M12 18h.01"/></svg></span>
+    <h2>Emparejar el teléfono</h2>
+    <p>Para emparejar tu teléfono:</p>
+    <p>Abre la página de emparejamiento y escanea el código QR con la cámara de tu teléfono. Luego introduce el código de emparejamiento y ponle nombre al teléfono.</p>
+    <p class="muted">Puedes emparejar varios dispositivos. Cada dispositivo tiene su propia conexión y puede revocarse de forma independiente.</p>
+  </article>
+
+  <article class="tile">
+    <span class="topic-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M9 22V12h6v10"/></svg></span>
+    <h2>Pantalla de inicio</h2>
+    <p>La pantalla de inicio muestra tus sesiones en ejecución y automatizaciones de un vistazo:</p>
+    <dl>
+      <dt>Sesiones en ejecución:</dt><dd>Sesiones en vivo con procesos de Gentle Shell activos. Toca para abrir la página de detalle de la sesión.</dd>
+      <dt>Esperando:</dt><dd>Sesiones donde Gentle Shell está esperando tu respuesta. Toca para saltar a la pregunta.</dd>
+      <dt>Automatizaciones:</dt><dd>Tareas programadas o desencadenadas que se ejecutan en segundo plano. Toca para revisar la configuración de la automatización y su historial de ejecuciones.</dd>
+    </dl>
+    <p class="muted">La pantalla de inicio se actualiza en tiempo real cuando las sesiones inician, terminan o cambian de estado.</p>
+  </article>
+
+  <article class="tile">
+    <span class="topic-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg></span>
+    <h2>Solución de problemas</h2>
+    <dl>
+      <dt>El demonio no está en ejecución:</dt><dd>Comprueba que el demonio está en marcha: la extensión lo arranca automáticamente con Gentle Shell. El panel Acerca de muestra su versión y el estado de conexión; recargar Gentle Shell lo vuelve a arrancar.</dd>
+      <dt>No se puede emparejar un dispositivo:</dt><dd>Asegúrate de que el teléfono y el ordenador estén en la misma red (para emparejamiento local) o de que el demonio remoto sea alcanzable.</dd>
+      <dt>La sesión no aparece en el teléfono:</dt><dd>Ejecuta /remote-control en Gentle Shell para compartir la sesión. La sesión debe estar activamente compartida para aparecer en los dispositivos emparejados.</dd>
+      <dt>Las notificaciones push no funcionan:</dt><dd>Comprueba los permisos del navegador para este sitio. También asegúrate de no estar usando una ventana privada/incógnito.</dd>
+      <dt>Respuestas lentas:</dt><dd>Comprueba tu conexión a internet y el estado de tu proveedor de Gentle Shell. La app muestra el estado de la conexión en la barra superior.</dd>
+      <dt>Datos de sesión desactualizados:</dt><dd>Desliza hacia abajo para refrescar o recarga la página. La app se reconecta al demonio automáticamente en cambios de red.</dd>
+      <dt>¿Sigues atascado?</dt><dd>Revisa los registros del demonio en el ordenador que ejecuta Gentle Shell. Los registros están disponibles en el panel Acerca de.</dd>
+    </dl>
+  </article>
+
+  <article class="tile">
+    <span class="topic-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/></svg></span>
+    <h2>Preguntas rápidas</h2>
+    <dl>
+      <dt>¿Puedo usar Gentle Companion sin un teléfono?</dt><dd>Sí. La app de escritorio funciona por completo por sí sola. El emparejamiento del teléfono es opcional y añade acceso remoto.</dd>
+      <dt>¿Se envían mis datos a un servidor de nube?</dt><dd>No. Los datos de sesión se guardan localmente. Solo las respuestas del modelo de tu proveedor de Gentle Shell cruzan la red.</dd>
+      <dt>¿Puedo usar varios ordenadores?</dt><dd>Sí. Cada ordenador puede ejecutar su propio demonio. Puedes emparejar dispositivos con cualquiera de ellos.</dd>
+      <dt>¿Qué pasa si revoco un dispositivo?</dt><dd>El dispositivo pierde el acceso a todas las sesiones inmediatamente. Debe emparejarse de nuevo con un nuevo código.</dd>
+      <dt>¿Puedo automatizar cosas con Gentle Companion?</dt><dd>Sí. Usa la función de automatizaciones para programar o desencadenar tareas de Gentle Shell. Consulta la documentación de automatizaciones para más detalles.</dd>
+      <dt>¿Dónde se guardan mis datos?</dt><dd>En &lt;hogar del agente&gt;/gentle-companion (~/.pi/agent/gentle-companion por defecto): ajustes, emparejamientos, la carpeta del servicio y la caché del binario del demonio. GENTLE_COMPANION_HOME lo cambia.</dd>
+      <dt>¿Puedo crear o reactivar sesiones desde el teléfono?</dt><dd>Solo si el demonio lo permite: el dispositivo necesita la capacidad «Abrir y reanudar sesiones» y el ajuste allowHeadlessSessions activado. La consola local siempre puede reactivar una sesión, y crear nuevas necesita un directorio permitido en Ajustes → Sesiones.</dd>
+      <dt>¿Puedo elegir por qué ruta conecta el dispositivo?</dt><dd>Sí: abre el indicador de conexión y elige una Ruta preferida — Automática (directa primero, luego los túneles) o una ruta activa (Directa, TLS, Tailcat, Portal, SSH). Si la preferida no responde, la app cae a otra y lo avisa. Una ruta TLS con certificado autofirmado necesita instalar antes el certificado; la nota enlaza su descarga.</dd>
+    </dl>
+  </article>
+</section>
+
+<footer class="help-footer" aria-label="Enlaces legales">
+  <a href="/privacy">Privacidad</a><span aria-hidden="true">·</span><a href="/terms">Términos</a>
+</footer>

@@ -279,6 +279,16 @@ export type Settings = {
    */
   intercomFederatedSession: string;
   intercomGateways: string[];
+  /**
+   * Daemon gateway (F5): `auto` yields to a live Pi gateway session, `pi` keeps the daemon out,
+   * `daemon` always applies. The operator signs the broker requests, the session is the virtual
+   * one the daemon announces (must differ from `intercomFederatedSession`) and the peers are the
+   * fingerprint prefixes allowed to send room envelopes to it.
+   */
+  intercomGatewayMode?: 'auto' | 'pi' | 'daemon';
+  intercomGatewayOperator?: string;
+  intercomGatewaySession?: string;
+  intercomGatewayPeers?: string[];
 };
 
 export type TailcatStatus = {
@@ -327,6 +337,8 @@ export type SettingsResponse = {
   sshStatus?: SshStatus;
   /** Live portal tunnel state (8e7e76f): url is present only while the relay serves. */
   portalStatus?: PortalStatus;
+  /** Live daemon gateway state (F5), same pattern as tailcatStatus. */
+  intercomGateway?: { gatewayActive?: boolean; gatewayError?: string; gatewayAppliedBy?: string };
   tailcatQrSvg?: string;
   /** Pairing QR (fresh invite) rendered for the portal address; null when the portal has no url. */
   portalQrSvg?: string | null;

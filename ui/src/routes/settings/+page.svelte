@@ -12,7 +12,7 @@
   import { portalLight, PORTAL_LIGHT_KEY, seedPortalStatus } from '#lib/portal-tunnel.ts';
   import { sshLight, SSH_LIGHT_KEY, seedSshStatus } from '#lib/ssh-tunnel.ts';
   import { HEADLESS_LOSS_KEYS, dialogTimeoutNotice } from '#lib/reactivate.ts';
-  import { addGateway, addOperator, normalizeGatewaysFrom, normalizeOperators, pickDefaultOperator, removeGateway, removeOperator } from '#lib/rooms.ts';
+  import { addGateway, addOperator, addPeerPrefix, gatewaySessionCollides, gatewayState, normalizeGatewayMode, normalizeGatewaysFrom, normalizeOperators, normalizePeerPrefixes, pickDefaultOperator, removeGateway, removeOperator, removePeerPrefix } from '#lib/rooms.ts';
   import { estimatedCost, providerSnapshots, reportedTime, snapshotStatus, sourceLabel, usagePercent, weeklyConsumption } from '#lib/usage.ts';
 
   let tab = $state<'general' | 'usage'>('general');
@@ -36,7 +36,7 @@
   }
 
   let data = $state<SettingsResponse | null>(null);
-  let draft = $state<Settings>({ publicUrl: '', pairingTtlMinutes: 5, maxUploadMb: 25, allowedUploadTypes: [], bridgeEnabled: true, tailcatEnabled: false, tailcatAddress: '', tailcatPort: 0, deviceBind: '', pairingHttps: false, tlsSelfSigned: false, portalEnabled: false, relayUrl: '', portalName: '', portalUrl: '', allowedOrigins: [], sshEnabled: false, sshHost: '', sshUser: '', sshPort: 0, sshKeyPath: '', sshRemoteBind: '', allowHeadlessSessions: false, dialogTimeoutSeconds: 600, maxManagedSessions: 4, sessionRoots: [], voiceHelperIdleSeconds: 0, voiceHome: '', intercomOperators: ['companion'], intercomOperator: 'companion', intercomFederatedSession: 'companion', intercomGateways: [] });
+  let draft = $state<Settings>({ publicUrl: '', pairingTtlMinutes: 5, maxUploadMb: 25, allowedUploadTypes: [], bridgeEnabled: true, tailcatEnabled: false, tailcatAddress: '', tailcatPort: 0, deviceBind: '', pairingHttps: false, tlsSelfSigned: false, portalEnabled: false, relayUrl: '', portalName: '', portalUrl: '', allowedOrigins: [], sshEnabled: false, sshHost: '', sshUser: '', sshPort: 0, sshKeyPath: '', sshRemoteBind: '', allowHeadlessSessions: false, dialogTimeoutSeconds: 600, maxManagedSessions: 4, sessionRoots: [], voiceHelperIdleSeconds: 0, voiceHome: '', intercomOperators: ['companion'], intercomOperator: 'companion', intercomFederatedSession: 'companion', intercomGateways: [], intercomGatewayMode: 'auto', intercomGatewayOperator: 'companion', intercomGatewaySession: 'companion-gateway', intercomGatewayPeers: [] });
   /**
    * The path being typed into the session-roots editor. Only a staging value: a root reaches the
    * daemon by being added to the draft and then saved, which is what validates it.
@@ -48,6 +48,15 @@
   /** The gateway being typed into the federation list; added by the button or Enter. */
   let gatewayDraft = $state('');
   let gatewayError = $state('');
+  let peerDraft = $state('');
+  let peerError = $state('');
+  // Gateway light: seeded from the context (companion) and refreshed from every settings read,
+  // which carries `intercomGateway` beside tailcatStatus/sshStatus.
+  let gatewayStatus = $state<{ active: boolean | null; error: string; appliedBy: string }>({
+    active: companion.intercomGatewayActive,
+    error: companion.intercomGatewayError,
+    appliedBy: companion.intercomGatewayAppliedBy
+  });
   /** Comma or newline separated MIME patterns, edited as text. */
   let typesText = $state('');
   /** Comma or newline separated origins, edited as text like the upload types. */
@@ -138,6 +147,11 @@
         // Federation: the virtual session and the gateway list, both sent on save.
         draft.intercomFederatedSession.trim() !== (data!.settings.intercomFederatedSession ?? '') ||
         (draft.intercomGateways ?? []).join('\u0000') !== (data!.settings.intercomGateways ?? []).join('\u0000') ||
+        // Daemon gateway (F5): mode, operator, session and peer prefixes, all sent on save.
+        normalizeGatewayMode(draft.intercomGatewayMode) !== normalizeGatewayMode(data!.settings.intercomGatewayMode) ||
+        (draft.intercomGatewayOperator ?? '').trim() !== (data!.settings.intercomGatewayOperator ?? 'companion') ||
+        (draft.intercomGatewaySession ?? '').trim() !== (data!.settings.intercomGatewaySession ?? 'companion-gateway') ||
+        (draft.intercomGatewayPeers ?? []).join('\u0000') !== (data!.settings.intercomGatewayPeers ?? []).join('\u0000') ||
         parseTypes(typesText).join(',') !== (data!.settings.allowedUploadTypes ?? []).join(','))
   );
 
@@ -288,8 +302,20 @@
         response.settings?.intercomOperator ?? 'companion'
       ),
       intercomFederatedSession: response.settings?.intercomFederatedSession ?? 'companion',
-      intercomGateways: normalizeGatewaysFrom(response.settings?.intercomGateways ?? [])
+      intercomGateways: normalizeGatewaysFrom(response.settings?.intercomGateways ?? []),
+      intercomGatewayMode: normalizeGatewayMode(response.settings?.intercomGatewayMode),
+      intercomGatewayOperator: response.settings?.intercomGatewayOperator ?? 'companion',
+      intercomGatewaySession: response.settings?.intercomGatewaySession ?? 'companion-gateway',
+      intercomGatewayPeers: normalizePeerPrefixes(response.settings?.intercomGatewayPeers ?? [])
     };
+    const gateway = response.intercomGateway;
+    gatewayStatus = gateway
+      ? {
+          active: typeof gateway.gatewayActive === 'boolean' ? gateway.gatewayActive : null,
+          error: typeof gateway.gatewayError === 'string' ? gateway.gatewayError : '',
+          appliedBy: typeof gateway.gatewayAppliedBy === 'string' ? gateway.gatewayAppliedBy : ''
+        }
+      : { active: companion.intercomGatewayActive, error: companion.intercomGatewayError, appliedBy: companion.intercomGatewayAppliedBy };
     tailcatStatus = response.tailcatStatus ?? null;
     portalStatus = response.portalStatus ?? seedPortalStatus(settings);
     sshStatus = response.sshStatus ?? seedSshStatus(settings);
@@ -300,6 +326,8 @@
     operatorError = '';
     gatewayDraft = '';
     gatewayError = '';
+    peerDraft = '';
+    peerError = '';
     typesText = settings.allowedUploadTypes.join(', ');
     originsText = settings.allowedOrigins.join(', ');
   }
@@ -364,6 +392,29 @@
     draft.intercomGateways = result.gateways;
     gatewayError = '';
   }
+
+  function addPeerToDraft() {
+    const result = addPeerPrefix(draft.intercomGatewayPeers ?? [], peerDraft);
+    if (!result.ok) {
+      peerError = result.error;
+      return;
+    }
+    peerError = '';
+    draft.intercomGatewayPeers = result.peers;
+    peerDraft = '';
+  }
+
+  function removePeerFromDraft(peer: string) {
+    const result = removePeerPrefix(draft.intercomGatewayPeers ?? [], peer);
+    if (!result.ok) return;
+    draft.intercomGatewayPeers = result.peers;
+    peerError = '';
+  }
+
+  const gatewayLight = $derived(gatewayState(gatewayStatus.active, gatewayStatus.error, gatewayStatus.appliedBy));
+  const gatewayStatusKnown = $derived(
+    gatewayStatus.active !== null || gatewayStatus.error !== '' || gatewayStatus.appliedBy !== ''
+  );
 
   onMount(() => {
     if (!companion.isAdmin) return;
@@ -434,7 +485,13 @@
           intercomOperators: [...draft.intercomOperators],
           intercomOperator: draft.intercomOperator,
           intercomFederatedSession: draft.intercomFederatedSession.trim(),
-          intercomGateways: [...draft.intercomGateways]
+          intercomGateways: [...draft.intercomGateways],
+          // Daemon gateway: the daemon validates the operator, the session (distinct from the
+          // federation one) and the peer prefixes and refuses with its own sentence.
+          intercomGatewayMode: normalizeGatewayMode(draft.intercomGatewayMode),
+          intercomGatewayOperator: (draft.intercomGatewayOperator ?? '').trim(),
+          intercomGatewaySession: (draft.intercomGatewaySession ?? '').trim(),
+          intercomGatewayPeers: [...(draft.intercomGatewayPeers ?? [])]
         })
       );
       toasts.show(t('settings.toast.saved'), 'success');
@@ -1136,6 +1193,82 @@
             {/if}
             <span class="hint" id="rooms-gateways-hint">{t('settings.rooms.gateways.hint')}</span>
           </div>
+          <div class="field">
+            <span class="roots-label" id="rooms-gateway-label">{t('settings.rooms.gateway.label')}</span>
+            <span class="hint" id="rooms-gateway-hint">{t('settings.rooms.gateway.hint')}</span>
+            {#if gatewayStatusKnown}
+              <p class="hint gateway-light {gatewayLight}" role="status">
+                {t(`settings.rooms.gateway.status.${gatewayLight}`)}{#if gatewayLight === 'error' && gatewayStatus.error}: {gatewayStatus.error}{/if}
+              </p>
+            {/if}
+          </div>
+          <div class="field short">
+            <label for="rooms-gateway-mode">{t('settings.rooms.gateway.mode.label')}</label>
+            <select id="rooms-gateway-mode" class="input" bind:value={draft.intercomGatewayMode} aria-describedby="rooms-gateway-mode-hint">
+              <option value="auto">{t('settings.rooms.gateway.mode.auto')}</option>
+              <option value="pi">{t('settings.rooms.gateway.mode.pi')}</option>
+              <option value="daemon">{t('settings.rooms.gateway.mode.daemon')}</option>
+            </select>
+            <span class="hint" id="rooms-gateway-mode-hint">{t('settings.rooms.gateway.mode.hint')}</span>
+          </div>
+          <div class="field">
+            <label for="rooms-gateway-operator">{t('settings.rooms.gateway.operator.label')}</label>
+            <input id="rooms-gateway-operator" class="input" type="text" bind:value={draft.intercomGatewayOperator} autocomplete="off" spellcheck="false" maxlength="64" aria-describedby="rooms-gateway-operator-hint" />
+            <span class="hint" id="rooms-gateway-operator-hint">{t('settings.rooms.gateway.operator.hint')}</span>
+          </div>
+          <div class="field">
+            <label for="rooms-gateway-session">{t('settings.rooms.gateway.session.label')}</label>
+            <input id="rooms-gateway-session" class="input" type="text" bind:value={draft.intercomGatewaySession} autocomplete="off" spellcheck="false" maxlength="64" aria-describedby="rooms-gateway-session-hint" />
+            {#if gatewaySessionCollides(draft.intercomGatewaySession ?? '', draft.intercomFederatedSession)}
+              <p class="hint warn" role="status">{t('settings.rooms.gateway.session.conflict')}</p>
+            {/if}
+            <span class="hint" id="rooms-gateway-session-hint">{t('settings.rooms.gateway.session.hint')}</span>
+          </div>
+          <div class="field">
+            <span class="roots-label" id="rooms-gateway-peers-label">{t('settings.rooms.gateway.peers.label')}</span>
+            {#if (draft.intercomGatewayPeers ?? []).length}
+              <ul class="roots" aria-labelledby="rooms-gateway-peers-label">
+                {#each draft.intercomGatewayPeers ?? [] as peer (peer)}
+                  <li>
+                    <code title={peer}>{peer}</code>
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-sm roots-remove"
+                      aria-label={t('settings.rooms.gateway.peers.remove', { peer })}
+                      title={t('settings.rooms.gateway.peers.remove', { peer })}
+                      onclick={() => removePeerFromDraft(peer)}>
+                      <Icon name="trash" size={14} />
+                    </button>
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+            <label for="rooms-gateway-peer-add">{t('settings.rooms.gateway.peers.add.label')}</label>
+            <div class="unit">
+              <input
+                id="rooms-gateway-peer-add"
+                class="input"
+                type="text"
+                placeholder={t('settings.rooms.gateway.peers.add.placeholder')}
+                bind:value={peerDraft}
+                autocomplete="off"
+                spellcheck="false"
+                maxlength="8"
+                aria-describedby="rooms-gateway-peers-hint"
+                onkeydown={(event) => {
+                  if (event.key !== 'Enter') return;
+                  event.preventDefault();
+                  addPeerToDraft();
+                }} />
+              <button type="button" class="btn roots-add" onclick={addPeerToDraft}>
+                <Icon name="plus" size={14} />{t('settings.rooms.gateway.peers.add.action')}
+              </button>
+            </div>
+            {#if peerError}
+              <p class="hint warn" role="alert">{t(peerError)}</p>
+            {/if}
+            <span class="hint" id="rooms-gateway-peers-hint">{t('settings.rooms.gateway.peers.hint')}</span>
+          </div>
         </div>
       </section>
 
@@ -1796,4 +1929,9 @@
     display: grid;
     gap: calc(4px * var(--dens));
   }
+
+  .gateway-light.applying { color: var(--ok); }
+  .gateway-light.paused { color: var(--warning); }
+  .gateway-light.unconfigured { color: var(--text-2); }
+  .gateway-light.error { color: var(--danger); }
 </style>

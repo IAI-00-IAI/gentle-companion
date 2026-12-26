@@ -55,8 +55,8 @@ web app, reached over the LAN or through a tailcat tunnel.
 
 | Concept | What it answers |
 | --- | --- |
-| [Daemon scripts](operations/daemon-scripts.md) | start, stop, service, logs |
-| [Deployment](operations/deployment.md) | TLS, static hosting, allowed origins |
+| [Daemon scripts](../README.md) | start, stop, service, logs |
+| [Deployment](../README.md) | TLS, static hosting, allowed origins |
 
 ## Conventions
 

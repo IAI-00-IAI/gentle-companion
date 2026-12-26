@@ -63,3 +63,17 @@ test('the prompt textarea border follows the theme tokens instead of a fixed pin
   assert.match(sessionDetail, /:global\(\[data-theme='dark'\]\) \.prompt-row textarea \{[^}]*border-color: color-mix\(in srgb, var\(--border-strong\) 60%, var\(--text\)\);/);
   assert.doesNotMatch(sessionDetail, /border-color:\s*#7d5874/, 'no fixed pink-purple border declaration');
 });
+
+test('a visible «Local sessions» heading separates the own list from the federated block', () => {
+  // Once the federated block sits above the own list, an unlabelled list reads as part of the
+  // same group. The heading appears with the federated sessions, and the local list keeps its
+  // own aria-label.
+  assert.match(sessions, /\{#if shown\.length\}\s*\{#if federatedSessions\.length\}\s*(<!--[\s\S]*?-->\s*)?<h2 id="sessions-local-title" class="federated-heading local-heading">\{t\('sessions\.local\.title'\)\}<\/h2>\s*\{\/if\}/);
+  assert.match(sessions, /<ul class="session-list" aria-label=\{federatedSessions\.length \? t\('sessions\.local\.title'\) : t\('sessions\.title'\)\}/);
+  // With no federated sessions the local list keeps its old label and gets no extra heading.
+  assert.match(sessions, /\.local-heading \{\s*margin-top: calc\(18px \* var\(--dens\)\);\s*\}/);
+  const i18n = readFileSync(new URL('../src/lib/i18n.svelte.ts', import.meta.url), 'utf8');
+  assert.equal((i18n.match(/'sessions\.local\.title':/g) ?? []).length, 2);
+  assert.match(i18n, /'sessions\.local\.title': 'Local sessions',/);
+  assert.match(i18n, /'sessions\.local\.title': 'Sesiones locales',/);
+});

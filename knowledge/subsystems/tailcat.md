@@ -99,6 +99,14 @@ exists; the UI reports "the workspace did not respond in time", which looks exac
 network fault. The persistent key is what being reach-able away from home actually rests
 on — see [Tunnel fallback](../flows/tunnel-fallback.md).
 
+## Vendored binaries
+
+The five bundled `tailcat` binaries are upstream **v0.7.0**; their origin, archive checksums and
+SHA-256 live in [server/vendor/tailcat/README.md](../../server/vendor/tailcat/README.md), and the
+browser WASM client in [bridge/vendor/README.md](../../bridge/vendor/README.md). All eight files
+are pinned in `vendor-manifest.sha256` and checked by `npm run check:vendors` (offline by
+default; `--online` also fetches the upstream v0.7.0 `checksums.txt`).
+
 ## Known debt
 
 `tailcat serve` children can be orphaned when the daemon dies without running its shutdown

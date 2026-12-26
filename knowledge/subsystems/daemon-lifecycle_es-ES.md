@@ -130,5 +130,5 @@ vive en `state.json` y no solo en el entorno — ver
 ## Relacionados
 
 - [Modelo de procesos](../architecture/process-model_es-ES.md) — qué hace el daemon una vez spawnneado
-- [Scripts del daemon](../operations/daemon-scripts_es-ES.md) — el camino manual
-- [Despliegue](../operations/deployment_es-ES.md) — entorno del servicio y orígenes
+- [Scripts del daemon](../../README_es-ES.md) — el camino manual
+- [Despliegue](../../README_es-ES.md) — entorno del servicio y orígenes

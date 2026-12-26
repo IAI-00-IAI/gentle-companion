@@ -27,6 +27,7 @@ const source = runeModule('../ui/src/lib/companion.svelte.ts', '\nexport { Compa
   .replaceAll("'./tailcat-transport.ts'", JSON.stringify(new URL('../ui/src/lib/tailcat-transport.ts', import.meta.url).href))
   .replaceAll("'./diagnostics.ts'", JSON.stringify(new URL('../ui/src/lib/diagnostics.ts', import.meta.url).href))
   .replaceAll("'./tailcat-runtime.ts'", JSON.stringify(new URL('../ui/src/lib/tailcat-runtime.ts', import.meta.url).href))
+  .replaceAll("'./preferred-route.ts'", JSON.stringify(new URL('../ui/src/lib/preferred-route.ts', import.meta.url).href))
   .replaceAll("'./https-link.ts'", JSON.stringify(new URL('../ui/src/lib/https-link.ts', import.meta.url).href))
   .replaceAll("'./tls-diagnosis.ts'", JSON.stringify(new URL('../ui/src/lib/tls-diagnosis.ts', import.meta.url).href))
   .replaceAll("'./toast.svelte.ts'", JSON.stringify(toast));

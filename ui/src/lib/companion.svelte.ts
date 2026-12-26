@@ -13,6 +13,26 @@ export { ApiError } from './workspace-connection.ts';
 import { readTunnelConfig, DEFAULT_TUNNEL_PORT, TUNNEL_ADDR_KEY, TUNNEL_PORT_KEY, type TunnelConfig } from './tailcat-tunnel.ts';
 import { createTunnelSocket, createTunnelTransport } from './tailcat-transport.ts';
 import { warmRuntimeCache } from './tailcat-runtime.ts';
+import {
+  DIRECT_PROBE_TIMEOUT_MS,
+  TUNNEL_PROBE_TIMEOUT_MS,
+  isCrossOriginRoute,
+  tlsRouteNeedsTrust,
+  isRoutePreference,
+  localRoutes,
+  mergeRoutes,
+  parseRoutes,
+  readPreferredRoute,
+  routeAttempts,
+  routeBaseUrl,
+  routeFallback as routeFallbackFor,
+  routeHealthUrl,
+  routeWsUrl,
+  writePreferredRoute,
+  type Route,
+  type RouteKind,
+  type RoutePreference
+} from './preferred-route.ts';
 import { diag, diagSeq } from './diagnostics.ts';
 import { httpsLinkFor } from './https-link.ts';
 import { looksLikeUntrustedCertificate, certificateUrlFor } from './tls-diagnosis.ts';
@@ -46,6 +66,11 @@ function tunnelConfig(): TunnelConfig | null {
   return readTunnelConfig(typeof localStorage === 'undefined' ? null : localStorage);
 }
 
+/** Transport for a cross-origin route (tls/portal/ssh): every relative path is sent to that base URL. */
+function httpRouteTransport(base: string): RequestTransport {
+  return (path, init) => fetch(base + path, init);
+}
+
 type Diff = { staged: boolean; text: string; at: number; error?: string; scope?: 'session'; files?: { path: string; untracked: boolean }[]; worktree?: string; branch?: string; worktrees?: GitWorktree[]; warnings?: string[]; loading?: boolean };
 type UploadPolicy = { maxUploadMb: number; allowedUploadTypes: string[] };
 
@@ -58,6 +83,10 @@ class Companion {
   intercomAvailable = $state(false);
   intercomOperators = $state<string[]>([]);
   intercomOperator = $state('');
+  /** Optional daemon gateway status (F5); null/empty when the daemon does not report it yet. */
+  intercomGatewayActive = $state<boolean | null>(null);
+  intercomGatewayError = $state('');
+  intercomGatewayAppliedBy = $state('');
   remote = $state(false);
   /** Whether this surface may open/resume sessions: the device's capability, always true locally. */
   sessionsCreate = $state(true);
@@ -74,6 +103,42 @@ class Companion {
   certificateUntrusted = $state(false);
   token = $state<string | null>(null);
   connection = $state<Connection>('connecting');
+  /** Which route this device prefers to try first; `auto` keeps the natural order (direct first). */
+  preferredRoute = $state<RoutePreference>('auto');
+  /** Routes this client can try right now: the page origin, plus the Tailcat tunnel when configured. */
+  routes = $state<Route[]>(localRoutes(null));
+  /** Route the last boot actually used, or null before it. */
+  usedRoute = $state<RouteKind | null>(null);
+  /** Routes probed in the last boot that did not answer. */
+  failedRoutes = $state<RouteKind[]>([]);
+  /** Set when the boot fell back from the preferred route; null when the preference was honoured. */
+  get routeFallback() {
+    return routeFallbackFor(this.preferredRoute, this.usedRoute);
+  }
+  /**
+   * The page's origin when the preferred cross-origin route did not answer: the daemon only
+   * answers CORS for the origins in its allowlist, so the popover names the origin to add.
+   */
+  get routeCorsHint(): string | null {
+    if (typeof location === 'undefined') return null;
+    if (!this.failedRoutes.includes(this.preferredRoute as RouteKind)) return null;
+    const route = this.routes.find((entry) => entry.kind === this.preferredRoute) ?? null;
+    // The tls route is always the https twin of an allowed origin, so a tls failure is not about
+    // the allowlist: the certificate hint owns that case (routeCertificateHint).
+    if (!route || route.kind === 'tls') return null;
+    return isCrossOriginRoute(route, location.origin) ? location.origin : null;
+  }
+  /**
+   * True when the preferred `tls` route failed and the page is not already served over it: the
+   * browser may be rejecting the self-signed certificate (indistinguishable from an unreachable
+   * host in JS), so the popover points at the certificate download.
+   */
+  get routeCertificateHint(): boolean {
+    if (typeof location === 'undefined') return false;
+    if (!this.failedRoutes.includes(this.preferredRoute as RouteKind)) return false;
+    const route = this.routes.find((entry) => entry.kind === this.preferredRoute) ?? null;
+    return tlsRouteNeedsTrust(route, location.origin);
+  }
 
   sessions = $state<Session[]>([]);
   usageSnapshots = $state<UsageSnapshot[]>([]);
@@ -101,6 +166,11 @@ class Companion {
       // the page origin serves the daemon, tunnel only otherwise. Emitting a tunnel
       // socket while LAN works detours through the DERP relay (slow) and dies when
       // the phone's WAN is down even though the daemon is one hop away.
+      const wsRoute = routeWsUrl(this.activeRoute);
+      if (wsRoute) {
+        diag('ws', `create route=${this.activeRoute?.kind} url=${wsRoute} remote=${this.remote} token=${this.token ? 'yes' : 'no'}`);
+        return this.remote ? new WebSocket(wsRoute, ['pi-companion', 'token.' + this.token]) : new WebSocket(wsRoute);
+      }
       const tunnel = this.directUsable === true ? null : tunnelConfig();
       diag('ws', `create tunnel=${tunnel ? tunnel.addr.slice(0, 10) + '…:' + tunnel.port : 'off'} direct=${this.directUsable} remote=${this.remote} token=${this.token ? 'yes' : 'no'}`);
       if (tunnel) return createTunnelSocket(tunnel, { token: this.token ?? '' });
@@ -258,20 +328,51 @@ class Companion {
    * until a boot failure, so steady-state adds no latency.
    */
   private directUsable: boolean | null = null;
+  /** The cross-origin route (tls/portal/ssh) chosen for this session, or null for direct/Tailcat. */
+  private activeRoute: Route | null = null;
 
   private effectiveTransport(): RequestTransport | undefined {
+    const base = routeBaseUrl(this.activeRoute);
+    if (base) return httpRouteTransport(base);
     if (!tunnelConfig()) return undefined;
     if (this.directUsable === null) return this.currentTunnelTransport(); // first boot: tunnel is the only known-good path
     return this.directUsable ? undefined : this.currentTunnelTransport();
   }
 
-  /** Probes the direct path once per boot: does a plain fetch to our own origin answer as the daemon? */
+  /** Probes the direct path: does a plain fetch to our own origin answer as the daemon? */
   private async probeDirect(): Promise<boolean> {
     try {
-      const response = await fetch('/api/context', { signal: AbortSignal.timeout(3000), cache: 'no-store' });
+      const response = await fetch('/api/context', { signal: AbortSignal.timeout(DIRECT_PROBE_TIMEOUT_MS), cache: 'no-store' });
       if (!response.ok) return false;
       const body = await response.json() as { remote?: boolean; version?: string };
       return typeof body.remote === 'boolean' && typeof body.version === 'string';
+    } catch { return false; }
+  }
+
+  /**
+   * Probes the Tailcat path: does the stored tunnel answer as the daemon? The timeout is the
+   * cold-start budget (the bridge runtime loads before the request can be sent), not the LAN's.
+   */
+  private async probeTunnel(): Promise<boolean> {
+    const config = tunnelConfig();
+    if (!config) return false;
+    try {
+      const body = await workspaceRequest<{ remote?: boolean; version?: string }>(
+        '/api/context', {}, TUNNEL_PROBE_TIMEOUT_MS, 'json', createTunnelTransport(config)
+      );
+      return !!body && typeof body.remote === 'boolean' && typeof body.version === 'string';
+    } catch { return false; }
+  }
+
+  /** Probes a cross-origin route (tls/portal/ssh) with the daemon's cheap health endpoint. */
+  private async probeHttpRoute(route: Route): Promise<boolean> {
+    const url = routeHealthUrl(route);
+    if (!url) return false;
+    try {
+      const response = await fetch(url, { signal: AbortSignal.timeout(DIRECT_PROBE_TIMEOUT_MS), cache: 'no-store' });
+      if (!response.ok) return false;
+      const body = await response.json() as { ok?: boolean };
+      return body.ok === true;
     } catch { return false; }
   }
 
@@ -298,13 +399,33 @@ class Companion {
     this.connection = 'connecting';
     clearTimeout(this.retryTimer);
     try {
-      diag('boot', `start #${diagSeq()} tunnel=${JSON.stringify(tunnelConfig())} direct=${this.directUsable}`);
-      // On the first boot (or after a failure), probe the direct path: when the
-      // page's own origin answers as the daemon, prefer LAN over the tunnel.
-      if (tunnelConfig() && this.directUsable === null) {
-        this.directUsable = await this.probeDirect();
-        diag('boot', `direct probe -> ${this.directUsable}`);
+      // The device's preferred route is a client-side choice (localStorage); re-read it so a
+      // change made in another tab is honoured.
+      this.preferredRoute = readPreferredRoute(typeof localStorage === 'undefined' ? null : localStorage);
+      this.activeRoute = null;
+      diag('boot', `start #${diagSeq()} tunnel=${JSON.stringify(tunnelConfig())} direct=${this.directUsable} preferred=${this.preferredRoute}`);
+      // Route selection: try the preferred route first (the natural order for `auto`: the page's
+      // own origin first, the LAN never detours through a relay), and keep the first one that
+      // answers. A preferred route that does not answer falls back to the next one and the UI
+      // says so; the stored preference is never changed behind the user's back.
+      this.routes = localRoutes(tunnelConfig());
+      const candidates = routeAttempts(this.routes, this.preferredRoute);
+      const failed: RouteKind[] = [];
+      let chosen: RouteKind | null = null;
+      for (const route of candidates) {
+        const ok = route.kind === 'direct' ? await this.probeDirect() : await this.probeTunnel();
+        diag('boot', `route probe ${route.kind} -> ${ok}`);
+        if (ok) {
+          chosen = route.kind;
+          break;
+        }
+        failed.push(route.kind);
       }
+      this.failedRoutes = failed;
+      this.usedRoute = chosen;
+      // Nothing answered: keep the first candidate so the context request below fails with the
+      // real transport error (an untrusted certificate is told apart from an unreachable server).
+      this.directUsable = chosen !== null ? chosen === 'direct' : candidates[0]?.kind === 'direct';
       // The tunnel needs the vendored runtime on the device. Warm it whenever it is
       // configured, not only on the LAN: a phone whose default network is mobile data
       // fails the direct probe and would otherwise never cache it, and the tunnel
@@ -321,7 +442,7 @@ class Companion {
       const contextHeaders: RequestInit = storedToken
         ? { headers: { authorization: 'Bearer ' + storedToken } }
         : {};
-      const context = await workspaceRequest<{ remote: boolean; version: string; uploadPolicy?: UploadPolicy; tailcatStatus?: TailcatStatus; httpsPort?: number; sessionsCreate?: boolean; allowHeadlessSessions?: boolean; intercom?: unknown }>('/api/context', contextHeaders, undefined, 'json', this.effectiveTransport());
+      const context = await workspaceRequest<{ remote: boolean; version: string; uploadPolicy?: UploadPolicy; tailcatStatus?: TailcatStatus; httpsPort?: number; sessionsCreate?: boolean; allowHeadlessSessions?: boolean; intercom?: unknown; routes?: unknown }>('/api/context', contextHeaders, undefined, 'json', this.effectiveTransport());
       if (this.directUsable === false && tunnelConfig()) {
         // Tunnel worked: re-probe direct on the next boot (the phone may have moved).
         this.directUsable = null;
@@ -340,6 +461,28 @@ class Companion {
       this.token = this.remote ? storedToken : null;
       if (context.tailcatStatus && typeof context.tailcatStatus.running === 'boolean') this.onTailcatUpdate?.(context.tailcatStatus);
       this.httpsPort = typeof context.httpsPort === 'number' && context.httpsPort > 0 ? context.httpsPort : 0;
+      // F2: the daemon lists its tunnels (only for a device with a valid token; a local console
+      // is direct by definition, so the list is only offered to a remote client). A preferred
+      // cross-origin tunnel is probed now that the context told us it exists: if it answers, the
+      // rest of the session goes through it; if not, the route that answered stays and the
+      // popover says why.
+      const serverRoutes = this.remote ? parseRoutes(context.routes) : [];
+      this.routes = mergeRoutes(tunnelConfig(), serverRoutes);
+      if (this.remote && this.preferredRoute !== 'auto' && this.preferredRoute !== 'direct' && this.preferredRoute !== 'tailcat') {
+        const preferred = this.routes.find((route) => route.kind === this.preferredRoute);
+        if (preferred && routeBaseUrl(preferred) && preferred.available && chosen !== preferred.kind) {
+          const ok = await this.probeHttpRoute(preferred);
+          diag('boot', `route probe ${preferred.kind} -> ${ok}`);
+          if (ok) {
+            this.activeRoute = preferred;
+            this.directUsable = false;
+            this.usedRoute = preferred.kind;
+          } else {
+            failed.push(preferred.kind);
+            this.failedRoutes = [...failed];
+          }
+        }
+      }
       this.bootError = '';
       this.connectionError = '';
       this.certificateUntrusted = false;
@@ -382,6 +525,7 @@ class Companion {
     // The phone may have moved between LAN and mobile: forget the direct-path probe
     // so the next boot re-evaluates instead of retrying a dead path forever.
     this.directUsable = null;
+    this.activeRoute = null;
     this.connectionError = message;
     this.connection = 'offline';
     this.connectionEpoch++;
@@ -604,6 +748,9 @@ class Companion {
     this.intercomAvailable = context.available;
     this.intercomOperators = context.operators;
     this.intercomOperator = context.defaultOperator;
+    this.intercomGatewayActive = context.gatewayActive;
+    this.intercomGatewayError = context.gatewayError;
+    this.intercomGatewayAppliedBy = context.gatewayAppliedBy;
   }
 
   async refreshFiles(sessionId: string) {
@@ -616,6 +763,26 @@ class Companion {
       throw error;
     }
     this.files = { ...this.files, [sessionId]: result.files };
+  }
+
+  /**
+   * Stores the route this device tries first and re-evaluates the transport now. `auto` restores
+   * the natural order (direct first). The preference is per device and never travels to the
+   * daemon: the server does not know which route a client prefers.
+   */
+  setPreferredRoute(preference: RoutePreference) {
+    const next = isRoutePreference(preference) ? preference : 'auto';
+    if (next === this.preferredRoute) return;
+    this.preferredRoute = next;
+    writePreferredRoute(typeof localStorage === 'undefined' ? null : localStorage, next);
+    diag('route', `preferred -> ${next}`);
+    // Forget the last choice and boot again so the new order is actually probed.
+    this.directUsable = null;
+    this.activeRoute = null;
+    this.booted = false;
+    this.bootError = '';
+    this.live.stop();
+    void this.boot();
   }
 
   connect() {

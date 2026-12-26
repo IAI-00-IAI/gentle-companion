@@ -1,0 +1,166 @@
+<header class="page-head">
+  <div>
+    <span class="eyebrow">Getting started</span>
+    <h1>Help &amp; guide</h1>
+    <p>A quick reference for connecting your devices and using Gentle Companion.</p>
+  </div>
+</header>
+
+<section class="tile stepper" aria-label="Setup guide">
+  <ol>
+    <li>
+      <span class="step-number" aria-hidden="true">1</span>
+      <div class="step-content">
+        <h2>Install the daemon</h2>
+        <p>Run the install command on the computer that will run Gentle Shell; the daemon binary ships inside, so no Rust toolchain is needed.</p>
+        <p>From npm:</p>
+        <div class="install-command">
+          <code>gentle-shell install npm:gentle-companion</code>
+          <button class="btn btn-ghost" type="button" data-copy="gentle-shell install npm:gentle-companion"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>Copy command</button>
+        </div>
+        <p>or from the GitHub repository:</p>
+        <div class="install-command">
+          <code>gentle-shell install git:github.com/IAI-00-IAI/gentle-companion</code>
+          <button class="btn btn-ghost" type="button" data-copy="gentle-shell install git:github.com/IAI-00-IAI/gentle-companion"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>Copy command</button>
+        </div>
+        <p class="subtle">(you can add the version tag to install a specific version)</p>
+        <p class="subtle">The per-user background service is installed only when asked, with GENTLE_COMPANION_SERVICE=1. Without it the daemon runs detached. /companion uninstall [--purge] removes the service, and --purge also removes the companion home.</p>
+      </div>
+    </li>
+
+    <li>
+      <span class="step-number" aria-hidden="true">2</span>
+      <div class="step-content">
+        <h2>Install gentle-intercom (optional)</h2>
+        <p>The channel between agents, Rooms and federation live in gentle-intercom. Install it on the machines and sessions where you use them:</p>
+        <div class="install-command">
+          <code>gentle-shell install npm:gentle-intercom</code>
+          <button class="btn btn-ghost" type="button" data-copy="gentle-shell install npm:gentle-intercom"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>Copy command</button>
+        </div>
+        <p class="subtle">Without gentle-intercom, Companion still works (sessions, devices, automations), but the intercom channel, Rooms and federation are unavailable. Rooms also need operators in Settings → Rooms and a per-room ACL.</p>
+      </div>
+    </li>
+
+    <li>
+      <span class="step-number" aria-hidden="true">3</span>
+      <div class="step-content">
+        <h2>Open the app</h2>
+        <p>The daemon starts automatically with Gentle Shell. On the computer, open the local URL shown after install; on a paired device, open the daemon's address. The connection indicator is in the top bar, and the About panel shows its version.</p>
+      </div>
+    </li>
+
+    <li>
+      <span class="step-number" aria-hidden="true">4</span>
+      <div class="step-content">
+        <h2>Pair a device</h2>
+        <p>Use the pairing page to connect your phone or tablet:</p>
+        <a class="btn btn-ghost step-link" href="/devices">View devices</a>
+      </div>
+    </li>
+
+    <li>
+      <span class="step-number" aria-hidden="true">5</span>
+      <div class="step-content">
+        <h2>Share a session</h2>
+        <p>Run /remote-control in Gentle Shell to share the current session with paired devices (/remote-control on and /remote-control off are explicit; /companion still works as an alias):</p>
+      </div>
+    </li>
+
+    <li>
+      <span class="step-number" aria-hidden="true">6</span>
+      <div class="step-content">
+        <h2>Control from your phone</h2>
+        <p>Once paired, you can send messages, answer questions, and review sessions from any device:</p>
+      </div>
+    </li>
+  </ol>
+</section>
+
+<section class="bento" aria-label="Help topics">
+  <article class="tile">
+    <span class="topic-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m4 17 6-6-6-6"/><path d="M12 19h8"/></svg></span>
+    <h2>Commands</h2>
+    <p class="muted">The commands you will use most:</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+        <tbody>
+          <tr><th><code>/remote-control</code></th><td>Toggles sharing of the current session with paired devices; /remote-control on and /remote-control off are explicit. No other command is needed first, and you can re-run it after a daemon restart.</td></tr>
+          <tr><th><code>/companion</code></th><td>Compatibility alias for /remote-control: enables sharing and prints the dashboard address; /companion off stops sharing.</td></tr>
+          <tr><th><code>/companion uninstall [--purge]</code></th><td>Removes the per-user background service. --purge also deletes the companion home (settings, pairings, data).</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </article>
+
+  <article class="tile">
+    <span class="topic-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg></span>
+    <h2>Notifications</h2>
+    <p>Gentle Companion can send push notifications when a session needs your attention.</p>
+    <p>To enable them:</p>
+    <dl>
+      <dt>Open your browser settings for this site.</dt><dd>Find Notifications and set it to Allow.</dd>
+      <dt>Refresh the page and pair your device again.</dt><dd>You will now receive push notifications for new questions and status changes.</dd>
+    </dl>
+  </article>
+
+  <article class="tile">
+    <span class="topic-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></span>
+    <h2>Answering questions</h2>
+    <p>When Gentle Shell asks a question, it appears in the session feed on your phone:</p>
+    <p class="muted">You can answer from the phone or from the desktop app. The answer is sent to Gentle Shell in real time.</p>
+  </article>
+
+  <article class="tile">
+    <span class="topic-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="20" x="5" y="2" rx="2" ry="2"/><path d="M12 18h.01"/></svg></span>
+    <h2>Phone pairing</h2>
+    <p>To pair your phone:</p>
+    <p>Open the pairing page and scan the QR code with your phone's camera. Then enter the pairing code and give your phone a name.</p>
+    <p class="muted">You can pair multiple devices. Each device gets its own connection and can be revoked independently.</p>
+  </article>
+
+  <article class="tile">
+    <span class="topic-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M9 22V12h6v10"/></svg></span>
+    <h2>Home screen</h2>
+    <p>The home screen shows your running sessions and automations at a glance:</p>
+    <dl>
+      <dt>Running sessions:</dt><dd>Live sessions with active Gentle Shell processes. Tap to open the session detail page.</dd>
+      <dt>Waiting:</dt><dd>Sessions where Gentle Shell is waiting for your answer. Tap to jump to the question.</dd>
+      <dt>Automations:</dt><dd>Scheduled or triggered tasks that run in the background. Tap to review the automation configuration and its run history.</dd>
+    </dl>
+    <p class="muted">The home screen updates in real time as sessions start, stop, and change status.</p>
+  </article>
+
+  <article class="tile">
+    <span class="topic-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg></span>
+    <h2>Troubleshooting</h2>
+    <dl>
+      <dt>Daemon not running:</dt><dd>Check that the daemon is running: the extension starts it automatically with Gentle Shell. The About panel shows its version and the connection status; reloading Gentle Shell starts it again.</dd>
+      <dt>Cannot pair a device:</dt><dd>Make sure the phone and computer are on the same network (for local pairing) or that the remote daemon is reachable.</dd>
+      <dt>Session not showing on phone:</dt><dd>Run /remote-control in Gentle Shell to share the session. The session must be actively shared to appear on paired devices.</dd>
+      <dt>Push notifications not working:</dt><dd>Check browser permissions for this site. Also make sure you are not using a private/incognito window.</dd>
+      <dt>Slow responses:</dt><dd>Check your internet connection and the status of your Gentle Shell provider. The app shows the connection status in the top bar.</dd>
+      <dt>Stale session data:</dt><dd>Pull to refresh or reload the page. The app reconnects to the daemon automatically on network changes.</dd>
+      <dt>Still stuck?</dt><dd>Check the daemon logs on the computer running Gentle Shell. The logs are available in the About panel.</dd>
+    </dl>
+  </article>
+
+  <article class="tile">
+    <span class="topic-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/></svg></span>
+    <h2>Quick questions</h2>
+    <dl>
+      <dt>Can I use Gentle Companion without a phone?</dt><dd>Yes. The desktop app works fully on its own. Phone pairing is optional and adds remote access.</dd>
+      <dt>Is my data sent to a cloud server?</dt><dd>No. Session data is stored locally. Only the model responses from your Gentle Shell provider cross the network.</dd>
+      <dt>Can I use multiple computers?</dt><dd>Yes. Each computer can run its own daemon. You can pair devices to any of them.</dd>
+      <dt>What happens if I revoke a device?</dt><dd>The device immediately loses access to all sessions. It must pair again with a new code.</dd>
+      <dt>Can I automate things with Gentle Companion?</dt><dd>Yes. Use the automations feature to schedule or trigger Gentle Shell tasks. See the automations documentation for details.</dd>
+      <dt>Where is my data stored?</dt><dd>Under &lt;agent home&gt;/gentle-companion (~/.pi/agent/gentle-companion by default): settings, pairings, the service folder and the daemon binary cache. GENTLE_COMPANION_HOME overrides it.</dd>
+      <dt>Can I create or resume sessions from the phone?</dt><dd>Only when the daemon allows it: the device needs the «Open and resume sessions» capability and the allowHeadlessSessions setting on. The local console can always reactivate a session, and creating new ones needs an allowed directory in Settings → Sessions.</dd>
+      <dt>Can I choose which route the device connects through?</dt><dd>Yes: open the connection indicator and pick a Preferred route — Automatic (direct first, then the tunnels) or one active route (Direct, TLS, Tailcat, Portal, SSH). If the preferred one does not answer, the app falls back and says so. A TLS route with a self-signed certificate needs the certificate installed first; the note links its download.</dd>
+    </dl>
+  </article>
+</section>
+
+<footer class="help-footer" aria-label="Legal links">
+  <a href="/privacy">Privacy</a><span aria-hidden="true">·</span><a href="/terms">Terms</a>
+</footer>

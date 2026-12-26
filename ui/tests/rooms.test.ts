@@ -95,12 +95,17 @@ function entry(partial: Partial<RoomEntry> & { seq: number; id: string }): RoomE
 }
 
 test('the intercom context reads as unavailable unless the daemon says available with operators', () => {
-  assert.deepEqual(intercomContext(undefined), { available: false, operators: [], defaultOperator: '' });
+  // Was { available: false, operators: [], defaultOperator: '' } — the context now also carries the
+  // optional F5 gateway status, which reads as "not reported" (null / empty) when absent.
+  assert.deepEqual(intercomContext(undefined), { available: false, operators: [], defaultOperator: '', gatewayActive: null, gatewayError: '', gatewayAppliedBy: '' });
   assert.equal(intercomContext(null).available, false);
   assert.deepEqual(intercomContext({ available: true, operators: ['companion', 'human'], defaultOperator: 'companion' }), {
     available: true,
     operators: ['companion', 'human'],
-    defaultOperator: 'companion'
+    defaultOperator: 'companion',
+    gatewayActive: null,
+    gatewayError: '',
+    gatewayAppliedBy: ''
   });
   // No operators = nothing this console could sign as: not available.
   assert.equal(intercomContext({ available: true, operators: [], defaultOperator: 'companion' }).available, false);

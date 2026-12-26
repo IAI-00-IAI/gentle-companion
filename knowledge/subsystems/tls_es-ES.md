@@ -181,5 +181,5 @@ dedicado.
 
 - [Tailcat](../subsystems/tailcat_es-ES.md) — la restricción que fuerza el puerto extra
 - [Estado](../architecture/state_es-ES.md) — la persistencia de `tlsSelfSigned` y `pairingHttps`
-- [Despliegue](../operations/deployment_es-ES.md) — cómo configurarlo
+- [Despliegue](../../README_es-ES.md) — cómo configurarlo
 - [UI](../subsystems/ui_es-ES.md) — lo que el contexto seguro desbloquea
